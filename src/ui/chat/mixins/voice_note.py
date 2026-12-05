@@ -1,0 +1,132 @@
+"""Pesan suara di composer: tombol kirim menjadi mic saat kotak teks kosong.
+
+Klik mic = mulai merekam; bar rekaman menggantikan kotak teks (titik merah, durasi, Cancel); klik tombol
+lagi (kini ikon kirim) = berhenti dan kirim. Rekaman WAV 16 kHz mono dikirim lewat transfer file
+terenkripsi dengan penanda voicenote (lihat networking.file_transfer), ke chat pribadi, grup, maupun broadcast.
+"""
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QMessageBox
+
+from ..helpers import classify_target, safe_message_box
+from data import userdata as userdata
+
+
+class VoiceNoteMixin:
+    def _voice_init(self):
+        """Dipanggil build_ui sesudah kotak teks dan tombol kirim dibuat. Tanpa QtMultimedia (build
+        tanpa modul audio) fitur mati dan tombol kirim tetap tombol kirim biasa."""
+        self._voice_recording = False
+        self._voice_permission_pending = False
+        self._voice_target = None
+        self._send_mode = "send"
+        self._voice_recorder = None
+        try:
+            from ..voice import VoiceRecorder
+        except ImportError as e:
+            userdata.log(f"[WARN] Voice messages are disabled: QtMultimedia is not available ({e}).")
+            return
+        self._voice_recorder = VoiceRecorder(self)
+        self._voice_recorder.tick.connect(self._on_voice_tick)
+        self._voice_recorder.limit_reached.connect(self._finish_voice)
+        self._voice_recorder.failed.connect(self._on_voice_failed)
+        self.btn_record_cancel.clicked.connect(self._cancel_voice)
+        self.text_input.textChanged.connect(self._update_send_button)
+        self._update_send_button()
+
+    # ------------------------------------------------------------------
+    def _update_send_button(self, *_):
+        """Mic kalau tidak ada yang bisa dikirim (teks kosong, tanpa gambar menunggu, tidak sedang
+        merekam); selain itu ikon kirim."""
+        if self._voice_recorder is None:
+            return
+        staged = bool(self._staged_images.get(self.active_peer_id)) if self.active_peer_id else False
+        mic = (not self._voice_recording and not staged and not self.text_input.toPlainText().strip())
+        mode = "mic" if mic else "send"
+        if mode != self._send_mode:
+            self._send_mode = mode
+            self.btn_send.setIcon(QIcon())
+            self.btn_send.setText("")
+            if mic:
+                self._set_button_icon(self.btn_send, "mic", "🎤")
+            else:
+                self._set_button_icon(self.btn_send, "send", "📤")
+        self.btn_send.setToolTip("Record voice message" if mic
+                                 else "Send voice message" if self._voice_recording else "Send message")
+
+    def _on_send_button_clicked(self):
+        if self._voice_recorder is not None:
+            if self._voice_recording:
+                self._finish_voice()
+                return
+            if self._send_mode == "mic":
+                self._start_voice()
+                return
+        self._send_current_message()
+
+    # ------------------------------------------------------------------
+    def _start_voice(self):
+        from .. import voice
+        if self._voice_recording or self._voice_permission_pending or not self.active_peer_id:
+            return
+        self._voice_permission_pending = True
+        voice.ensure_microphone_permission(
+            self,
+            self._begin_voice_recording,
+            self._on_voice_permission_denied,
+        )
+
+    def _begin_voice_recording(self):
+        from .. import voice
+        self._voice_permission_pending = False
+        if self._voice_recording or not self.active_peer_id:
+            return
+        device = voice.resolve_device("input")
+        if device.isNull():
+            safe_message_box(self, QMessageBox.Icon.Warning, "No microphone",
+                             "No microphone was found. Connect one, or choose it in Settings > Mic.")
+            return
+        self._voice_target = self.active_peer_id
+        if not self._voice_recorder.start(device):
+            return              # alasannya sudah ditampilkan lewat sinyal failed
+        self._voice_recording = True
+        self.record_label.setText("Recording  0:00")
+        self.text_input.hide()
+        self.record_bar.show()
+        self._update_send_button()
+
+    def _on_voice_permission_denied(self, message: str):
+        self._voice_permission_pending = False
+        self._on_voice_failed(message)
+
+    def _on_voice_tick(self, ms: int):
+        from ..voice import format_ms
+        self.record_label.setText(f"Recording  {format_ms(ms)}")
+
+    def _end_voice_ui(self):
+        self._voice_recording = False
+        self.record_bar.hide()
+        self.text_input.show()
+        self.text_input.setFocus()
+        self._update_send_button()
+
+    def _cancel_voice(self):
+        if not self._voice_recording:
+            return
+        self._voice_recorder.cancel()
+        self._end_voice_ui()
+
+    def _finish_voice(self):
+        """Berhenti merekam dan kirim (tombol kirim, atau otomatis saat mencapai batas 5 menit)."""
+        if not self._voice_recording:
+            return
+        target = self._voice_target
+        path = self._voice_recorder.finish()
+        self._end_voice_ui()
+        if path and target:
+            self._send_non_image_file(classify_target(target), path, target, is_voicenote=True)
+
+    def _on_voice_failed(self, message: str):
+        if self._voice_recording:
+            self._end_voice_ui()
+        safe_message_box(self, QMessageBox.Icon.Warning, "Voice message", message)

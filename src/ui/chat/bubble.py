@@ -1,0 +1,784 @@
+"""ChatBubble: satu baris pesan di area chat (avatar + quote + bubble + footer + tombol reply).
+
+Widget ini hanya MENAMPILKAN satu pesan. Semua aksi (balas, hapus, buka link,
+klik quote, buka gambar) dikeluarkan lewat Signal; yang memutuskan apa yang
+terjadi adalah pemanggil (LanChatUI).
+"""
+import os
+import time
+
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
+    QSizePolicy, QSlider, QStyle, QVBoxLayout, QWidget,
+)
+
+from appearance import theme, qfont, resource_path
+
+from .status_indicator import StatusIndicator
+from .thumbnails import load_thumbnail
+from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, plain_label, plain_tooltip
+
+
+# Lebar bubble tidak boleh lebih kecil dari ini, seberapapun kecil jendela aplikasi.
+# Tanpa batas bawah, lebar label bisa mendekati nol dan teks tertumpuk jadi kotak sempit.
+MIN_BUBBLE_WIDTH = 180
+REQUEST_COOLDOWN = 120        # detik: tombol "Request" terkunci setelah diklik (menunggu pengirim)
+MESSAGE_FONT_BOOST_PT = 1.5   # tambahan ukuran font teks pesan (pt)
+IMAGE_CORNER_RADIUS = 8       # px logis: lengkung sudut gambar di bubble (sedikit saja)
+
+
+def _round_corners(pm: QPixmap, radius: float) -> QPixmap:
+    """Salinan `pm` dengan sudut melengkung (sudutnya transparan, jadi warna bubble terlihat).
+    Thumbnail asli di cache TIDAK diubah; yang dibulatkan hanya salinan untuk bubble ini."""
+    if pm.isNull():
+        return pm
+    dpr = pm.devicePixelRatio() or 1.0
+    out = QPixmap(pm.size())
+    out.setDevicePixelRatio(dpr)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(Qt.GlobalColor.black)
+    painter.drawRoundedRect(QRectF(0, 0, pm.width() / dpr, pm.height() / dpr), radius, radius)
+    # SourceIn: gambar hanya tergambar di dalam bentuk bulat di atas, tepinya antialias mulus.
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.drawPixmap(0, 0, pm)
+    painter.end()
+    return out
+
+
+class _MessageLabel(QLabel):
+    """QLabel teks pesan. Saat Ctrl+C, titik putus tak terlihat (zero-width space) yang
+    disisipkan linkify_text dibuang dulu supaya link yang disalin tetap utuh."""
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy):
+            text = self.selectedText().replace("\u200b", "")
+            if text:
+                QApplication.clipboard().setText(text)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class _SeekSlider(QSlider):
+    """Slider posisi pesan suara: klik di mana saja pada jalurnya langsung melompat ke sana
+    (QSlider biasa hanya melompat satu langkah halaman)."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            self.setValue(QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(), int(event.position().x()), max(1, self.width())))
+        super().mousePressEvent(event)
+
+
+class ChatBubble(QWidget):
+    # Signal(object), bukan Signal(dict): objek dict yang SAMA dioper apa adanya
+    # (Signal(dict) bisa mengubahnya jadi salinan), padahal penghapusan pesan
+    # mencari pesan itu di daftar histori.
+    reply_clicked = Signal(object)      # msg dict - tombol reply diklik
+    quote_clicked = Signal(str)         # msg_id pesan yang dikutip - quote diklik
+    delete_requested = Signal(object)   # msg dict - "Delete Message" dipilih
+    open_link = Signal(str)             # href - link di dalam teks diklik
+    open_image = Signal(str)            # filepath - gambar diklik
+    open_file = Signal(str)             # filepath - tombol "Buka" pada bubble file diklik
+    # Tawaran file besar (file_state == "offered"): penerima memutuskan langsung di bubble.
+    file_accept = Signal(object)        # msg dict - "Accept" (simpan ke folder default)
+    file_save_as = Signal(object)       # msg dict - "Simpan di..." (pilih lokasi sendiri)
+    file_reject = Signal(object)        # msg dict - "Tolak"
+    file_request = Signal(object)       # msg dict - penerima minta file yang ditolak dikirim ulang
+
+    def __init__(self, msg: dict, show_name: bool, avatar_pixmap, active_target_id: str,
+                 max_width: int, parent=None):
+        """
+        msg              : dict pesan yang dirender
+        show_name        : tampilkan avatar + nama pengirim (awal kelompok bubble)
+        avatar_pixmap    : QPixmap avatar (boleh None kalau show_name False)
+        active_target_id : id chat yang sedang aktif (menentukan perlu tidaknya nama pengirim)
+        max_width        : lebar maksimum bubble dalam piksel
+        """
+        super().__init__(parent)
+        self.msg = msg
+        self.status_label = None   # QLabel status ("Terkirim", dst.); None kalau tidak ada
+        self.image_pixmap = None   # pixmap gambar yang ditampilkan; None kalau bukan gambar
+        self._file = None          # widget bubble file (bar, label status, tombol); None kalau bukan file
+        self._voice = None         # widget bubble pesan suara (play, slider, ...); None kalau bukan pesan suara
+        self._max_width = max(int(max_width), MIN_BUBBLE_WIDTH)
+        self._reply_btn = None
+        self._menu_areas = []      # widget yang dihitung sebagai "bubble" untuk klik kanan
+        self._build(show_name, avatar_pixmap, active_target_id)
+
+    # ------------------------------------------------------------------
+    def _build(self, show_name, avatar_pixmap, active_target_id):
+        msg = self.msg
+        is_me = msg.get("is_me", False)
+        sender = msg.get("sender", "Unknown")
+        msg_type = msg.get("type", "text")
+        content = msg.get("content", "")
+        timestamp = msg.get("timestamp", "")
+        status = msg.get("status")
+        reply_to = msg.get("reply_to")
+
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("background: transparent;")
+        row_layout = QHBoxLayout(self)
+        row_layout.setContentsMargins(0, 2, 0, 2)
+        row_layout.setSpacing(6)
+
+        # Klik kanan di bagian bubble manapun: widget anak yang tidak menangani sendiri
+        # meneruskan event-nya ke sini (lihat _on_context_requested).
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_requested)
+
+        avatar_slot = QLabel()
+        avatar_slot.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
+        if show_name and avatar_pixmap is not None:
+            avatar_slot.setPixmap(avatar_pixmap)
+        # kalau show_name False, avatar_slot kosong tapi tetap makan ruang
+
+        bubble_col = QVBoxLayout()
+        bubble_col.setSpacing(2)
+
+        if show_name and not is_me and classify_target(active_target_id) != "private":
+            name_lbl = plain_label(sender)
+            name_lbl.setFont(qfont("Regular", 8))
+            name_lbl.setStyleSheet(f"color: {theme.text.secondary};")
+            bubble_col.addWidget(name_lbl)
+
+        bg_color, text_color = theme.bubble_colors(is_me)
+
+        if reply_to:  # pesan ini adalah balasan
+            quote_block = self._build_quote_block(reply_to)
+            self._menu_areas.append(quote_block)
+            bubble_col.addWidget(quote_block)
+
+        bubble_frame = QFrame()
+        bubble_frame.setStyleSheet(f"QFrame {{ background-color: {bg_color}; border-radius: 12px; }}")
+        bubble_frame.setMaximumWidth(self._max_width)
+        bubble_frame.setMinimumWidth(60)
+        self._menu_areas.append(bubble_frame)
+        bubble_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+        bubble_inner = QVBoxLayout(bubble_frame)
+        bubble_inner.setContentsMargins(10, 8, 10, 8)
+        bubble_inner.setSpacing(4)
+
+        if msg_type == "image":
+            self._fill_image(bubble_inner, content)
+        elif msg_type == "file" and msg.get("is_voice"):
+            self._fill_voice(bubble_inner, text_color)
+        elif msg_type == "file":
+            self._fill_file(bubble_inner, text_color)
+        else:
+            self._fill_text(bubble_inner, content, text_color)
+
+        bubble_inner.addLayout(self._build_footer(timestamp, status, is_me))
+        bubble_col.addWidget(bubble_frame)
+
+        # Tombol reply (muncul saat hover di atas baris, ala Discord)
+        self._reply_btn = self._build_reply_button(msg)
+
+        if is_me:
+            row_layout.addStretch(1)
+            row_layout.addWidget(self._reply_btn)
+            row_layout.addLayout(bubble_col)
+            row_layout.addWidget(avatar_slot)
+        else:
+            row_layout.addWidget(avatar_slot)
+            row_layout.addLayout(bubble_col)
+            row_layout.addWidget(self._reply_btn)
+            row_layout.addStretch(1)
+
+    # ------------------------------------------------------------------
+    def _build_quote_block(self, reply_to: dict) -> QFrame:
+        quote_frame = QFrame()
+        quote_frame.setStyleSheet(f"""
+            QFrame {{
+                background-color: {theme.bubble.quote_background};
+                border-left: 3px solid {theme.bubble.quote_bar};
+                border-radius: 4px;
+            }}
+        """)
+        quote_layout = QVBoxLayout(quote_frame)
+        quote_layout.setContentsMargins(6, 3, 6, 3)
+        quote_layout.setSpacing(0)
+
+        quote_sender_lbl = plain_label(reply_to.get("sender", ""))
+        quote_sender_lbl.setFont(qfont("SemiBold", 7))
+        quote_sender_lbl.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
+        quote_layout.addWidget(quote_sender_lbl)
+
+        quote_text_lbl = plain_label(reply_to.get("preview", ""))
+        quote_text_lbl.setFont(qfont("Regular", 7))
+        quote_text_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
+        quote_text_lbl.setWordWrap(True)
+        quote_layout.addWidget(quote_text_lbl)
+
+        quote_frame.setCursor(Qt.CursorShape.PointingHandCursor)
+        target_msg_id = reply_to.get("msg_id")
+        quote_frame.mousePressEvent = self._on_left_click(
+            lambda mid=target_msg_id: self.quote_clicked.emit(mid or ""))
+        return quote_frame
+
+    def _fill_text(self, layout: QVBoxLayout, content: str, color: str):
+        text_lbl = _MessageLabel()
+        text_lbl.setTextFormat(Qt.TextFormat.RichText)
+        text_lbl.setText(linkify_text(content, theme.accent.link))
+        text_lbl.setWordWrap(True)
+        text_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+        # Teks sedikit lebih besar; lebar bubble tetap (dibatasi _max_width), jadi hanya baris yang bertambah.
+        text_font = text_lbl.font()
+        text_font.setPointSizeF(text_font.pointSizeF() + MESSAGE_FONT_BOOST_PT)
+        text_lbl.setFont(text_font)
+        text_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        text_lbl.setOpenExternalLinks(False)
+        text_lbl.linkActivated.connect(self.open_link)
+
+        text_lbl.setWordWrap(False)
+        natural_width = text_lbl.sizeHint().width()
+        text_lbl.setWordWrap(True)
+
+        # Lebar akhir selalu pasti (bukan sekadar batas atas), lalu tinggi dihitung untuk
+        # lebar itu. Dengan begitu baris hasil wrap tidak terpotong oleh frame bubble
+        # yang kebijakan tingginya Fixed.
+        available_width = self._max_width - 20
+        text_width = min(natural_width, available_width)
+        text_lbl.setFixedWidth(text_width)
+        text_lbl.setMinimumHeight(text_lbl.heightForWidth(text_width))
+
+        layout.addWidget(text_lbl)
+
+        text_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        text_lbl.customContextMenuRequested.connect(
+            lambda pos, lbl=text_lbl: self._show_context_menu(lbl.mapToGlobal(pos))
+        )
+
+    def _fill_image(self, layout: QVBoxLayout, filepath: str):
+        if os.path.exists(filepath):
+            dpr = self.devicePixelRatioF()
+            thumb, shown = load_thumbnail(filepath, dpr)
+            if thumb is not None:
+                thumb = _round_corners(thumb, IMAGE_CORNER_RADIUS)
+                img_label = QLabel()
+                img_label.setFixedSize(shown)  # tinggi pasti sejak awal -> scroll stabil
+                img_label.setPixmap(thumb)
+                img_label.setCursor(Qt.CursorShape.PointingHandCursor)
+                img_label.mousePressEvent = self._on_left_click(lambda path=filepath: self.open_image.emit(path))
+                layout.addWidget(img_label)
+                self.image_pixmap = thumb
+                return
+        err_lbl = QLabel("[Image not found]")
+        err_lbl.setStyleSheet(f"color: {theme.text.primary};")
+        layout.addWidget(err_lbl)
+
+    # ------------------------------------------------------------------
+    # Bubble file (selain gambar): ikon + nama + bar progres + tombol Buka.
+    # Sumber kebenaran adalah dict self.msg (file_state / file_done / file_size);
+    # UI cukup mengubah dict itu lalu memanggil refresh_file_state().
+    def _fill_file(self, layout: QVBoxLayout, text_color: str):
+        msg = self.msg
+        name = msg.get("file_name") or os.path.basename(msg.get("content", "")) or "file"
+        text_width = max(140, self._max_width - 20 - 40 - 10 - 70)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        icon = QLabel()
+        icon.setFixedSize(40, 40)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        is_folder = bool(msg.get("is_folder"))
+        icon_pixmap = QPixmap(resource_path(os.path.join("assets", "icons", "folder_icon.png" if is_folder else "file_icon.png")))
+        if not icon_pixmap.isNull():
+            icon.setPixmap(icon_pixmap.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio,
+                                              Qt.TransformationMode.SmoothTransformation))
+            icon.setStyleSheet("background: transparent;")
+        else:  # file_icon.png / folder_icon.png belum ada / gagal dimuat
+            icon.setText("📁" if is_folder else "📄")
+            icon.setStyleSheet("font-size: 22pt; background: transparent;")
+        row.addWidget(icon, alignment=Qt.AlignmentFlag.AlignTop)
+
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        name_lbl = plain_label()
+        name_lbl.setFont(qfont("SemiBold", 9))
+        name_lbl.setText(name_lbl.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, text_width))
+        name_lbl.setToolTip(plain_tooltip(name))
+        name_lbl.setMaximumWidth(text_width)
+        name_lbl.setStyleSheet(f"color: {text_color}; background: transparent;")
+        col.addWidget(name_lbl)
+
+        state_lbl = QLabel()
+        state_lbl.setFont(qfont("Regular", 8))
+        state_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
+        col.addWidget(state_lbl)
+
+        bar = QProgressBar()
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setRange(0, 100)
+        bar.setMinimumWidth(160)
+        bar.setMaximumWidth(text_width)
+        bar.setStyleSheet(f"""
+            QProgressBar {{ background-color: rgba(128, 128, 128, 70); border: none; border-radius: 3px; }}
+            QProgressBar::chunk {{ background-color: {theme.accent.link}; border-radius: 3px; }}
+        """)
+        col.addWidget(bar)
+
+        # Tombol keputusan untuk tawaran file besar; hanya tampil saat file_state == "offered".
+        offer_box = QWidget()
+        offer_box.setStyleSheet("background: transparent;")
+        offer_row = QHBoxLayout(offer_box)
+        offer_row.setContentsMargins(0, 2, 0, 0)
+        offer_row.setSpacing(6)
+        btn_accept = self._make_offer_button("Accept", f"background-color: {theme.accent.link}; color: {theme.text.on_accent};")
+        btn_save_as = self._make_offer_button("Save as…", f"background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};")
+        btn_reject = self._make_offer_button("Reject", f"background-color: {theme.alert.reject_background}; color: {theme.text.on_accent};")
+        btn_accept.setToolTip("Save to the default downloads folder")
+        btn_save_as.setToolTip("Choose the folder to save into" if is_folder else "Choose the location and file name")
+        btn_accept.clicked.connect(lambda checked=False: self.file_accept.emit(self.msg))
+        btn_save_as.clicked.connect(lambda checked=False: self.file_save_as.emit(self.msg))
+        btn_reject.clicked.connect(lambda checked=False: self.file_reject.emit(self.msg))
+        for b in (btn_accept, btn_save_as, btn_reject):
+            offer_row.addWidget(b)
+        offer_row.addStretch(1)
+        col.addWidget(offer_box)
+        row.addLayout(col, stretch=1)
+
+        open_btn = QPushButton("Open folder" if is_folder else "Open")
+        open_btn.setFixedHeight(26)
+        open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};
+                border: none; border-radius: 8px; padding: 0 12px;
+            }}
+            QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}
+            QPushButton:disabled {{ color: {theme.text.muted}; }}
+        """)
+        open_btn.clicked.connect(self._on_file_button)
+        row.addWidget(open_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(row)
+        self._file = {"bar": bar, "state": state_lbl, "button": open_btn, "offer_box": offer_box}
+        self.refresh_file_state()
+
+    def _on_file_button(self, checked=False):
+        """Tombol kanan bubble file: "Open" biasanya, tapi "Request" pada file yang ditolak/kedaluwarsa."""
+        if self._can_request(self.msg):
+            self.file_request.emit(self.msg)
+        else:
+            self.open_file.emit(self.msg.get("content", ""))
+
+    @staticmethod
+    def _can_request(msg: dict) -> bool:
+        return (not msg.get("is_me")) and msg.get("file_state") in ("rejected", "expired")
+
+    @staticmethod
+    def _make_offer_button(text: str, colors: str) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setFixedHeight(26)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(f"QPushButton {{ {colors} border: none; border-radius: 8px; padding: 0 12px; }}")
+        return btn
+
+    @staticmethod
+    def _make_pause_icon(color_str: str, size: int = 14) -> QIcon:
+        """Ikon jeda (dua batang vertikal) berlatar transparan agar tidak memakai emoji kotak sistem."""
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_str))
+        p.drawRoundedRect(2, 2, 3, size - 4, 1.0, 1.0)
+        p.drawRoundedRect(size - 5, 2, 3, size - 4, 1.0, 1.0)
+        p.end()
+        return QIcon(pm)
+
+
+    # ------------------------------------------------------------------
+    # PESAN SUARA: [play] [slider] [mm:ss / mm:ss] [gambar icon]. File-nya WAV hasil kiriman lewat
+    # transfer file terenkripsi; status transfer (offered/waiting/transferring/...) memakai
+    # msg["file_state"] yang sama dengan bubble file.
+    def _fill_voice(self, layout: QVBoxLayout, text_color: str):
+        try:
+            from .voice import format_ms        # QtMultimedia: dimuat saat dibutuhkan saja
+        except ImportError:
+            lbl = QLabel("Voice message (audio is not available in this build)")
+            lbl.setStyleSheet(f"color: {text_color}; background: transparent;")
+            layout.addWidget(lbl)
+            return
+        accent = theme.accent.link
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        btn_play = QPushButton("▶")
+        btn_play.setFixedSize(34, 34)
+        btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_play.setStyleSheet(
+            f"QPushButton {{ background-color: {accent}; color: {theme.text.on_accent}; border: none;"
+            f" border-radius: 17px; font-size: 11pt; padding-left: 2px; }}"
+            f"QPushButton:disabled {{ background-color: rgba(128, 128, 128, 90); }}")
+        btn_play.clicked.connect(self._on_voice_play)
+        row.addWidget(btn_play)
+
+        slider = _SeekSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 0)
+        slider.setMinimumWidth(110)
+        slider.setMaximumWidth(max(110, self._max_width - 20 - 34 - 84 - 36 - 3 * 8))
+        slider.setStyleSheet(
+            "QSlider::groove:horizontal { height: 4px; background: rgba(128, 128, 128, 90); border-radius: 2px; }"
+            f"QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ background: {accent}; width: 12px; height: 12px;"
+            " margin: -4px 0; border-radius: 6px; }")
+        slider.sliderPressed.connect(self._on_voice_slider_pressed)
+        slider.sliderReleased.connect(self._on_voice_slider_released)
+        slider.valueChanged.connect(self._on_voice_slider_changed)
+        row.addWidget(slider, stretch=1)
+
+        time_lbl = QLabel("0:00")
+        time_lbl.setFont(qfont("Regular", 8))
+        time_lbl.setStyleSheet(f"color: {text_color}; background: transparent;")
+
+        icon = QLabel()      # gambar icon di ujung kanan: assets/icons/voicenote_icon.png
+        icon.setFixedSize(36, 36)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = QPixmap(resource_path(os.path.join("assets", "icons", "voicenote_icon.png")))
+        if not pixmap.isNull():
+            icon.setPixmap(pixmap.scaled(36, 36, Qt.AspectRatioMode.KeepAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation))
+            icon.setStyleSheet("background: transparent;")
+        else:   # voicenote_icon.png belum ada / gagal dimuat
+            icon.setText("🎙️")
+            icon.setStyleSheet("font-size: 20pt; background: transparent;")
+
+        tail = QHBoxLayout()
+        tail.setContentsMargins(0, 0, 0, 0)
+        tail.setSpacing(2)
+        tail.addWidget(time_lbl)
+        tail.addWidget(icon)
+        row.addLayout(tail)
+        layout.addLayout(row)
+
+        state_lbl = QLabel()
+        state_lbl.setFont(qfont("Regular", 8))
+        state_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
+        layout.addWidget(state_lbl)
+
+        bar = QProgressBar()
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setRange(0, 100)
+        bar.setStyleSheet(f"""
+            QProgressBar {{ background-color: rgba(128, 128, 128, 70); border: none; border-radius: 3px; }}
+            QProgressBar::chunk {{ background-color: {accent}; border-radius: 3px; }}
+        """)
+        layout.addWidget(bar)
+
+        # Tawaran (auto-accept dimatikan / di atas batas ukuran): Accept atau Reject langsung di bubble.
+        offer_box = QWidget()
+        offer_box.setStyleSheet("background: transparent;")
+        offer_row = QHBoxLayout(offer_box)
+        offer_row.setContentsMargins(0, 2, 0, 0)
+        offer_row.setSpacing(6)
+        btn_accept = self._make_offer_button("Accept", f"background-color: {accent}; color: {theme.text.on_accent};")
+        btn_reject = self._make_offer_button("Reject", f"background-color: {theme.alert.reject_background}; color: {theme.text.on_accent};")
+        btn_accept.clicked.connect(lambda checked=False: self.file_accept.emit(self.msg))
+        btn_reject.clicked.connect(lambda checked=False: self.file_reject.emit(self.msg))
+        offer_row.addWidget(btn_accept)
+        offer_row.addWidget(btn_reject)
+        offer_row.addStretch(1)
+        layout.addWidget(offer_box)
+
+        btn_request = self._make_offer_button(
+            "Request", f"background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};")
+        btn_request.clicked.connect(lambda checked=False: self.file_request.emit(self.msg))
+        layout.addWidget(btn_request, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self._voice = {"play": btn_play, "slider": slider, "time": time_lbl, "state": state_lbl, "bar": bar,
+                       "offer_box": offer_box, "request": btn_request, "player": None, "path": "",
+                       "dragging": False, "format_ms": format_ms}
+        self._refresh_voice_state()
+
+    def _ensure_voice_player(self, path: str):
+        """Siapkan pemutar untuk `path` (sekali per path). True kalau bisa diputar."""
+        v = self._voice
+        if v["player"] is None or v["path"] != path:
+            if v["player"] is not None:
+                v["player"].stop()
+                v["player"].deleteLater()
+            from .voice import VoicePlayer
+            player = VoicePlayer(path, self)
+            player.position.connect(self._on_voice_position)
+            player.state_changed.connect(self._on_voice_state)
+            v["player"], v["path"] = player, path
+            v["slider"].setRange(0, player.duration_ms)
+            v["slider"].setPageStep(max(1, player.duration_ms // 10))
+            self._on_voice_position(0)
+        return v["player"].playable
+
+    def _refresh_voice_state(self):
+        v = self._voice
+        msg = self.msg
+        state = msg.get("file_state", "done")
+        is_me = bool(msg.get("is_me"))
+        total = int(msg.get("file_size") or 0)
+        done = int(msg.get("file_done") or 0)
+        path = msg.get("content", "")
+        bar, state_lbl = v["bar"], v["state"]
+        v["offer_box"].setVisible(state == "offered")
+
+        text, show_bar = "", False
+        if state == "offered":
+            text = f"Voice message · {format_size(total)} · Waiting for decision..."
+        elif state == "expired":
+            text = "Timeout"
+        elif state == "waiting":
+            text, show_bar = ("Sending voice message..." if is_me else "Waiting for decision..."), True
+            bar.setRange(0, 0)
+        elif state == "transferring":
+            percent = min(100, int(done * 100 / total)) if total else 0
+            text = f"{'Sending' if is_me else 'Receiving'} voice message... {percent}%"
+            show_bar = True
+            bar.setRange(0, 100)
+            bar.setValue(percent)
+        elif state == "rejected":
+            text = "Reject by reciver" if is_me else "You reject this voice message"
+        elif state == "failed":
+            text = "Failed to send" if is_me else "Failed to receive"
+
+        # Pengirim bisa memutar rekamannya sendiri sejak awal; penerima baru setelah file utuh.
+        can_play = bool(path) and os.path.exists(path) and (state == "done" or (is_me and state != "rejected"))
+        if can_play and not self._ensure_voice_player(path):
+            text, can_play = "Voice message unavailable", False
+        v["play"].setEnabled(can_play)
+        v["slider"].setEnabled(can_play)
+        v["bar"].setVisible(show_bar)
+        state_lbl.setText(text)
+        state_lbl.setVisible(bool(text))
+
+        request_visible = self._can_request(msg)
+        v["request"].setVisible(request_visible)
+        if request_visible:
+            pending = self._request_pending(msg)
+            v["request"].setText("Requested" if pending else "Request")
+            v["request"].setEnabled(not pending)
+
+    def _on_voice_play(self, checked=False):
+        player = self._voice["player"] if self._voice else None
+        if player is not None:
+            player.toggle()
+
+    def _on_voice_state(self, playing: bool):
+        btn = self._voice["play"]
+        accent = theme.accent.link
+        pad = "0px" if playing else "2px"
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {accent}; color: {theme.text.on_accent}; border: none;"
+            f" border-radius: 17px; font-size: 11pt; padding-left: {pad}; }}"
+            f"QPushButton:disabled {{ background-color: rgba(128, 128, 128, 90); }}")
+        if playing:
+            btn.setText("")
+            btn.setIcon(self._make_pause_icon(theme.text.on_accent))
+            btn.setIconSize(QSize(14, 14))
+        else:
+            btn.setIcon(QIcon())
+            btn.setText("▶")
+
+    def _on_voice_position(self, ms: int):
+        v = self._voice
+        if not v["dragging"]:
+            v["slider"].blockSignals(True)
+            v["slider"].setValue(ms)
+            v["slider"].blockSignals(False)
+        total = v["player"].duration_ms if v["player"] is not None else 0
+        v["time"].setText(f"{v['format_ms'](ms)} / {v['format_ms'](total)}")
+
+    def _on_voice_slider_pressed(self):
+        self._voice["dragging"] = True
+
+    def _on_voice_slider_changed(self, value: int):
+        v = self._voice
+        if v["dragging"] and v["player"] is not None:     # saat digeser: hanya perbarui teks waktu
+            v["time"].setText(f"{v['format_ms'](value)} / {v['format_ms'](v['player'].duration_ms)}")
+
+    def _on_voice_slider_released(self):
+        v = self._voice
+        v["dragging"] = False
+        if v["player"] is not None:
+            v["player"].seek(v["slider"].value())
+
+    def refresh_file_state(self):
+        """Segarkan bar, teks status, dan tombol dari self.msg. Aman dipanggil
+        berulang; tidak melakukan apa-apa kalau ini bukan bubble file."""
+        if self._voice is not None:
+            self._refresh_voice_state()
+            return
+        if self._file is None:
+            return
+        msg = self.msg
+        state = msg.get("file_state", "done")
+        is_me = bool(msg.get("is_me"))
+        total = int(msg.get("file_size") or 0)
+        done = int(msg.get("file_done") or 0)
+        bar, state_lbl, button = self._file["bar"], self._file["state"], self._file["button"]
+        offer_box = self._file["offer_box"]
+        offered = (state == "offered")
+        meta = format_size(total)
+        if msg.get("is_folder") and msg.get("file_count"):
+            meta = f"{int(msg['file_count'])} files · {meta}"
+        offer_box.setVisible(offered)
+        button.setVisible(not offered)   # tombol "Buka" baru relevan setelah tawaran diputuskan
+
+        if offered:
+            text = f"{meta} · Waiting for decision..."
+            bar.hide()
+        elif state == "expired":
+            text = "Timeout"
+            bar.hide()
+        elif state == "waiting":
+            text = "Waiting for receiver..." if is_me else "Waiting for decision..."
+            bar.setRange(0, 0)  # animasi sibuk: belum ada byte yang mengalir
+            bar.show()
+        elif state == "transferring":
+            percent = min(100, int(done * 100 / total)) if total else 0
+            text = f"{'Sending...' if is_me else 'Receiving...'} {percent}% · {format_size(done)} / {format_size(total)}"
+            bar.setRange(0, 100)
+            bar.setValue(percent)
+            bar.show()
+        elif state == "done":
+            text = meta
+            bar.hide()
+        elif state == "rejected":
+            text = "Reject by reciver" if is_me else "You reject this file"
+            bar.hide()
+            if not is_me and self._request_pending(msg):
+                text = "Requested · waiting for the sender..."
+        else:  # failed
+            text = "Failed to send" if is_me else "Failed to receive"
+            bar.hide()
+        state_lbl.setText(text)
+
+        if self._can_request(msg):
+            # File yang ditolak/kedaluwarsa tidak ada di PC penerima: tombolnya jadi "Request".
+            pending = self._request_pending(msg)
+            button.setText("Requested" if pending else "Request")
+            button.setToolTip("Ask the sender to send this again")
+            button.setEnabled(not pending)
+            return
+        button.setText("Open folder" if msg.get("is_folder") else "Open")
+        button.setToolTip("")
+
+        path = msg.get("content", "")
+        # Penerima baru boleh membuka setelah file utuh; pengirim selalu boleh (file sumbernya ada di PC-nya).
+        button.setEnabled(bool(path) and os.path.exists(path) and (state == "done" or is_me))
+
+    @staticmethod
+    def _request_pending(msg: dict) -> bool:
+        """True selama permintaan ulang masih menunggu jawaban pengirim (REQUEST_COOLDOWN detik)."""
+        at = msg.get("file_requested_at")
+        return isinstance(at, (int, float)) and 0 <= time.time() - at < REQUEST_COOLDOWN
+
+    def _build_footer(self, timestamp: str, status, is_me: bool) -> QHBoxLayout:
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        time_lbl = plain_label(timestamp)
+        time_lbl.setFont(qfont("Regular", 7))
+        time_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
+        footer.addWidget(time_lbl)
+
+        if is_me and status:
+            status_lbl = StatusIndicator(status)     # teks + ikon di kanannya
+            footer.addWidget(status_lbl)
+            self.status_label = status_lbl
+
+        footer.addStretch(1)
+        return footer
+
+    def _build_reply_button(self, msg: dict) -> QPushButton:
+        reply_btn = QPushButton("↩")
+        reply_btn.setFixedSize(24, 24)
+        reply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reply_btn.setToolTip("Reply to this message")
+        reply_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {theme.bubble_button.background};
+                color: {theme.bubble_button.text};
+                border: none;
+                border-radius: 12px;
+                font-size: 10pt;
+            }}
+            QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}
+        """)
+        reply_btn.clicked.connect(lambda checked=False, m=msg: self.reply_clicked.emit(m))
+        reply_btn.hide()
+        return reply_btn
+
+    # ------------------------------------------------------------------
+    # Hover di baris manapun (termasuk bubble) menampilkan tombol reply -
+    # dipasang di seluruh baris supaya area hover cukup luas.
+    def enterEvent(self, event):
+        self._reply_btn.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._reply_btn.hide()
+        super().leaveEvent(event)
+
+    @staticmethod
+    def _on_left_click(callback):
+        """Handler mousePressEvent yang hanya bereaksi pada klik KIRI; klik kanan dibiarkan
+        untuk menu konteks."""
+        def handler(event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                callback()
+            else:
+                event.ignore()
+        return handler
+
+    # ------------------------------------------------------------------
+    # Menu klik kanan: Copy (teks/gambar), Hapus Pesan, Reply
+    def _on_context_requested(self, pos):
+        child = self.childAt(pos)
+        if child is None:
+            return  # area kosong di samping bubble
+        if not any(child is area or area.isAncestorOf(child) for area in self._menu_areas):
+            return  # avatar, nama pengirim, tombol reply, dst.
+        self._show_context_menu(self.mapToGlobal(pos))
+
+    def _show_context_menu(self, global_pos):
+        msg_type = self.msg.get("type", "text")
+        menu = QMenu()
+        menu.setStyleSheet(f"""
+            QMenu {{ background-color: {theme.popup.background}; color: {theme.text.primary}; border: 1px solid {theme.border.default}; }}
+            QMenu::item:selected {{ background-color: {theme.popup.item_hover}; }}
+        """)
+
+        act_copy = menu.addAction("Copy") if msg_type in ("text", "image") else None
+        act_delete = menu.addAction("Delete Message")
+        act_reply = menu.addAction("Reply")
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_copy:
+            self._copy_content()
+        elif chosen is act_reply:
+            self.reply_clicked.emit(self.msg)
+        elif chosen is act_delete:
+            self.delete_requested.emit(self.msg)  # terakhir: pemanggil bisa merender ulang & membuang widget ini
+
+    def _copy_content(self):
+        content = self.msg.get("content", "")
+        if self.msg.get("type") == "image":
+            pixmap = QPixmap(content)
+            if not pixmap.isNull():
+                QApplication.clipboard().setPixmap(pixmap)
+        else:
+            QApplication.clipboard().setText(content)

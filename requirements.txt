@@ -1,0 +1,5 @@
+PySide6>=6.6
+cryptography>=42
+win11toast
+pywin32
+pyinstaller>=6.0

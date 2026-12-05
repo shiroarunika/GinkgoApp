@@ -1,0 +1,667 @@
+"""Sidebar: profil sendiri, grup/broadcast, dan daftar peer."""
+import threading
+import uuid
+
+from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
+                               QMessageBox, QMenu)
+from PySide6.QtCore import QPoint, Qt, QTimer
+
+from config import reader as configreader
+from networking.sanitize import MAX_GROUP_MEMBERS
+from appearance import theme, qfont
+
+from .. import peer_prefs
+from ..helpers import AVATAR_SIZE, classify_target, plain_label
+from ..vpn_badge import make_vpn_badge
+from .build_ui import PROFILE_AVATAR_SIZE
+from ..dialogs import ChoiceDialog, ListDialog, MemberPickerDialog, PeerProfileDialog
+from data import userdata as userdata
+
+# Jeda penggabungan permintaan refresh. Puluhan peer yang muncul bersamaan
+# (gelombang broadcast presence) cukup menghasilkan satu kali render.
+PEER_REFRESH_DELAY_MS = 150
+
+# Kunci khusus baris non-peer di dalam daftar.
+_KEY_EMPTY = "__empty__"
+
+# Urutan daftar peer: online dulu, lalu tidak diketahui, lalu offline.
+_STATUS_RANK = {"online": 0, "unknown": 1, "offline": 2}
+
+
+class SidebarMixin:
+    """Sidebar: profil sendiri, grup/broadcast, dan daftar peer.
+
+    Mixin untuk LanChatUI: memakai state (self.net, self.history, dst.) yang dibuat di
+    LanChatUI.__init__.
+    """
+
+    # Flag penggabungan refresh (instance attribute dibuat saat pertama di-set).
+    _peer_refresh_pending = False
+
+    # ------------------------------------------------------------------
+    # PROFIL SENDIRI (header sidebar)
+
+    def _load_my_profile_ui(self):
+        self.my_pp_label.setPixmap(self.profile.get_pixmap(self.net.my_id, PROFILE_AVATAR_SIZE))
+
+    def _apply_new_username(self, new_name: str):
+        """Callback ProfileManager: terapkan nama baru ke UI dan jaringan."""
+        self.username = new_name
+        self.net.username = new_name
+        self.my_name_label.setText(new_name)
+        # Tanpa ini peer baru tahu nama baru saat paket discovery berikutnya (bisa lama,
+        # karena tidak ada lagi siaran berkala).
+        self.net.announce()
+
+    def _on_profile_picture_changed(self):
+        """Callback ProfileManager: segarkan UI setelah foto profil sendiri diganti."""
+        self._load_my_profile_ui()
+        # Dorong foto baru ke semua peer; tanpa ini mereka tidak pernah tahu fotomu berubah.
+        self.net.broadcast_pp_update()
+        # Versi foto ikut paket hello, jadi peer yang sedang offline/tidak terjangkau
+        # tahu fotonya usang begitu melihat kita lagi.
+        self.net.announce()
+
+        # Foto profil sendiri juga muncul di sidebar row kalau ada
+        # chat private terbuka dengan diri sendiri (jarang, tapi
+        # untuk konsistensi) - refresh sidebar & header chat aktif.
+        self._refresh_peer_list()
+        if self.active_peer_id == self.net.my_id:
+            self.chat_header_avatar.setPixmap(self.profile.get_pixmap(self.net.my_id))
+
+    # ------------------------------------------------------------------
+    # GRUP / BROADCAST
+
+    def _lookup_group(self, group_id: str):
+        """Dipasang ke net.group_lookup. Dipanggil dari thread jaringan: hanya membaca,
+        dan mengembalikan salinan supaya list asli tidak ikut terbaca saat diubah."""
+        info = self.active_groups.get(group_id)
+        if info is None:
+            return None
+        return {"members": list(info.get("members", []))}
+
+    def _group_snapshot(self) -> dict:
+        """Dipasang ke net.group_snapshot (dibaca thread jaringan): {group_id: [anggota]} berupa salinan."""
+        try:
+            return {gid: list(info.get("members", [])) for gid, info in list(self.active_groups.items())}
+        except RuntimeError:       # dict berubah saat disalin; putaran berikutnya akan benar
+            return {}
+
+    @staticmethod
+    def _group_present(info: dict) -> list:
+        """Anggota yang dianggap ada di grup (kita sendiri selalu ada)."""
+        absent = info.get("absent", ())
+        return [pid for pid in info["members"] if pid not in absent]
+
+    def _group_status_text(self, info: dict) -> str:
+        return f"{len(self._group_present(info))} of {len(info['members'])} in group · click to view"
+
+    def _refresh_group_header(self, gid: str):
+        """Perbarui teks status header bila grup ini sedang terbuka."""
+        info = self.active_groups.get(gid)
+        if info is not None and self.active_peer_id == gid:
+            self.chat_header_status.setText(self._group_status_text(info))
+
+    def _ips_of(self, peer_ids) -> list:
+        """IP peer saat ini (broadcast kustom masih menyimpan IP)."""
+        peers = self.net.get_peers()
+        return [peers[pid]["ip"] for pid in peer_ids
+                if pid in peers and peers[pid].get("ip") and peers[pid].get("ip_state") != "expired"]
+
+    def _members_for(self, kind: str, target_id: str) -> list:
+        """Penerima untuk target grup (ID peer) atau broadcast (IP)."""
+        if kind == "broadcast_all":
+            # IP 'expired' (sudah dipakai peer lain) dan peer tanpa IP dilewati
+            return [p["ip"] for p in self.net.get_peers().values()
+                    if p.get("ip") and p.get("ip_state") != "expired"]
+        if kind == "broadcast_custom":
+            return self.active_broadcasts[target_id]["members"]
+        # Hanya anggota yang dianggap ada di grup yang dikirimi pesan/file.
+        return self._group_present(self.active_groups[target_id])
+
+    def _open_create_group_dialog(self):
+        peers = self.net.get_peers()
+        if not peers:
+            self._show_error("Cannot create group", "There are no peers on the network to invite yet.")
+            return
+        result = MemberPickerDialog(
+            self.window(), "Create Temporary Group", "Group chat name:", peers, 1,
+        ).exec()
+        if result:
+            self._precheck_members("group", *result)
+
+    def _show_group_members(self):
+        """Klik header chat grup: popup (di dalam jendela) berisi semua anggota grup."""
+        gid = self.active_peer_id
+        info = self.active_groups.get(gid) if gid else None
+        if not info:
+            return
+        peers = self.net.get_peers()
+        rows = []
+        for pid in info["members"]:
+            if pid == self.net.my_id:
+                name, status = f"{self.username} (you)", "Online"
+            else:
+                p = peers.get(pid)
+                name = p["username"] if p else f"{pid[:8]}…"
+                status = {"online": "Online", "offline": "Offline"}.get((p or {}).get("status"), "Status unknown")
+            in_group = pid == self.net.my_id or pid not in info.get("absent", ())
+            note = ("In group" if in_group else "Not in group") + " · " + status
+            rows.append((name, note))
+        ListDialog(self.window(), info["name"], rows,
+                   subtitle=f"{len(self._group_present(info))} of {len(rows)} in group").exec()
+
+    PEER_PROFILE_PHOTO_SIZE = 96
+
+    def _show_peer_profile(self):
+        """Klik header chat pribadi: popup profil kontak (foto, nama, pengaturan notifikasi)."""
+        pid = self.active_peer_id
+        if not pid or classify_target(pid) != "private":
+            return
+        peer = self.net.get_peers().get(pid)
+        name = peer["username"] if peer else f"{pid[:8]}…"
+        prefs = peer_prefs.get(pid)
+
+        def save(key: str, checked: bool):
+            try:
+                peer_prefs.set_pref(pid, key, checked)
+            except OSError as e:
+                self._show_error("Cannot save setting", f"The setting could not be saved:\n{e}")
+
+        PeerProfileDialog(
+            self.window(), name, self.profile.get_pixmap(pid, self.PEER_PROFILE_PHOTO_SIZE),
+            prefs["notify"], prefs["hide_toast"], prefs["sound"], on_change=save,
+            global_off=not configreader.notification_enabled,
+        ).exec()
+
+    # ------------------------------------------------------------------
+    # + ADD PERSON (siapa pun anggota grup boleh menambahkan orang)
+    def _add_person_to_group(self):
+        gid = self.active_peer_id
+        info = self.active_groups.get(gid) if gid else None
+        if not info:
+            return
+        # Anggota berstatus "Not in group" (mis. keluar/offline lalu online lagi) boleh diundang ulang.
+        absent = info.get("absent", ())
+        candidates = {pid: p for pid, p in self.net.get_peers().items()
+                      if p.get("status") == "online"
+                      and (pid not in info["members"] or pid in absent)}
+        if not candidates:
+            self._show_error("Cannot add person",
+                             "There is nobody online to add. Everyone who is online is already in this group.")
+            return
+        if len(info["members"]) >= MAX_GROUP_MEMBERS:
+            # Penuh: hanya undangan ulang untuk anggota lama yang masih mungkin
+            candidates = {pid: p for pid, p in candidates.items() if pid in info["members"]}
+            if not candidates:
+                self._show_error("Cannot add person", f"A group can have at most {MAX_GROUP_MEMBERS} members.")
+                return
+        result = MemberPickerDialog(
+            self.window(), "Add People", "", candidates, 1, ask_name=False, confirm_text="Add",
+        ).exec()
+        if result:
+            self._add_people(gid, result[1])
+
+    def _add_people(self, gid: str, new_ids: list):
+        info = self.active_groups.get(gid)
+        if info is None:
+            return
+        room = MAX_GROUP_MEMBERS - len(info["members"])
+        wanted = list(dict.fromkeys(new_ids))
+        reinvite = [pid for pid in wanted if pid in info["members"] and pid in info["absent"]]
+        fresh = [pid for pid in wanted if pid not in info["members"]][:max(0, room)]
+        new_ids = reinvite + fresh
+        if not new_ids:
+            return
+        others = [pid for pid in info["members"] if pid != self.net.my_id and pid not in info["absent"]]
+        for pid in fresh:
+            info["members"].append(pid)
+            info["left"].discard(pid)
+        roster = list(info["members"])
+        # Orang baru menerima undangan (daftar lengkap); anggota lama menerima pembaruan daftar.
+        self.net.send_group_invite(gid, info["name"], roster, target_ids=new_ids)
+        if others:
+            self.net.send_group_update(gid, roster, others)
+        names = ", ".join(self._peer_name(pid) for pid in new_ids)
+        verb = "You added" if fresh else "You invited back"
+        self._append_message(gid, "System", "text", f"{verb} {names}.", is_me=False)
+        self._refresh_peer_list()
+        self._refresh_group_header(gid)
+        self.net.check_groups_now(gid)
+
+    def _show_error(self, title: str, message: str):
+        """Popup kesalahan di dalam jendela (bukan jendela baru)."""
+        ChoiceDialog(self.window(), title, message, [("OK", None, False)]).exec()
+
+    def _precheck_members(self, kind: str, name: str, ids: list):
+        """Sebelum grup/daftar broadcast dibuat, cek dulu (ping presence, di thread latar) siapa
+        yang online. kind: "group" atau "broadcast"."""
+        if getattr(self, "_group_check_busy", False):
+            return
+        self._group_check_busy = True
+        self.setCursor(Qt.CursorShape.BusyCursor)
+
+        def work():
+            try:
+                online = self.net.check_peers(ids)
+            except Exception as e:
+                userdata.log_exception("Group member online check failed", e, "WARN")
+                online = {pid: True for pid in ids}   # cek gagal: jangan blokir pembuatan grup
+            self.signals.group_check_done.emit({"kind": kind, "name": name, "ids": ids, "online": online})
+
+        threading.Thread(target=work, name="group-precheck", daemon=True).start()
+
+    def _handle_group_check_done(self, data: dict):
+        self._group_check_busy = False
+        self.unsetCursor()
+        kind, name, ids, online = data["kind"], data["name"], data["ids"], data["online"]
+        label = "group" if kind == "group" else "broadcast list"
+        create = self._create_group if kind == "group" else (
+            lambda n, member_ids: self._create_broadcast(n, self._ips_of(member_ids)))
+        offline = [pid for pid in ids if not online.get(pid, True)]
+        if not offline:
+            create(name, ids)
+            return
+        lines = "\n".join(f"{self._peer_name(pid)} is offline" for pid in offline)
+        remaining = [pid for pid in ids if pid not in offline]
+        if remaining:
+            choice = ChoiceDialog(
+                self.window(), f"Cannot create {label}", lines,
+                [(f"Create {label} without offline peers", "skip", False), ("Cancel", None, False)],
+            ).exec()
+            if choice == "skip":
+                create(name, remaining)
+        else:
+            self._show_error(f"Cannot create {label}", lines + "\n\nAll selected peers are offline.")
+
+    def _open_create_broadcast_dialog(self):
+        peers = self.net.get_peers()
+        if not peers:
+            self._show_error("Cannot create broadcast list", "There are no peers on the network to broadcast to yet.")
+            return
+        result = MemberPickerDialog(
+            self.window(), "Create Broadcast List", "Broadcast list name:", peers, 1,
+            select_all=True,
+        ).exec()
+        if result:
+            self._precheck_members("broadcast", *result)
+
+    # Aksi pengguna di bawah memakai immediate=True: _open_chat_with / UI
+    # setelahnya mengandalkan baris sidebar yang sudah ada saat itu juga.
+
+    def _create_group(self, name: str, selected_ids: list):
+        members = list(dict.fromkeys([self.net.my_id] + list(selected_ids)))
+        group_id = f"GROUP-{uuid.uuid4().hex[:6].upper()}"
+        # Tidak ada pemilik: semua anggota setara dan masing-masing menyimpan daftarnya sendiri.
+        self.active_groups[group_id] = {"name": name, "members": members, "absent": set(), "left": set()}
+        self.net.send_group_invite(group_id, name, members)
+        self.net.check_groups_now(group_id)
+        self._refresh_peer_list(immediate=True)
+        self._open_chat_with(group_id, is_group=True)
+
+    def _create_broadcast(self, name: str, selected_ips: list):
+        bcast_id = f"BCAST-{uuid.uuid4().hex[:6].upper()}"
+        self.active_broadcasts[bcast_id] = {"name": name, "members": selected_ips}
+        self._refresh_peer_list(immediate=True)
+        self._open_chat_with(bcast_id, is_broadcast=True)
+
+    def _leave_group(self, group_id: str):
+        if group_id not in self.active_groups:
+            return
+        members_ids = list(self.active_groups[group_id]["members"])
+        self.net.send_leave_group(group_id, members_ids)
+        del self.active_groups[group_id]
+        self.history.delete(group_id)       # grup yang dihapus tidak meninggalkan riwayat di disk
+        if self.active_peer_id == group_id:
+            self.active_peer_id = None
+            self._clear_chat_display()
+        self._refresh_peer_list(immediate=True)
+
+    # ------------------------------------------------------------------
+    # HAPUS PEER (klik kanan pada baris peer)
+    def _styled_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{ background-color: {theme.popup.background}; color: {theme.text.primary};
+                     border: 1px solid {theme.border.default}; border-radius: 8px; padding: 4px; }}
+            QMenu::item {{ padding: 7px 22px; border-radius: 5px; background: transparent; }}
+            QMenu::item:selected {{ background-color: {theme.popup.item_hover}; color: {theme.text.primary}; }}
+        """)
+        return menu
+
+    def _show_profile_menu(self):
+        """Dropdown di kanan kartu profil."""
+        menu = self._styled_menu()
+        menu.addAction("Change profile photo", lambda: self.profile.change_picture(self))
+        menu.addAction("Change name", lambda: self.profile.change_username(self))
+        btn = self.btn_profile_menu
+        width = menu.sizeHint().width()
+        menu.exec(btn.mapToGlobal(QPoint(btn.width() - width, btn.height() + 2)))
+
+    def _show_peer_menu(self, peer_id: str, global_pos):
+        info = self.net.get_peers().get(peer_id) or {}
+        menu = self._styled_menu()
+        if info.get("blocked") or (self.net.get_key_info(peer_id) or {}).get("blocked"):
+            menu.addAction("Unblock", lambda: self._unblock_peer(peer_id))
+        menu.addAction("Remove peer…", lambda: self._remove_peer(peer_id))
+        menu.exec(global_pos)
+
+    def _unblock_peer(self, peer_id: str):
+        self.net.unblock_peer(peer_id)
+        self._refresh_peer_list(immediate=True)
+
+    def _remove_peer(self, peer_id: str):
+        """Hapus peer dari daftar, dengan atau tanpa riwayat chatnya (seperti hapus pesan:
+        hanya lokal, tidak memberi tahu peer itu)."""
+        name = self._peer_name(peer_id)
+        choice = ChoiceDialog(
+            self.window(), "Remove peer",
+            f"Remove peer \"{name}\"?\n\n"
+            "The peer is removed from the list together with its profile photo. If its app is still running, "
+            "it will appear again as a new peer. Its trusted key and block status are also lost. "
+            "This only happens on this computer.",
+            [("Remove peer and chat history", "all", True),
+             ("Remove peer only", "peer", True),
+             ("Cancel", None, False)],
+        ).exec()
+        if choice not in ("all", "peer"):
+            return
+
+        self.net.remove_peer(peer_id)
+        self.profile.forget_peer(peer_id)
+        self.unread_peers.discard(peer_id)
+        if choice == "all":
+            self.history.delete(peer_id)
+            self.rendered_msg_count.pop(peer_id, None)
+        if self.active_peer_id == peer_id:
+            self.active_peer_id = None
+            self._clear_chat_display()
+        self._refresh_peer_list(immediate=True)
+
+    def _remove_broadcast(self, bcast_id: str):
+        self.active_broadcasts.pop(bcast_id, None)
+        if self.active_peer_id == bcast_id:
+            self.active_peer_id = None
+            self._clear_chat_display()
+        self._refresh_peer_list(immediate=True)
+
+    # ------------------------------------------------------------------
+    # RENDER DAFTAR PEER
+    #
+    # Dua lapis optimasi:
+    #   1. Coalescing: banyak panggilan _refresh_peer_list() dalam jendela
+    #      PEER_REFRESH_DELAY_MS digabung menjadi SATU render. Timer tidak
+    #      di-restart, jadi latensi maksimum tetap terbatas walau peer
+    #      terus berdatangan.
+    #   2. Reuse widget: baris yang datanya tidak berubah dipakai ulang.
+    #      Hanya baris baru/berubah yang dibuat, dan baris yang hilang
+    #      dibuang. Peer ke-41 yang masuk membuat 1 widget, bukan 41.
+
+    def _refresh_peer_list(self, immediate: bool = False):
+        """Minta render ulang daftar peer.
+
+        Default: digabung (debounce). immediate=True untuk aksi pengguna
+        yang langsung membutuhkan hasilnya.
+        """
+        if immediate:
+            self._peer_refresh_pending = False
+            self._rebuild_peer_list()
+            return
+        if self._peer_refresh_pending:
+            return
+        self._peer_refresh_pending = True
+        QTimer.singleShot(PEER_REFRESH_DELAY_MS, self._flush_peer_refresh)
+
+    def _flush_peer_refresh(self):
+        if not self._peer_refresh_pending:
+            return  # sudah dirender lewat jalur immediate
+        self._peer_refresh_pending = False
+        self._rebuild_peer_list()
+
+    def _discard_sidebar_row(self, widget: QWidget):
+        self.peer_list_layout.removeWidget(widget)
+        widget.hide()
+        widget.deleteLater()
+
+    def _collect_peer_list_specs(self) -> list:
+        """Susun daftar baris yang seharusnya tampil: [(key, signature, builder)].
+
+        signature = semua hal yang mempengaruhi tampilan baris. Kalau sama dengan
+        render sebelumnya, widget lama dipakai ulang.
+        """
+        search_query = self.peer_search.text().strip().lower() if hasattr(self, "peer_search") else ""
+
+        def matches(name: str) -> bool:
+            return not search_query or search_query in name.lower()
+
+        specs = []
+        theme_sig = theme.sidebar.row_background  # ikut berubah kalau tema diganti saat berjalan
+
+        for bid, binfo in self.active_broadcasts.items():
+            if not matches(binfo["name"]):
+                continue
+            subtitle = f"{len(binfo['members'])} Member"
+            specs.append((
+                bid,
+                ("bc", binfo["name"], subtitle, theme_sig),
+                lambda bid=bid, name=binfo["name"], subtitle=subtitle: self._make_sidebar_row(
+                    icon="📢", title=name, subtitle=subtitle,
+                    on_click=lambda bid=bid: self._open_chat_with(bid, is_broadcast=True),
+                    on_remove=lambda bid=bid: self._remove_broadcast(bid),
+                ),
+            ))
+
+        group_pm = self.profile.get_group_pixmap(AVATAR_SIZE)    # supportfile/grub_profile.png
+        for gid, ginfo in self.active_groups.items():
+            if not matches(ginfo["name"]):
+                continue
+            subtitle = f"{len(ginfo['members'])} Member"
+            specs.append((
+                gid,
+                ("grp", ginfo["name"], subtitle, theme_sig, group_pm is not None),
+                lambda gid=gid, name=ginfo["name"], subtitle=subtitle: self._make_sidebar_row(
+                    icon=None if group_pm is not None else "👥", pixmap=group_pm,
+                    title=name, subtitle=subtitle,
+                    on_click=lambda gid=gid: self._open_chat_with(gid, is_group=True),
+                    on_remove=lambda gid=gid: self._leave_group(gid),
+                ),
+            ))
+
+        peers = self.net.get_peers()
+        visible_peers = {pid: info for pid, info in peers.items() if matches(info.get("username", ""))}
+
+        if not visible_peers and not self.active_groups and not self.active_broadcasts:
+            text = "No peers yet..." if not search_query else "No results found."
+
+            def build_empty(text=text):
+                lbl = QLabel(text)
+                lbl.setStyleSheet(f"color: {theme.text.secondary}; padding: 10px;")
+                return lbl
+
+            specs.append((_KEY_EMPTY, ("empty", text, theme_sig), build_empty))
+            return specs
+
+        # Peer yang terakhir mengirim notifikasi (pesan/file masuk) paling atas, lalu yang
+        # sebelumnya, dst. Peer yang belum pernah mengirim apa pun sejak aplikasi dibuka
+        # menyusul di bawahnya: online dulu, lalu urut nama (urutan lama).
+        notified = self.__dict__.get("last_notified", {})
+
+        def peer_sort_key(kv):
+            pid, info = kv
+            when = notified.get(pid)
+            if when is not None:
+                return (0, -when, "")
+            return (1, _STATUS_RANK.get(info.get("status"), 1), info.get("username", ""))
+
+        sorted_peers = sorted(visible_peers.items(), key=peer_sort_key)
+
+        for pid, info in sorted_peers:
+            status = info.get("status") or "unknown"
+            title = info.get("username", pid)
+            subtitle = info.get("ip", "")
+            unread = pid in self.unread_peers
+            vpn = bool(info.get("is_vpn"))      # ditentukan jaringan (PeerRegistry.view); UI hanya membaca
+            pixmap = self.profile.get_pixmap(pid)
+            # cacheKey() berubah kalau pixmap benar-benar diganti, sehingga
+            # foto baru otomatis memicu pembuatan ulang baris itu saja.
+            pm_key = pixmap.cacheKey() if pixmap is not None else None
+            specs.append((
+                pid,
+                ("peer", title, subtitle, status, unread, pm_key, theme_sig, vpn),
+                lambda pid=pid, pixmap=pixmap, title=title, subtitle=subtitle,
+                       status=status, unread=unread, vpn=vpn: self._make_sidebar_row(
+                    pixmap=pixmap, title=title, subtitle=subtitle,
+                    on_click=lambda pid=pid: self._open_chat_with(pid, is_group=False),
+                    status=status, show_unread=unread, vpn=vpn,
+                    on_context=lambda pos, pid=pid: self._show_peer_menu(pid, pos),
+                ),
+            ))
+
+        return specs
+
+    def _rebuild_peer_list(self):
+        """Sinkronkan layout dengan data terbaru: pakai ulang, buat, buang, urutkan."""
+        rows = self.__dict__.setdefault("_sidebar_rows", {})  # key -> (signature, widget)
+        layout = self.peer_list_layout
+
+        container = layout.parentWidget()
+        if container is not None:
+            container.setUpdatesEnabled(False)  # satu repaint di akhir, bukan per widget
+        try:
+            specs = self._collect_peer_list_specs()
+
+            new_rows = {}
+            for key, sig, build in specs:
+                entry = rows.get(key)
+                if entry is not None and entry[0] == sig:
+                    new_rows[key] = entry
+                    continue
+                if entry is not None:
+                    self._discard_sidebar_row(entry[1])
+                new_rows[key] = (sig, build())
+
+            for key, entry in rows.items():
+                if key not in new_rows:
+                    self._discard_sidebar_row(entry[1])
+
+            # Susun ulang hanya kalau urutan memang berbeda (item terakhir = stretch).
+            desired_widgets = [new_rows[key][1] for key, _, _ in specs]
+            current_widgets = [layout.itemAt(i).widget() for i in range(layout.count() - 1)]
+            if current_widgets != desired_widgets:
+                for w in desired_widgets:
+                    layout.removeWidget(w)
+                for index, w in enumerate(desired_widgets):
+                    layout.insertWidget(index, w)
+
+            rows.clear()
+            rows.update(new_rows)
+
+            # peer_rows hanya berisi baris peer/grup/broadcast kustom (seperti sebelumnya).
+            self.peer_rows.clear()
+            for key, (_, widget) in new_rows.items():
+                if key != _KEY_EMPTY:
+                    self.peer_rows[key] = widget
+        finally:
+            if container is not None:
+                container.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _status_color(status: str) -> str:
+        """Warna titik/teks status. "unknown" (belum dikonfirmasi) abu-abu, beda dari offline."""
+        if status == "online":
+            return theme.status.online
+        if status == "offline":
+            return theme.status.offline
+        return theme.text.secondary
+
+    def _make_sidebar_row(self, title, subtitle, on_click, icon=None, pixmap=None,
+                           on_remove=None, status=None, show_unread=False, on_context=None,
+                           vpn=False) -> QWidget:
+        row = QWidget()
+        row.setFixedHeight(52)
+        row.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(8)
+
+        avatar_wrap = QWidget()
+        avatar_wrap.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
+        avatar_wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        avatar_wrap.setStyleSheet("background: transparent;")
+        if icon:
+            icon_label = QLabel(icon, avatar_wrap)
+            icon_label.setFont(qfont("Regular", 16))
+            icon_label.setGeometry(0, 0, AVATAR_SIZE, AVATAR_SIZE)
+            icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        elif pixmap is not None:
+            img_label = QLabel(avatar_wrap)
+            img_label.setPixmap(pixmap)
+            img_label.setGeometry(0, 0, AVATAR_SIZE, AVATAR_SIZE)
+
+        dot = None
+        if status is not None:
+            dot_color = self._status_color(status)
+            dot = QLabel(avatar_wrap)
+            dot.setFixedSize(10, 10)
+            dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 5px; border: 2px solid {theme.sidebar.row_background};")
+            dot.move(AVATAR_SIZE - 10, AVATAR_SIZE - 10)
+
+        layout.addWidget(avatar_wrap)
+
+        text_layout = QVBoxLayout()
+        text_layout.setSpacing(0)
+        name_lbl = plain_label(title)
+        name_lbl.setFont(qfont("SemiBold", 10))
+        sub_lbl = plain_label(subtitle)
+        sub_lbl.setFont(qfont("Regular", 8))
+        sub_lbl.setStyleSheet(f"color: {theme.text.muted};")
+        if vpn:
+            name_row = QHBoxLayout()           # nama + badge VPN di sampingnya
+            name_row.setContentsMargins(0, 0, 0, 0)
+            name_row.setSpacing(5)
+            name_row.addWidget(name_lbl)
+            name_row.addWidget(make_vpn_badge(), 0, Qt.AlignmentFlag.AlignVCenter)
+            name_row.addStretch(1)
+            text_layout.addLayout(name_row)
+        else:
+            text_layout.addWidget(name_lbl)
+        text_layout.addWidget(sub_lbl)
+        layout.addLayout(text_layout, stretch=1)
+
+        if show_unread:
+            unread_dot = QLabel("●")
+            unread_dot.setStyleSheet(f"color: {theme.status.unread};")
+            layout.addWidget(unread_dot)
+
+        if on_remove:
+            btn_remove = QPushButton("✕")
+            btn_remove.setFixedSize(20, 20)
+            btn_remove.setStyleSheet(
+                f"QPushButton {{ color: {theme.status.failed}; background: transparent; border: none; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {theme.sidebar.remove_hover}; border-radius: 10px; }}"
+            )
+            # clicked mengirim argumen "checked" (bool); jangan sampai menimpa default lambda pemanggil
+            btn_remove.clicked.connect(lambda _checked=False, cb=on_remove: cb())
+            layout.addWidget(btn_remove)
+
+        def mouse_press(event, cb=on_click):
+            if event.button() == Qt.MouseButton.LeftButton:
+                cb()
+        row.mousePressEvent = mouse_press
+        if on_context:
+            row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            row.customContextMenuRequested.connect(lambda pt, r=row, cb=on_context: cb(r.mapToGlobal(pt)))
+
+        row.setObjectName("sidebarRow")
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row.setStyleSheet(f"""
+            QWidget#sidebarRow {{ background-color: {theme.sidebar.row_background}; }}
+            QWidget#sidebarRow:hover {{ background-color: {theme.sidebar.row_hover}; }}
+        """)
+        for child in row.findChildren(QLabel):
+            if child is dot:
+                continue   # titik status memakai background-color sendiri; jangan ditimpa transparan
+            child.setStyleSheet(child.styleSheet() + " background: transparent;")
+
+        return row

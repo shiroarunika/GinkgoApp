@@ -1,0 +1,291 @@
+import os
+import sys
+import ctypes
+import tempfile
+import threading
+from ctypes import wintypes
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+# ------------------------------------------------------------------
+# LOGGING
+# In a windowed build without a console nothing printed is visible, so every warning goes to the
+# shared application log (logs/ginkgo.log), which makes "the toast did not appear" or "the taskbar
+# did not flash" readable after the fact. The temp file below is only a last resort when the
+# application log itself cannot be imported.
+try:
+    from data import userdata as userdata
+except Exception:
+    userdata = None
+_FALLBACK_LOG_PATH = os.path.join(tempfile.gettempdir(), "notif_helper.log")
+
+
+def _log(msg: str):
+    if userdata is not None:
+        try:
+            userdata.log(msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+    try:
+        with open(_FALLBACK_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------
+# IMPORT OPSIONAL
+# Menangkap Exception (bukan hanya ImportError) dan mencatat error
+# aslinya. Pada build PyInstaller, kegagalan biasanya bukan karena
+# library tidak terpasang, tetapi karena modul winrt tidak ikut
+# terbawa (perlu --collect-all win11toast / hidden import).
+try:
+    from win11toast import notify as _win11_notify
+    TOAST_AVAILABLE = True
+except Exception as _e:
+    TOAST_AVAILABLE = False
+    _log(f"[WARN] win11toast could not be imported: {type(_e).__name__}: {_e}")
+    _log("       If it is not installed: pip install win11toast")
+    _log("       If it is installed and this is a built app, add")
+    _log("       --collect-all win11toast to the PyInstaller command.")
+
+try:
+    import winsound
+    WINSOUND_AVAILABLE = True
+except ImportError:
+    WINSOUND_AVAILABLE = False  # bukan Windows, atau winsound tidak tersedia
+
+
+from core.paths import resource_path as _resource_path
+
+
+# ------------------------------------------------------------------
+# SUARA
+# Taruh file .wav (BUKAN .mp3) di supportfile/notif_sound.wav.
+NOTIF_SOUND_FILENAME = "notif_sound.wav"
+
+# PlaySound bersifat per-proses: suara baru memotong suara yang sedang
+# berjalan. Lock ini membuat notifikasi yang datang saat suara masih
+# diputar dilewati suaranya (toast tetap muncul), bukan saling potong.
+_sound_lock = threading.Lock()
+
+
+def _play_notification_sound():
+    """Putar suara notifikasi custom dari supportfile/. Diam saja bila
+    file tidak ada atau winsound tidak tersedia."""
+    if not WINSOUND_AVAILABLE:
+        return
+
+    sound_path = _resource_path(os.path.join("assets", NOTIF_SOUND_FILENAME))
+    if not os.path.exists(sound_path):
+        sound_path = _resource_path(os.path.join("assets", "icons", NOTIF_SOUND_FILENAME))
+    if not os.path.exists(sound_path):
+        return
+
+    def _play():
+        # Non-blocking: kalau suara sebelumnya masih jalan, lewati.
+        if not _sound_lock.acquire(blocking=False):
+            return
+        try:
+            # Mode sinkron: aman karena sudah berada di thread sendiri,
+            # dan lock baru dilepas setelah suara benar-benar selesai.
+            winsound.PlaySound(sound_path, winsound.SND_FILENAME)
+        except Exception as e:
+            _log(f"[WARN] Failed to play the notification sound: {e}")
+        finally:
+            _sound_lock.release()
+
+    threading.Thread(target=_play, daemon=True).start()
+
+
+# ------------------------------------------------------------------
+# TOAST
+# win11toast.notify() menunggu sampai toast ditutup/di-klik. Bila Focus
+# Assist aktif atau toast diabaikan, thread bisa menggantung lama.
+# Batasi jumlah thread toast yang aktif agar tidak menumpuk.
+_MAX_TOAST_THREADS = 3
+_toast_slots = threading.BoundedSemaphore(_MAX_TOAST_THREADS)
+
+
+HIDDEN_CONTEXT_TEXT = "Message"
+
+
+def _show_context() -> bool:
+    """[notification] show_context (read on every toast). Any failure -> show the text, as before."""
+    try:
+        from config import reader as configreader
+        return configreader.get_show_notification_context()
+    except Exception:
+        return True
+
+
+def show_toast(title: str, message: str, enabled: bool = True, popup: bool = True, sound: bool = True):
+    """
+    Tampilkan toast Windows + putar suara custom (jika ada).
+    Keduanya berjalan di thread terpisah agar UI utama tidak tertahan.
+
+    enabled = saklar utama (Settings). popup / sound = pilihan per kontak; default keduanya
+    hidup, jadi pemanggil lama tidak berubah perilakunya.
+    """
+    if not enabled:
+        return
+
+    if not _show_context():
+        message = HIDDEN_CONTEXT_TEXT     # Security setting "Show context on notification" is off
+
+    if sound:
+        _play_notification_sound()
+
+    if not popup or not TOAST_AVAILABLE:
+        return
+
+    if not _toast_slots.acquire(blocking=False):
+        # Sudah ada terlalu banyak toast yang belum ditutup.
+        return
+
+    def _show():
+        try:
+            # audio silent: suara bawaan toast dimatikan karena suara
+            # custom sudah diputar oleh _play_notification_sound().
+            _win11_notify(title, message, duration="short", audio={"silent": "true"})
+        except Exception as e:
+            _log(f"[WARN] Failed to show the toast notification: {e}")
+        finally:
+            _toast_slots.release()
+
+    threading.Thread(target=_show, daemon=True).start()
+
+
+# ------------------------------------------------------------------
+# TASKBAR FLASH
+FLASHW_STOP = 0
+FLASHW_CAPTION = 0x00000001
+FLASHW_TRAY = 0x00000002
+FLASHW_ALL = FLASHW_CAPTION | FLASHW_TRAY
+FLASHW_TIMERNOFG = 0x0000000C  # kedip terus sampai window difokuskan user
+GA_ROOT = 2
+
+
+class FLASHWINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("hwnd", wintypes.HWND),
+        ("dwFlags", wintypes.DWORD),
+        ("uCount", wintypes.UINT),
+        ("dwTimeout", wintypes.DWORD),
+    ]
+
+
+_user32 = None
+_user32_lock = threading.Lock()
+
+
+def _get_user32():
+    """Siapkan user32 dengan argtypes/restype yang benar (sekali saja).
+    Tanpa ini ctypes menganggap semua nilai sebagai int 32-bit, sehingga
+    HWND di Python 64-bit bisa terpotong dan memanggil window yang salah
+    atau gagal tanpa pesan error."""
+    global _user32
+    if _user32 is not None:
+        return _user32
+    with _user32_lock:
+        if _user32 is None:
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u.GetAncestor.restype = wintypes.HWND
+            u.IsWindow.argtypes = [wintypes.HWND]
+            u.IsWindow.restype = wintypes.BOOL
+            u.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+            u.FlashWindowEx.restype = wintypes.BOOL
+            _user32 = u
+    return _user32
+
+
+# Cache HWND per window. winId() milik Qt hanya aman dipanggil dari
+# thread GUI, sedangkan flash_taskbar() sering dipanggil dari thread
+# jaringan. Dengan cache, thread lain cukup memakai HWND yang sudah
+# diambil (FlashWindowEx sendiri aman dipanggil dari thread mana pun).
+_hwnd_cache = {}
+
+
+def _resolve_hwnd(window):
+    """Ambil HWND top-level dari window Qt atau Tkinter. Hanya boleh
+    menyentuh API toolkit dari thread GUI."""
+    if hasattr(window, "winId"):
+        hwnd = int(window.winId())       # Qt
+    elif hasattr(window, "winfo_id"):
+        hwnd = int(window.winfo_id())    # Tkinter
+    else:
+        raise TypeError(f"unrecognized window type: {type(window)}")
+
+    # GA_ROOT mengembalikan window top-level yang sebenarnya, benar untuk
+    # Qt maupun Tkinter. GetParent (versi lama) mengembalikan OWNER, yang
+    # bisa window lain, sehingga window yang salah yang berkedip.
+    root = _get_user32().GetAncestor(hwnd, GA_ROOT)
+    return int(root) if root else hwnd
+
+
+def prepare_taskbar_flash(window):
+    """PANGGIL SEKALI dari thread GUI setelah window.show(), misalnya
+    di akhir __init__ window utama atau setelah show(). Setelah itu
+    flash_taskbar() aman dipanggil dari thread mana pun."""
+    if not IS_WINDOWS:
+        return
+    try:
+        _hwnd_cache[id(window)] = _resolve_hwnd(window)
+    except Exception as e:
+        _log(f"[WARN] prepare_taskbar_flash failed: {e}")
+
+
+def flash_taskbar(window, stop: bool = False):
+    """
+    Membuat ikon aplikasi di taskbar berkedip sampai user memfokuskan
+    window, atau sampai flash_taskbar(window, stop=True) dipanggil.
+
+    Catatan: Windows tidak berkedip bila window SEDANG aktif (fokus).
+    Saat menguji, pindah dulu ke aplikasi lain atau minimize window.
+
+    window: Qt (QMainWindow/QWidget) atau Tkinter (Tk root).
+    """
+    if not IS_WINDOWS:
+        return
+
+    try:
+        hwnd = _hwnd_cache.get(id(window))
+
+        if hwnd is None:
+            # Cache belum ada. Hanya aman mengambil HWND dari thread
+            # utama (thread GUI). Dari thread lain, lewati dengan
+            # peringatan jelas daripada crash atau berperilaku acak.
+            if threading.current_thread() is not threading.main_thread():
+                _log("[WARN] flash_taskbar was called from a non-GUI thread "
+                     "before prepare_taskbar_flash(window). Call "
+                     "prepare_taskbar_flash(window) once on the GUI thread.")
+                return
+            hwnd = _resolve_hwnd(window)
+            _hwnd_cache[id(window)] = hwnd
+
+        user32 = _get_user32()
+
+        if not user32.IsWindow(hwnd):
+            # Window sudah dihancurkan/dibuat ulang: buang cache.
+            _hwnd_cache.pop(id(window), None)
+            _log("[WARN] flash_taskbar: the HWND is no longer valid.")
+            return
+
+        info = FLASHWINFO()
+        info.cbSize = ctypes.sizeof(FLASHWINFO)
+        info.hwnd = hwnd
+        info.dwFlags = FLASHW_STOP if stop else (FLASHW_ALL | FLASHW_TIMERNOFG)
+        info.uCount = 0
+        info.dwTimeout = 0
+
+        user32.FlashWindowEx(ctypes.byref(info))
+    except Exception as e:
+        _log(f"[WARN] Failed to flash the taskbar: {e}")

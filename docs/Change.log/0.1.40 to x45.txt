@@ -1,0 +1,2 @@
+- Exclude embedded text and paste the link
+- Startup stability and system performance
