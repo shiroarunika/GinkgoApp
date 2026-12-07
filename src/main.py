@@ -6,6 +6,13 @@ _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+# Dipanggil menu klik kanan File Explorer ("Copy folder link"): proses sesaat yang hanya menyalin link ke
+# clipboard lalu keluar. Harus paling awal, sebelum crashlog dan Qt diimpor, supaya cepat dan tidak
+# membuka jendela. Flag yang sama dengan core.explorer_menu.CLI_FLAG (dijaga oleh tests/test_explorer_menu.py).
+if len(sys.argv) > 1 and sys.argv[1] == "--copy-explorer-link":
+    from core import explorer_menu
+    sys.exit(explorer_menu.run_cli(sys.argv[2:]))
+
 # Failure logging comes first, so even an error while importing the rest ends up in logs/ginkgo.log.
 try:
     from core import crashlog as crashlog
@@ -213,6 +220,12 @@ def main() -> int:
 
     if crashlog is not None:
         crashlog.mark_session_start()      # session header + "previous session crashed" check
+
+    try:                                   # menu Explorer yang pernah dinyalakan tetapi menunjuk ke lokasi lama
+        from core import explorer_menu
+        explorer_menu.repair()
+    except Exception as exc:               # noqa: BLE001 - tidak boleh menghalangi aplikasi terbuka
+        userdata.log_exception("Repairing the Explorer menu entries failed", exc)
 
     # Stage 0: show the splash first, then load fonts.
     splash = SplashWindow()
