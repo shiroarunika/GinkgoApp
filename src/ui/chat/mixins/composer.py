@@ -4,6 +4,7 @@ import uuid
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
+from utils import unc_detect as unc_detect
 from utils import unc_paths as unc_paths
 from networking.sanitize import MAX_TEXT_LEN
 
@@ -80,10 +81,21 @@ class ComposerMixin:
             self.scroll_manager.begin(("bottom",), ms=300)
         self.text_input.setFocus()
 
+    def _peer_ips(self) -> set:
+        """IP semua peer yang dikenal: host yang boleh dicek oleh deteksi UNC lanjutan."""
+        try:
+            with self.net.peers_lock:
+                return {str(info["ip"]) for info in self.net.peers.values() if isinstance(info, dict) and info.get("ip")}
+        except Exception:      # noqa: BLE001 - daftar peer tak tersedia: hanya aturan IP privat / nama pendek
+            return set()
+
     def _convert_paste_to_unc(self, text: str):
         """Dipanggil kotak ketik sebelum paste. Teks pengganti (link UNC) atau None = paste apa adanya.
         Dialog hanya muncul kalau SELURUH teks paste adalah satu path folder berawalan 'X:\\' DAN
         foldernya ada di dalam folder yang di-share. Cek awalan dulu (instan) sebelum hal lain."""
+        if configreader.unc_advanced_detection and unc_detect.looks_like_candidate(text):
+            # Teks berawalan \\ (atau "\\): cari path UNC-nya (maks. 0,4 detik, lihat utils/unc_detect.py).
+            return unc_detect.resolve_paste(text, extra_hosts=self._peer_ips())
         mode = configreader.unc_paste_mode
         if mode == "off" or not unc_paths.looks_like_drive_path(text):
             return None
