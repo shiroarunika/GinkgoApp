@@ -12,6 +12,7 @@ from PySide6.QtGui import QPixmap, QIcon, QImage, QPainter, QPainterPath, QColor
 
 from config import reader as configreader
 from utils import icons as icons
+from utils import notif_helper as notif_helper
 from core import single_instance as single_instance
 from data import userdata as userdata
 from core import window_state as window_state
@@ -380,6 +381,14 @@ class MainWindow(QMainWindow):
             self.show()
         self.raise_()
         self.activateWindow()
+
+    def show_chat_page(self):
+        """Dipakai klik toast: tampilkan jendela (dari tray / minimize / di belakang aplikasi lain) dan pindah ke
+        halaman chat, apa pun halaman yang sedang terbuka (mis. Settings)."""
+        self._show_from_tray()
+        self.stack.setCurrentWidget(self.chat_app)
+        self.side_menu.hide()
+        notif_helper.bring_to_front(self)
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger,

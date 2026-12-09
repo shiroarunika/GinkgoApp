@@ -1,0 +1,230 @@
+"""Transport TCP untuk MessageService: listener, framing, batas koneksi, dan roaming."""
+import json
+import socket
+import threading
+import time
+
+from data import userdata as userdata
+
+from .cipher import NoMatchingKeyError, StaleMessageError
+from .shared import (MAX_CONNECTIONS_PER_IP, MAX_MESSAGE_SIZE, MESSAGE_FRAME_DEADLINE,
+                     MESSAGE_PORT, get_channel, prepare_listen_socket)
+
+LISTEN_BACKLOG = 128
+LISTEN_RETRY_MIN = 0.5
+LISTEN_RETRY_MAX = 10.0
+LISTEN_MAX_ACCEPT_ERRORS = 5
+STALE_LOG_INTERVAL = 30.0
+
+ROAMING_MAX_FRAME = 512 * 1024
+ROAMING_MAX_PARALLEL = 4
+ROAMING_FAIL_WINDOW = 60.0
+ROAMING_FAILS_PER_IP = 5
+ROAMING_FAILS_TOTAL = 30
+
+
+def recv_exact_by(conn: socket.socket, n: int, deadline: float) -> bytes:
+    """Baca persis n byte dengan batas waktu total `deadline` (monotonic)."""
+    chunks, remaining = [], n
+    while remaining > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out while reading the frame")
+        conn.settimeout(min(left, 10.0))
+        chunk = conn.recv(min(remaining, 65536))
+        if not chunk:
+            raise ConnectionError("Connection closed before all data was received.")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+class MessageTransport:
+    """Mengelola socket listener TCP pesan masuk dan dekripsi amplop awal."""
+
+    def __init__(self, ctx, peers, submit_fn, recv_pool, on_packet, allow_roaming_fn):
+        self._ctx = ctx
+        self._peers = peers
+        self._submit = submit_fn
+        self._recv_pool = recv_pool
+        self._on_packet = on_packet
+        self._allow_roaming = allow_roaming_fn
+        self._roaming_fails = []
+        self._roaming_lock = threading.Lock()
+        self._roaming_slots = threading.BoundedSemaphore(ROAMING_MAX_PARALLEL)
+        self._conn_counts = {}
+        self._conn_lock = threading.Lock()
+        self._unknown_logged = {}
+        self._stale_logged = {}
+        self._listen_error = None
+
+    def open_listen_socket(self):
+        """Buat dan bind socket listener, atau None jika gagal."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            prepare_listen_socket(sock)
+            sock.bind(("", MESSAGE_PORT))
+            sock.listen(LISTEN_BACKLOG)
+        except OSError as e:
+            sock.close()
+            self._listen_error = e
+            return None
+        return sock
+
+    def listen(self):
+        """Loop listener TCP dengan pemulihan otomatis jika bind/accept gagal."""
+        delay = LISTEN_RETRY_MIN
+        failures = 0
+        while self._ctx.running:
+            sock = self.open_listen_socket()
+            if sock is None:
+                failures += 1
+                if failures == 1 or failures % 6 == 0:
+                    userdata.log(f"[ERROR] Failed to bind message port {MESSAGE_PORT}: {self._listen_error}. "
+                                 "The port may be in use by another process; retrying automatically.")
+                if self._ctx.wait(delay):
+                    return
+                delay = min(delay * 2, LISTEN_RETRY_MAX)
+                continue
+            userdata.log(f"[INFO] Message listener (TCP) is active{' again' if failures else ''} on port {MESSAGE_PORT}.")
+            failures, delay = 0, LISTEN_RETRY_MIN
+            self._ctx.register_socket(sock)
+            try:
+                self.accept_loop(sock)
+            finally:
+                self._ctx.unregister_socket(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if not self._ctx.running:
+                return
+            userdata.log("[WARN] Message listener stopped because accept() kept failing; the socket is being rebuilt.")
+            if self._ctx.wait(LISTEN_RETRY_MIN):
+                return
+
+    def accept_loop(self, sock):
+        errors = 0
+        while self._ctx.running:
+            try:
+                conn, addr = sock.accept()
+            except OSError as e:
+                if not self._ctx.running:
+                    return
+                errors += 1
+                if errors >= LISTEN_MAX_ACCEPT_ERRORS:
+                    userdata.log(f"[WARN] accept() failed {errors} times in a row: {type(e).__name__}: {e}")
+                    return
+                if self._ctx.wait(0.2):
+                    return
+                continue
+            errors = 0
+            if not self._submit(self._recv_pool, self.handle_connection, conn, addr):
+                conn.close()
+                return
+
+    def _enter_connection(self, ip: str) -> bool:
+        with self._conn_lock:
+            count = self._conn_counts.get(ip, 0)
+            if count >= MAX_CONNECTIONS_PER_IP:
+                return False
+            self._conn_counts[ip] = count + 1
+            return True
+
+    def _leave_connection(self, ip: str):
+        with self._conn_lock:
+            count = self._conn_counts.get(ip, 0) - 1
+            if count > 0:
+                self._conn_counts[ip] = count
+            else:
+                self._conn_counts.pop(ip, None)
+
+    def _log_unknown_ip(self, ip: str):
+        now = time.monotonic()
+        last = self._unknown_logged.get(ip)
+        if last is not None and now - last < 30.0:
+            return
+        if len(self._unknown_logged) > 256:
+            self._unknown_logged = {k: t for k, t in self._unknown_logged.items() if now - t < 30.0}
+        self._unknown_logged[ip] = now
+        userdata.log(f"[WARN] Message connection from {ip} closed: not a known peer (it needs a key and must not be blocked).")
+
+    def _log_stale(self, peer_id: str, error: StaleMessageError):
+        now = time.monotonic()
+        last = self._stale_logged.get(peer_id)
+        if last is not None and now - last < STALE_LOG_INTERVAL:
+            return
+        if len(self._stale_logged) > 256:
+            self._stale_logged = {k: t for k, t in self._stale_logged.items() if now - t < STALE_LOG_INTERVAL}
+        self._stale_logged[peer_id] = now
+        userdata.log(f"[WARN] {error}. Check the Windows clock on both PCs.")
+
+    def _roaming_allowed(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self._roaming_lock:
+            self._roaming_fails = [f for f in self._roaming_fails if now - f[0] < ROAMING_FAIL_WINDOW]
+            return (len(self._roaming_fails) < ROAMING_FAILS_TOTAL
+                    and sum(1 for _t, i in self._roaming_fails if i == ip) < ROAMING_FAILS_PER_IP)
+
+    def open_packet(self, ip: str, data: bytes):
+        """Return (peer_id, plaintext) dengan dekripsi IP asal lalu fallback roaming."""
+        try:
+            return get_channel().open_from_ip(ip, data)
+        except NoMatchingKeyError:
+            if len(data) > ROAMING_MAX_FRAME or not self._allow_roaming() or not self._roaming_allowed(ip):
+                raise
+        try:
+            return get_channel().open_from_any(data)
+        except NoMatchingKeyError:
+            with self._roaming_lock:
+                self._roaming_fails.append((time.monotonic(), ip))
+            raise
+
+    def handle_connection(self, conn: socket.socket, addr):
+        """Baca satu frame terenkripsi dari koneksi TCP, dekripsi, dan teruskan ke dispatcher."""
+        ip = addr[0]
+        if not self._enter_connection(ip):
+            conn.close()
+            return
+        slot = False
+        try:
+            unknown_ip = not self._peers.keyed_peers_by_ip(ip)
+            if unknown_ip:
+                if self._allow_roaming() and self._roaming_allowed(ip):
+                    slot = self._roaming_slots.acquire(blocking=False)
+                if not slot:
+                    self._log_unknown_ip(ip)
+                    return
+            deadline = time.monotonic() + MESSAGE_FRAME_DEADLINE
+            conn.settimeout(10.0)
+            first = conn.recv(4)
+            if not first:
+                return
+            if len(first) < 4:
+                first += recv_exact_by(conn, 4 - len(first), deadline)
+            length = int.from_bytes(first, "big")
+            if length <= 0 or length > (ROAMING_MAX_FRAME if unknown_ip else MAX_MESSAGE_SIZE):
+                userdata.log(f"[WARN] Message from {ip} declares an unreasonable length ({length} bytes), rejected.")
+                return
+            data = recv_exact_by(conn, length, deadline)
+            try:
+                authed_id, data = self.open_packet(ip, data)
+            except StaleMessageError as e:
+                self._log_stale(e.peer_id, e)
+                return
+            except Exception as e:
+                userdata.log(f"[WARN] Packet from {ip} dropped: {e}")
+                return
+            packet = json.loads(data.decode("utf-8"))
+            self._on_packet(packet, addr, authed_id)
+        except (ConnectionError, socket.timeout, OSError) as e:
+            userdata.log(f"[WARN] Message connection from {ip} had a problem: {e}")
+        except json.JSONDecodeError:
+            userdata.log(f"[WARN] Message from {ip} is not valid JSON, ignored.")
+        except Exception as e:
+            userdata.log_exception(f"Unexpected error while handling a message from {ip}", e, "ERROR")
+        finally:
+            if slot:
+                self._roaming_slots.release()
+            self._leave_connection(ip)
+            conn.close()

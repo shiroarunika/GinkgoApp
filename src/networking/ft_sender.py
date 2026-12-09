@@ -1,0 +1,356 @@
+"""Pengiriman file & folder terenkripsi (private, group, dan broadcast) beserta pelacak progres."""
+import json
+import os
+import socket
+import threading
+import uuid
+
+from config import reader as configreader
+from data import userdata as userdata
+
+from .folder import scan_folder
+from .ft_helpers import CHUNK_SIZE, SEND_STALL_TIMEOUT, Throttle, get_file_sealer
+from .sanitize import looks_like_voicenote
+from .shared import FILE_PORT, MESSAGE_PORT, _send_framed_tcp, my_pp_version, run_async
+
+
+class SendTracker:
+    """Satu transfer yang terlihat di UI; menggabungkan progres semua tujuan."""
+
+    def __init__(self, emit_progress_fn, transfer_id, filepath, filesize, n_targets,
+                 peer_id=None, is_group=False, group_id="", is_folder=False):
+        self._emit_progress = emit_progress_fn
+        self.transfer_id = transfer_id
+        self.filepath = filepath
+        self.is_folder = is_folder
+        self.name = os.path.basename(os.path.normpath(filepath)) or filepath
+        self.filesize = filesize
+        self.peer_id = peer_id
+        self.is_group = is_group
+        self.group_id = group_id
+        self._done = [0] * n_targets
+        self._outcome = [None] * n_targets
+        self._transferring = False
+        self.final_state = None
+        self._lock = threading.Lock()
+        self._throttle = Throttle()
+        self._emit("waiting")
+
+    def _emit(self, state: str):
+        self._emit_progress(
+            transfer_id=self.transfer_id, direction="send", state=state,
+            done=sum(self._done), total=self.filesize * len(self._done),
+            name=self.name, peer_id=self.peer_id, is_group=self.is_group,
+            group_id=self.group_id, path=self.filepath, is_folder=self.is_folder,
+        )
+
+    def progress(self, idx: int, done: int):
+        with self._lock:
+            self._done[idx] = done
+            self._transferring = True
+            ready = self._throttle.ready()
+        if ready:
+            self._emit("transferring")
+
+    def finish(self, idx: int, outcome: str):
+        with self._lock:
+            self._outcome[idx] = outcome
+            if outcome == "done":
+                self._done[idx] = self.filesize
+            finished = all(o is not None for o in self._outcome)
+            self.final_state = None
+            if finished:
+                if "done" in self._outcome:
+                    self.final_state = "done"
+                elif all(o == "rejected" for o in self._outcome):
+                    self.final_state = "rejected"
+                else:
+                    self.final_state = "failed"
+        if self.final_state:
+            self._emit(self.final_state)
+        elif self._throttle.ready():
+            self._emit("transferring" if self._transferring else "waiting")
+
+    def fail_no_targets(self):
+        self.final_state = "failed"
+        self._emit("failed")
+
+
+class FileSender:
+    """Mengelola pengiriman file dan folder ke satu peer, grup, atau broadcast."""
+
+    def __init__(self, ctx, peers, offers, emit_progress_fn):
+        self._ctx = ctx
+        self._peers = peers
+        self._offers = offers
+        self._emit_progress = emit_progress_fn
+
+    def _pairs_for_ips(self, target_ips: list) -> list:
+        pairs = []
+        for ip in dict.fromkeys(target_ips):
+            peer_id = self._peers.peer_for_ip(ip)
+            if peer_id is None:
+                userdata.log(f"[WARN] Destination {ip} skipped: no peer with a verified key at that IP.")
+                continue
+            pairs.append((peer_id, ip))
+        return pairs
+
+    def offer_and_wait(self, target_ip, offer_payload, transfer_id, peer_id) -> str:
+        entry = {"event": threading.Event(), "status": "pending", "ip": target_ip, "peer_id": peer_id}
+        self._offers.pending_offers[transfer_id] = entry
+        try:
+            if not _send_framed_tcp(target_ip, MESSAGE_PORT, offer_payload, peer_id=peer_id):
+                userdata.log(f"[WARN] File offer to {target_ip} was not delivered (unreachable?).")
+                return "failed"
+            entry["event"].wait(timeout=configreader.file_approval_timeout)
+        finally:
+            self._offers.pending_offers.pop(transfer_id, None)
+        if entry["status"] == "rejected":
+            return "rejected"
+        if entry["status"] != "accepted":
+            userdata.log(f"[WARN] File offer to {target_ip} was not answered in time.")
+            return "failed"
+        return "accepted"
+
+    def send_file(self, peer_id: str, filepath: str, is_pp: bool = False, transfer_id: str = None,
+                  is_voicenote: bool = False) -> bool:
+        tracker = None
+        if not is_pp:
+            try:
+                size = os.path.getsize(filepath)
+            except OSError as e:
+                userdata.log(f"[WARN] The file could not be read: {e}")
+                size = 0
+            tracker = SendTracker(self._emit_progress, transfer_id or uuid.uuid4().hex,
+                                  filepath, size, 1, peer_id=peer_id)
+        peer = self._peers.get(peer_id)
+        ip = self._peers.reachable_ip(peer_id) if peer is not None else None
+        if peer is None or ip is None:
+            reason = "is unknown" if peer is None else "has no valid IP (blocked / its IP is used by another peer)"
+            userdata.log(f"[WARN] Sending the file failed: peer {peer_id!r} {reason}.")
+            if tracker:
+                tracker.finish(0, "failed")
+            return False
+        return self._run_one(ip, filepath, tracker, 0, is_pp=is_pp, peer_id=peer_id,
+                             is_voicenote=is_voicenote) == "done"
+
+    def send_group_file(self, group_id: str, members_ids: list, filepath: str, transfer_id: str = None,
+                        is_voicenote: bool = False):
+        pairs, missing = self._peers.resolve_targets(members_ids, exclude_id=self._ctx.my_id)
+        if missing:
+            userdata.log(f"[WARN] {len(missing)} group member(s) have no known IP, skipped.")
+        self._send_to_many(pairs, filepath, transfer_id, is_group=True, group_id=group_id,
+                           is_voicenote=is_voicenote)
+
+    def send_broadcast_file(self, target_ips: list, filepath: str, transfer_id: str = None,
+                            is_voicenote: bool = False):
+        self._send_to_many(self._pairs_for_ips(target_ips), filepath, transfer_id, is_voicenote=is_voicenote)
+
+    def _send_to_many(self, pairs: list, filepath: str, transfer_id, **kwargs):
+        targets = [(pid, ip) for pid, ip in pairs if ip != self._ctx.local_ip]
+        try:
+            size = os.path.getsize(filepath)
+        except OSError as e:
+            userdata.log(f"[WARN] The file could not be read: {e}")
+            size = 0
+        tracker = SendTracker(self._emit_progress, transfer_id or uuid.uuid4().hex, filepath, size, len(targets),
+                              is_group=kwargs.get("is_group", False), group_id=kwargs.get("group_id", ""))
+        if not targets:
+            tracker.fail_no_targets()
+            return
+        for idx, (pid, ip) in enumerate(targets):
+            run_async(self._run_one, ip, filepath, tracker, idx, peer_id=pid, **kwargs)
+
+    def _run_one(self, target_ip, filepath, tracker, idx, **kwargs) -> str:
+        try:
+            outcome = self.send_file_to_ip(target_ip, filepath, tracker=tracker, idx=idx, **kwargs)
+        except Exception as e:
+            userdata.log(f"[WARN] Sending a file to {target_ip} failed: {type(e).__name__}: {e}")
+            outcome = "failed"
+        if tracker:
+            tracker.finish(idx, outcome)
+        return outcome
+
+    def send_file_to_ip(self, target_ip, filepath, is_pp=False, is_group=False, group_id="",
+                        tracker=None, idx=0, peer_id=None, is_voicenote=False) -> str:
+        if is_voicenote and not looks_like_voicenote(filepath):
+            userdata.log("[WARN] Voice message not sent: the file is not a valid 16 kHz mono 16-bit WAV.")
+            return "failed"
+        filename = os.path.basename(filepath)
+        filesize = os.path.getsize(filepath)
+        transfer_id = uuid.uuid4().hex
+
+        offer_payload = {
+            "type": "file_offer", "id": self._ctx.my_id, "name": filename,
+            "size": filesize, "is_pp": is_pp, "transfer_id": transfer_id,
+        }
+        if is_voicenote:
+            offer_payload["is_voicenote"] = True
+        if is_group:
+            offer_payload["is_group"] = True
+            offer_payload["group_id"] = group_id
+
+        outcome = self.offer_and_wait(target_ip, offer_payload, transfer_id, peer_id)
+        if outcome != "accepted":
+            return outcome
+
+        header_dict = {"id": self._ctx.my_id, "name": filename, "size": filesize,
+                       "is_pp": is_pp, "transfer_id": transfer_id}
+        if is_pp:
+            header_dict["pp_ver"] = my_pp_version()
+        if is_voicenote:
+            header_dict["is_voicenote"] = True
+        if is_group:
+            header_dict["is_group"] = True
+            header_dict["group_id"] = group_id
+
+        sealer = get_file_sealer(target_ip, peer_id)
+        if sealer is None:
+            return "failed"
+        try:
+            f = open(filepath, "rb")
+        except OSError as e:
+            userdata.log(f"[WARN] File {filename!r} could not be opened for sending: {e}")
+            return "failed"
+
+        header = json.dumps(header_dict).encode("utf-8")
+        self._offers.register_result(transfer_id, target_ip, peer_id)
+        try:
+            with f:
+                if os.fstat(f.fileno()).st_size != filesize:
+                    userdata.log(f"[WARN] File {filename!r} changed size since it was offered; sending cancelled.")
+                    return "failed"
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(3.0)
+                    sock.connect((target_ip, FILE_PORT))
+                    sock.settimeout(SEND_STALL_TIMEOUT)
+                    sock.sendall(sealer.prefix)
+                    sock.sendall(sealer.seal(header))
+                    sent, remaining = 0, filesize
+                    while remaining:
+                        chunk = f.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise OSError(f"{filename!r} shrank while it was being sent")
+                        sock.sendall(sealer.seal(chunk))
+                        remaining -= len(chunk)
+                        sent += len(chunk)
+                        if tracker:
+                            tracker.progress(idx, sent)
+                finally:
+                    sock.close()
+            return self._offers.confirm_result(transfer_id, target_ip)
+        finally:
+            self._offers.drop_result(transfer_id)
+
+    # ------------------------------------------------------------------
+    # Pengiriman folder
+    def send_folder(self, peer_id: str, folder: str, transfer_id: str = None) -> bool:
+        scan = scan_folder(folder)
+        tracker = SendTracker(self._emit_progress, transfer_id or uuid.uuid4().hex, folder, scan.total, 1,
+                              peer_id=peer_id, is_folder=True)
+        peer = self._peers.get(peer_id)
+        ip = self._peers.reachable_ip(peer_id) if peer is not None else None
+        if peer is None or ip is None or not scan.files or scan.too_many:
+            userdata.log(f"[WARN] Sending the folder failed: peer {peer_id!r} is invalid, or the folder is empty / has too many files.")
+            tracker.finish(0, "failed")
+            return False
+        return self._run_folder(ip, folder, scan, tracker, 0, peer_id=peer_id) == "done"
+
+    def send_group_folder(self, group_id: str, members_ids: list, folder: str, transfer_id: str = None):
+        pairs, missing = self._peers.resolve_targets(members_ids, exclude_id=self._ctx.my_id)
+        if missing:
+            userdata.log(f"[WARN] {len(missing)} group member(s) have no known IP, skipped.")
+        run_async(self._send_folder_to_many, pairs, folder, transfer_id, is_group=True, group_id=group_id)
+
+    def send_broadcast_folder(self, target_ips: list, folder: str, transfer_id: str = None):
+        run_async(self._send_folder_to_many, self._pairs_for_ips(target_ips), folder, transfer_id)
+
+    def _send_folder_to_many(self, pairs: list, folder: str, transfer_id, **kwargs):
+        targets = [(pid, ip) for pid, ip in pairs if ip != self._ctx.local_ip]
+        scan = scan_folder(folder)
+        tracker = SendTracker(self._emit_progress, transfer_id or uuid.uuid4().hex, folder, scan.total,
+                              max(1, len(targets)), is_group=kwargs.get("is_group", False),
+                              group_id=kwargs.get("group_id", ""), is_folder=True)
+        if not targets or not scan.files or scan.too_many:
+            tracker.fail_no_targets()
+            return
+        for idx, (pid, ip) in enumerate(targets):
+            run_async(self._run_folder, ip, folder, scan, tracker, idx, peer_id=pid, **kwargs)
+
+    def _run_folder(self, target_ip, folder, scan, tracker, idx, **kwargs) -> str:
+        try:
+            outcome = self._send_folder_to_ip(target_ip, folder, scan, tracker, idx, **kwargs)
+        except Exception as e:
+            userdata.log(f"[WARN] Sending a folder to {target_ip} failed: {type(e).__name__}: {e}")
+            outcome = "failed"
+        tracker.finish(idx, outcome)
+        return outcome
+
+    def _send_folder_to_ip(self, target_ip, folder, scan, tracker, idx, is_group=False, group_id="",
+                           peer_id=None) -> str:
+        transfer_id = uuid.uuid4().hex
+        name = tracker.name
+        offer_payload = {"type": "file_offer", "id": self._ctx.my_id, "name": name, "size": scan.total,
+                         "is_pp": False, "transfer_id": transfer_id,
+                         "is_folder": True, "file_count": len(scan.files)}
+        if is_group:
+            offer_payload["is_group"] = True
+            offer_payload["group_id"] = group_id
+        outcome = self.offer_and_wait(target_ip, offer_payload, transfer_id, peer_id)
+        if outcome != "accepted":
+            return outcome
+
+        header_dict = {"id": self._ctx.my_id, "name": name, "size": scan.total, "is_pp": False,
+                       "transfer_id": transfer_id, "folder": True, "count": len(scan.files)}
+        if is_group:
+            header_dict["is_group"] = True
+            header_dict["group_id"] = group_id
+        sealer = get_file_sealer(target_ip, peer_id)
+        if sealer is None:
+            return "failed"
+
+        self._offers.register_result(transfer_id, target_ip, peer_id)
+        try:
+            return self._stream_folder(target_ip, folder, scan, tracker, idx, sealer, header_dict,
+                                       name, transfer_id)
+        finally:
+            self._offers.drop_result(transfer_id)
+
+    def _stream_folder(self, target_ip, folder, scan, tracker, idx, sealer, header_dict, name,
+                       transfer_id) -> str:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(3.0)
+            sock.connect((target_ip, FILE_PORT))
+            sock.settimeout(SEND_STALL_TIMEOUT)
+            sock.sendall(sealer.prefix)
+            sock.sendall(sealer.seal(json.dumps(header_dict).encode("utf-8")))
+
+            sent = skipped = 0
+            for full, rel, size in scan.files:
+                try:
+                    f = open(full, "rb")
+                except OSError:
+                    skipped += 1
+                    continue
+                with f:
+                    if os.fstat(f.fileno()).st_size != size:
+                        skipped += 1
+                        continue
+                    sock.sendall(sealer.seal(json.dumps({"rel": rel, "size": size}).encode("utf-8")))
+                    remaining = size
+                    while remaining:
+                        chunk = f.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise OSError(f"{rel} shrank while it was being sent")
+                        sock.sendall(sealer.seal(chunk))
+                        remaining -= len(chunk)
+                        sent += len(chunk)
+                        tracker.progress(idx, sent)
+            sock.sendall(sealer.seal(json.dumps({"end": True}).encode("utf-8")))
+            if skipped:
+                userdata.log(f"[WARN] Folder {name!r} to {target_ip}: {skipped} file(s) skipped (changed/unreadable).")
+        finally:
+            sock.close()
+        return self._offers.confirm_result(transfer_id, target_ip)

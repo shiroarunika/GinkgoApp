@@ -26,3 +26,4 @@ class ChatSignals(QObject):
     startup_warning = Signal(str)
     data_warning = Signal(str)                           # masalah baca/tulis data lokal (histori dll.)
     security_event = Signal(str, str, str)               # kind, peer_id, username
+    toast_clicked = Signal(str)                          # target_id: toast pesan diklik (dari thread Windows)

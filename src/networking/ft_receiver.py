@@ -1,0 +1,337 @@
+"""Penerima data file & folder terenkripsi lewat TCP (FILE_PORT)."""
+import json
+import os
+import socket
+import threading
+import uuid
+
+from data import userdata as userdata
+
+from .cipher import PREFIX_LEN
+from .folder import safe_relpath
+from .ft_helpers import (LISTEN_MAX_ACCEPT_ERRORS, LISTEN_RETRY_MAX, LISTEN_RETRY_MIN,
+                         MAX_CONCURRENT_RECEIVES, MAX_DATA_FRAME, MAX_HEADER_FRAME,
+                         Throttle, claim_unique_path, recv_frame,
+                         remove_stale_profile_files)
+from .sanitize import MAX_ID_LEN, clean_str, looks_like_image, looks_like_voicenote, safe_filename
+from .shared import FILE_PORT, _recv_exact, get_channel, prepare_listen_socket, run_async
+
+
+class FileReceiver:
+    """Listener TCP FILE_PORT dan pembaca stream file/folder terenkripsi."""
+
+    def __init__(self, ctx, peers, offers, emit_progress_fn):
+        self._ctx = ctx
+        self._peers = peers
+        self._offers = offers
+        self._emit_progress = emit_progress_fn
+        self._listen_error = None
+        self._recv_sem = threading.BoundedSemaphore(MAX_CONCURRENT_RECEIVES)
+
+    def open_listen_socket(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            prepare_listen_socket(sock)
+            sock.bind(("", FILE_PORT))
+            sock.listen(100)
+        except OSError as e:
+            sock.close()
+            self._listen_error = e
+            return None
+        return sock
+
+    def listen(self):
+        delay, failures = LISTEN_RETRY_MIN, 0
+        while self._ctx.running:
+            sock = self.open_listen_socket()
+            if sock is None:
+                failures += 1
+                if failures == 1 or failures % 6 == 0:
+                    userdata.log(f"[ERROR] Failed to bind file port {FILE_PORT}: {self._listen_error}. "
+                                 "The port may be in use by another process; retrying automatically.")
+                if self._ctx.wait(delay):
+                    return
+                delay = min(delay * 2, LISTEN_RETRY_MAX)
+                continue
+            if failures:
+                userdata.log(f"[INFO] File listener (TCP) is active again on port {FILE_PORT}.")
+            failures, delay = 0, LISTEN_RETRY_MIN
+            self._ctx.register_socket(sock)
+            try:
+                self.accept_loop(sock)
+            finally:
+                self._ctx.unregister_socket(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if not self._ctx.running:
+                return
+            userdata.log("[WARN] File listener stopped because accept() kept failing; the socket is being rebuilt.")
+            if self._ctx.wait(LISTEN_RETRY_MIN):
+                return
+
+    def accept_loop(self, sock):
+        errors = 0
+        while self._ctx.running:
+            try:
+                conn, addr = sock.accept()
+            except OSError as e:
+                if not self._ctx.running:
+                    return
+                errors += 1
+                if errors >= LISTEN_MAX_ACCEPT_ERRORS:
+                    userdata.log(f"[WARN] accept() for file data failed {errors} times in a row: {type(e).__name__}: {e}")
+                    return
+                if self._ctx.wait(0.2):
+                    return
+                continue
+            errors = 0
+            run_async(self.receive_file, conn, addr)
+
+    def receive_file(self, conn: socket.socket, addr):
+        if not self._offers.has_pending_from(addr[0]):
+            userdata.log(f"[WARN] File data connection from {addr[0]} has no approved offer, closed.")
+            conn.close()
+            return
+        if not self._recv_sem.acquire(blocking=False):
+            userdata.log(f"[WARN] Too many simultaneous file receptions, connection from {addr[0]} closed.")
+            conn.close()
+            return
+        try:
+            self.receive_file_locked(conn, addr)
+        finally:
+            self._recv_sem.release()
+
+    def _decrypt_header(self, conn: socket.socket, ip: str):
+        prefix = _recv_exact(conn, PREFIX_LEN)
+        header_ct = recv_frame(conn, MAX_HEADER_FRAME)
+        try:
+            candidates = get_channel().file_openers_for_ip(ip, prefix)
+        except Exception as e:
+            userdata.log(f"[WARN] File data connection from {ip} rejected: {e}")
+            return None, None, None
+        for cand_id, cand_opener in candidates:
+            try:
+                header_data = cand_opener.open(header_ct)
+                return cand_opener, cand_id, json.loads(header_data.decode("utf-8"))
+            except Exception:
+                continue
+        userdata.log(f"[WARN] File header from {ip} could not be decrypted, connection rejected.")
+        return None, None, None
+
+    def receive_file_locked(self, conn: socket.socket, addr):
+        save_path = None
+        complete = False
+        base_event = None
+        result_to = None
+        ok, reason = False, "error"
+        try:
+            conn.settimeout(15.0)
+            opener, authed_id, header = self._decrypt_header(conn, addr[0])
+            if opener is None:
+                return
+
+            filename = header["name"]
+            sender_id = clean_str(header["id"], MAX_ID_LEN)
+            filesize = int(header["size"])
+            if filesize < 0:
+                raise ValueError("negative file size")
+            is_pp = bool(header.get("is_pp", False))
+            transfer_id = clean_str(str(header.get("transfer_id") or ""), MAX_ID_LEN)
+            pp_ver = clean_str(header.get("pp_ver", ""), 40) if is_pp else ""
+
+            entry = self._offers.pop_matching_transfer(
+                transfer_id, addr[0], filesize, is_pp, sender_id, authed_id,
+                bool(header.get("folder", False)), bool(header.get("is_voicenote", False)))
+            if entry is None:
+                return
+            result_to = (sender_id, transfer_id)
+            is_group = entry["is_group"]
+            group_id = entry["group_id"]
+            save_path = entry["path"]
+            if entry.get("is_folder"):
+                ok = bool(self.receive_folder(conn, opener, entry, transfer_id, addr))
+                reason = "" if ok else "incomplete"
+                return
+
+            tmp_path = f"{save_path}.{uuid.uuid4().hex[:8]}.part"
+            os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+            throttle = Throttle()
+            if not is_pp:
+                base_event = dict(
+                    transfer_id=transfer_id, direction="receive", name=safe_filename(filename),
+                    peer_id=sender_id, is_group=is_group, group_id=group_id,
+                    path=save_path, total=filesize,
+                )
+                self._emit_progress(state="transferring", done=0, **base_event)
+
+            conn.settimeout(60.0)
+            received = 0
+            try:
+                with open(tmp_path, "wb") as f:
+                    while received < filesize:
+                        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
+                        if received + len(chunk) > filesize:
+                            raise ValueError("data exceeds the size promised in the header")
+                        f.write(chunk)
+                        received += len(chunk)
+                        if base_event and throttle.ready():
+                            self._emit_progress(state="transferring", done=received, **base_event)
+                complete = received >= filesize
+            finally:
+                if not complete:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError as _exc:
+                        userdata.log_ignored("_receive_file_locked", _exc)
+            if not complete:
+                userdata.log(f"[WARN] File transfer from {addr[0]} was interrupted ({received}/{filesize} bytes), cancelled.")
+                reason = "incomplete"
+                if base_event:
+                    self._emit_progress(state="failed", done=received, **base_event)
+                    base_event = None
+                return
+
+            final_path = save_path
+            claimed = False
+            if entry["auto"] and not is_pp:
+                final_path = claim_unique_path(save_path)
+                claimed = True
+            if entry.get("is_voicenote") and not looks_like_voicenote(tmp_path):
+                self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
+                userdata.log(f"[WARN] Voice message from {addr[0]} is not a valid 16 kHz mono WAV, discarded.")
+                reason = "invalid_voicenote"
+                return
+            if is_pp and not looks_like_image(tmp_path):
+                self._cleanup_rejected_files(tmp_path, None)
+                userdata.log(f"[WARN] Profile photo from {addr[0]} is not a JPEG/PNG/WEBP image, discarded.")
+                reason = "invalid_image"
+                return
+            try:
+                userdata.replace_file(tmp_path, final_path)
+            except OSError:
+                self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
+                raise
+            save_path = final_path
+            ok, reason = True, ""
+            if base_event:
+                base_event["path"] = save_path
+                self._emit_progress(state="done", done=filesize, **base_event)
+                base_event = None
+
+            self._notify_received(sender_id, save_path, is_pp, pp_ver, is_group, group_id)
+        except Exception as e:
+            userdata.log(f"[WARN] Failed to receive a file from {addr[0]}: {type(e).__name__}: {e}")
+            if base_event:
+                self._emit_progress(state="failed", done=0, **base_event)
+        finally:
+            conn.close()
+            if result_to is not None:
+                self._offers.send_result(result_to[0], addr[0], result_to[1], ok, reason)
+
+    @staticmethod
+    def _cleanup_rejected_files(tmp_path: str, claimed_path):
+        for p in (tmp_path, claimed_path):
+            if p:
+                try:
+                    os.remove(p)
+                except OSError as _exc:
+                    userdata.log_ignored("_receive_file_locked", _exc)
+
+    def _notify_received(self, sender_id: str, save_path: str, is_pp: bool,
+                         pp_ver: str, is_group: bool, group_id: str):
+        callbacks = self._ctx.callbacks
+        if is_pp:
+            remove_stale_profile_files(sender_id, save_path)
+            if pp_ver:
+                self._peers.set_field(sender_id, "pp_ver_have", pp_ver)
+                self._peers.save()
+            if callbacks.on_pp_received:
+                callbacks.on_pp_received(sender_id, save_path)
+        elif is_group:
+            if callbacks.on_group_file:
+                callbacks.on_group_file(sender_id, group_id, save_path)
+        else:
+            if callbacks.on_file_received:
+                callbacks.on_file_received(sender_id, save_path)
+
+    def receive_folder(self, conn: socket.socket, opener, entry: dict, transfer_id: str, addr):
+        """Terima isi folder file demi file di bawah `entry['path']`."""
+        root = entry["path"]
+        total, max_files = entry["size"], entry["count"]
+        sender_id, is_group, group_id = entry["sender_id"], entry["is_group"], entry["group_id"]
+        base_event = dict(
+            transfer_id=transfer_id, direction="receive", name=entry.get("name") or os.path.basename(root),
+            peer_id=sender_id, is_group=is_group, group_id=group_id, path=root, is_folder=True,
+        )
+        throttle = Throttle()
+        got_bytes = got_files = 0
+        complete = False
+        tmp_path = None
+        conn.settimeout(60.0)
+        self._emit_progress(state="transferring", done=0, total=total, **base_event)
+        try:
+            while True:
+                rec = json.loads(opener.open(recv_frame(conn, MAX_HEADER_FRAME)).decode("utf-8"))
+                if not isinstance(rec, dict):
+                    raise ValueError("catatan file bukan objek")
+                if rec.get("end"):
+                    complete = True
+                    break
+                got_files += 1
+                if got_files > max_files:
+                    raise ValueError("file count exceeds what was promised")
+                size = int(rec["size"])
+                if size < 0 or got_bytes + size > total:
+                    raise ValueError("file size exceeds the promised total")
+                dest = safe_relpath(root, rec["rel"])
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                tmp_path = f"{dest}.{uuid.uuid4().hex[:8]}.part"
+                received = 0
+                with open(tmp_path, "wb") as f:
+                    while received < size:
+                        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
+                        if received + len(chunk) > size:
+                            raise ValueError("data exceeds the file size in its record")
+                        f.write(chunk)
+                        received += len(chunk)
+                        if throttle.ready():
+                            self._emit_progress(state="transferring", done=got_bytes + received,
+                                                total=total, **base_event)
+                final = claim_unique_path(dest)
+                try:
+                    userdata.replace_file(tmp_path, final)
+                except OSError:
+                    try:
+                        os.remove(final)
+                    except OSError as _exc:
+                        userdata.log_ignored("_receive_folder", _exc)
+                    raise
+                tmp_path = None
+                got_bytes += size
+        except Exception as e:
+            userdata.log(f"[WARN] Receiving a folder from {addr[0]} failed ({got_files} files, {got_bytes} bytes): "
+                         f"{type(e).__name__}: {e}")
+            complete = False
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError as _exc:
+                    userdata.log_ignored("_receive_folder", _exc)
+        if not complete:
+            try:
+                os.rmdir(root)
+            except OSError as _exc:
+                userdata.log_ignored("_receive_folder", _exc)
+            self._emit_progress(state="failed", done=got_bytes, total=total, **base_event)
+            return False
+        self._emit_progress(state="done", done=got_bytes, total=got_bytes, **base_event)
+        callbacks = self._ctx.callbacks
+        if is_group:
+            if callbacks.on_group_file:
+                callbacks.on_group_file(sender_id, group_id, root)
+        elif callbacks.on_file_received:
+            callbacks.on_file_received(sender_id, root)
+        return True

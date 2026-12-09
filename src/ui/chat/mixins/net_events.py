@@ -2,7 +2,7 @@
 import os
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
@@ -53,6 +53,8 @@ class NetEventsMixin:
         s.caption_ready.connect(self._on_caption_ready)
         s.file_progress.connect(self._handle_file_progress)
         s.file_request_received.connect(self._handle_file_request)
+        s.toast_clicked.connect(self._handle_toast_clicked)
+        notif_helper.set_click_handler(s.toast_clicked.emit)     # dipanggil dari thread Windows: signal = aman
 
     # ------------------------------------------------------------------
     # CALLBACK JARINGAN (dipanggil dari background thread networking)
@@ -565,4 +567,41 @@ class NetEventsMixin:
             enabled=configreader.notification_enabled,
             popup=show_popup,
             sound=play_sound,
+            target_id=target_id,
+            icon=self._toast_avatar_path(target_id),
         )
+
+    def _toast_avatar_path(self, target_id: str):
+        """PNG foto profil pengirim untuk gambar di samping teks toast (chat pribadi: foto peer; grup: foto grup).
+        None kalau tidak ada (broadcast) atau gagal: toast tetap tampil tanpa gambar."""
+        try:
+            kind = classify_target(target_id)
+            if kind == "private":
+                pixmap = self.profile.get_pixmap(target_id, 128)
+            elif kind == "group":
+                pixmap = self.profile.get_group_pixmap(128)
+            else:
+                return None
+            if pixmap is None or pixmap.isNull():
+                return None
+            data = QByteArray()
+            buf = QBuffer(data)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            pixmap.save(buf, "PNG")
+            buf.close()
+            return notif_helper.avatar_file(bytes(data))
+        except Exception as e:                    # noqa: BLE001 - gambar hanya hiasan
+            userdata.log(f"[WARN] Toast avatar unavailable: {e}")
+            return None
+
+    def _handle_toast_clicked(self, target_id: str):
+        """Toast pesan diklik: tampilkan jendela, pindah ke halaman chat, buka percakapannya (di daftar peer)."""
+        kind = classify_target(target_id)
+        if kind == "group" and target_id not in self.active_groups:
+            return                                   # grup sudah dihapus / ditinggalkan sejak toast muncul
+        if kind == "broadcast_custom" and target_id not in self.active_broadcasts:
+            return
+        win = self.window()
+        if hasattr(win, "show_chat_page"):
+            win.show_chat_page()
+        self._open_chat_with(target_id, is_group=(kind == "group"), is_broadcast=kind.startswith("broadcast"))
