@@ -46,6 +46,10 @@ is encrypted between peers.
 - Transfer progress, image thumbnails, and profile photos (with cropping).
 - Paste a local path inside a shared folder and it is converted into a **UNC link** (`\\computer\share\...`) that
   colleagues on the same network can click. It can be turned off, always ask, or run automatically.
+- **Copy folder link in Windows Explorer** (Settings, off by default): right-click a file or folder to copy its path for chat.
+  Local paths are copied as they are (the chat converts them to UNC when pasted); paths that are already UNC are wrapped in
+  backticks. The entry is in the classic menu ("Show more options" on Windows 11). On Windows 11 builds that ship
+  `GinkgoExplorerCmd.dll` it is also added to the main menu, which needs the signed package from the installer (`scripts/build_explorer_msix.bat`, admin once at install) or Developer Mode (see `native/explorer_cmd/README.md`).
 
 ### Network and connectivity
 - **Automatic peer discovery** over UDP, with no configuration.
@@ -236,7 +240,7 @@ src/
   main.py            # entry point
   networking/        # discovery, messaging, groups, file transfer, cryptography (cipher.py), peer registry
   ui/                # main window, chat/settings/security/data/theme pages, components
-  core/              # vault (DPAPI), single instance, startup, crash log, window state
+  core/              # vault (DPAPI), single instance, startup, Explorer menu, crash log, window state
   data/              # storage, encrypted history, backup export/import
   appearance/        # theme system
   config/, utils/    # configuration reader and utilities

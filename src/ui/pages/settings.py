@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QSize, QRect, QRectF, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 
 from config import reader as configreader
+from core import explorer_menu as explorer_menu
 from core import startup as startup
 from data import userdata as userdata
 from utils import icons as icons
@@ -245,18 +246,31 @@ class SettingUI(QWidget):
         root.addWidget(_divider())
 
         # --- Saklar paling atas (tanpa bubble, dipisahkan border tipis & jarak rapat) ---
-        self.sw_close_tray, self.sw_autostart = _switch_group(
+        self.sw_close_tray, self.sw_autostart, self.sw_explorer, self.sw_unc_advanced = _switch_group(
             root,
-            ["Close app to system tray", "Start application at startup"],
+            ["Close app to system tray", "Start application at startup", "Show copy folder link in explorer",
+             "Advanced UNC link detection algorithm"],
             spacing=2,
             vpad=5,
         )
         self.sw_close_tray.toggled.connect(self._set_close_to_tray)
         self.sw_autostart.toggled.connect(self._set_autostart)
+        self.sw_explorer.toggled.connect(self._set_explorer_menu)
+        self.sw_unc_advanced.toggled.connect(self._set_unc_advanced)
+        self.sw_unc_advanced.setToolTip(
+            "When you paste text that starts with \\\\ (or \"\\\\), find the real network path even if folder names "
+            "contain spaces, and paste it as a link. Checks the network for up to 0.4 s, only on private IPs, "
+            "short host names and Ginkgo peers.")
         if not startup.supported():
             self.sw_autostart.setEnabled(False)
             self.sw_autostart.setToolTip("Only available on Windows.")
-        self._refresh_top_switches()
+        if not explorer_menu.supported():
+            self.sw_explorer.setEnabled(False)
+            self.sw_explorer.setToolTip("Only available on Windows.")
+        else:
+            self.sw_explorer.setToolTip(
+                "Adds \"Copy folder link\" / \"Copy file link\" to the right-click menu. On Windows 11 it is under "
+                "\"Show more options\" (or Shift + right-click).")
 
         # --- SECTION 1: Notifications ---
         sec_notif = _begin_section(root, "Notifications")
@@ -294,6 +308,7 @@ class SettingUI(QWidget):
             self.unc_group.addButton(chk)
             self.unc_buttons[mode] = chk
             sec_unc.addWidget(chk)
+
 
         # --- SECTION 3: Network Configuration (Ports) ---
         sec_ports = _begin_section(root, "Network Configuration (Ports)")
@@ -348,6 +363,8 @@ class SettingUI(QWidget):
     def _refresh_top_switches(self):
         self.sw_close_tray.setChecked(configreader.get_close_to_tray())
         self.sw_autostart.setChecked(startup.is_enabled())
+        self.sw_explorer.setChecked(explorer_menu.is_enabled())
+        self.sw_unc_advanced.setChecked(configreader.unc_advanced_detection)
 
     def _set_close_to_tray(self, enabled: bool):
         """ON: tombol silang menyembunyikan jendela ke tray. OFF: aplikasi langsung tertutup."""
@@ -364,6 +381,20 @@ class SettingUI(QWidget):
             userdata.log_exception("Changing the start-at-login setting failed", e)
             self._refresh_top_switches()
             QMessageBox.critical(self, "Error", f"Failed to change the startup setting:\n{e}")
+
+    def _set_explorer_menu(self, enabled: bool):
+        QApplication.setOverrideCursor(Qt.WaitCursor)      # entri menu utama Windows 11 memanggil PowerShell (1-3 detik)
+        try:
+            note = explorer_menu.set_enabled(enabled)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            userdata.log_exception("Changing the Explorer menu setting failed", e)
+            self._refresh_top_switches()
+            QMessageBox.critical(self, "Error", f"Failed to change the Explorer menu setting:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        if note:
+            QMessageBox.information(self, "Explorer menu", note)
 
     def _add_grid_input(self, grid: QGridLayout, row: int, label_text: str, default_val) -> QLineEdit:
         lbl = QLabel(label_text)
@@ -399,6 +430,14 @@ class SettingUI(QWidget):
             configreader.group_invite_mode = mode     # berlaku langsung, tanpa restart
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save the group invitation setting:\n{e}")
+
+    def _set_unc_advanced(self, enabled: bool):
+        try:
+            configreader.set_unc_advanced_detection(enabled)
+            configreader.unc_advanced_detection = enabled      # berlaku langsung, tanpa restart
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to save the paste setting:\n{e}")
+            self.sw_unc_advanced.setChecked(configreader.unc_advanced_detection)
 
     def _set_unc_mode(self, mode: str):
         try:

@@ -650,3 +650,20 @@ def set_unc_paste_mode(mode: str):
     save_config()
 
 unc_paste_mode = get_unc_paste_mode()
+
+
+# --- ADVANCED UNC LINK DETECTION (paste teks berawalan \\ -> cari path UNC-nya; lihat utils/unc_detect.py) ---
+def get_unc_advanced_detection() -> bool:
+    """Default mati: algoritma ini mengakses jaringan saat paste (maksimal 0,4 detik), jadi sengaja opt-in."""
+    try:
+        return config.get('paste', 'unc_advanced').strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        return False
+
+def set_unc_advanced_detection(enabled: bool):
+    if not config.has_section('paste'):
+        config.add_section('paste')
+    config.set('paste', 'unc_advanced', 'true' if enabled else 'false')
+    save_config()
+
+unc_advanced_detection = get_unc_advanced_detection()

@@ -3,6 +3,7 @@ import sys
 import ctypes
 import tempfile
 import threading
+import time
 from ctypes import wintypes
 
 IS_WINDOWS = sys.platform == "win32"
@@ -56,6 +57,11 @@ except Exception as _e:
     _log("       --collect-all win11toast to the PyInstaller command.")
 
 try:
+    import winreg
+except ImportError:
+    winreg = None            # bukan Windows
+
+try:
     import winsound
     WINSOUND_AVAILABLE = True
 except ImportError:
@@ -105,10 +111,125 @@ def _play_notification_sound():
 
 
 # ------------------------------------------------------------------
+# IDENTITAS TOAST (header kecil: nama "Ginkgo" + logo Ginkgo, bukan "Python")
+# Nama dan ikon di header toast berasal dari AppUserModelID yang dipakai untuk menampilkannya. Bawaan win11toast
+# adalah "Python". Aplikasi ini memakai ID sendiri, lalu mendaftarkan nama + logonya di registry milik user
+# (HKCU\\Software\\Classes\\AppUserModelId\\<ID>: DisplayName, IconUri; tanpa hak admin, tanpa shortcut).
+# Sengaja BUKAN SetCurrentProcessExplicitAppUserModelID: itu mengubah identitas proses di taskbar (tombol bisa
+# tidak lagi menyatu dengan ikon yang di-pin), sedangkan ID di sini hanya dipakai untuk toast.
+TOAST_APP_ID = "GinkgoApp.Chat"
+TOAST_APP_NAME = "Ginkgo"
+_AUMID_KEY = "Software\\Classes\\AppUserModelId\\" + TOAST_APP_ID
+_LOGO_RELATIVE = "assets/icons/icon_logo.png"
+
+_identity_lock = threading.Lock()
+_identity_done = False
+
+
+def _logo_path():
+    path = _resource_path(_LOGO_RELATIVE)
+    return path if os.path.exists(path) else None
+
+
+def ensure_toast_identity() -> bool:
+    """Daftarkan nama + logo toast (sekali per proses; menulis hanya bila nilainya berbeda, mis. aplikasi dipindah)."""
+    global _identity_done
+    if winreg is None:
+        return False
+    with _identity_lock:
+        if _identity_done:
+            return True
+        try:
+            wanted = {"DisplayName": TOAST_APP_NAME}
+            logo = _logo_path()
+            if logo:
+                wanted["IconUri"] = logo
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _AUMID_KEY, 0,
+                                    winreg.KEY_READ | winreg.KEY_WRITE) as key:
+                for name, value in wanted.items():
+                    try:
+                        current, _ = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        current = None
+                    if current != value:
+                        winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            _identity_done = True
+        except OSError as e:
+            _log(f"[WARN] Could not register the toast identity (the toast may show another app name): {e}")
+            return False
+    return True
+
+
+# ------------------------------------------------------------------
+# KLIK TOAST
+# Toast pesan membawa id percakapan (target_id). Saat toast diklik, Windows memanggil handler di thread lain
+# (bukan thread GUI), jadi pemanggil mendaftarkan fungsi yang hanya meneruskan ke signal Qt (lihat ChatSignals).
+# Event "Activated" hanya dijamin selama toast masih tampil di layar: setelah masuk Action Center, klik tidak lagi
+# sampai ke proses ini (itu butuh COM activator terdaftar). Objek toast + handler ditahan sebentar (_CLICK_TTL)
+# supaya tidak dibuang oleh garbage collector selagi toast tampil.
+_CLICK_TTL = 60.0
+_MAX_LIVE = 50
+_click_handler = None
+_live = []                  # [(notification, token)]
+_live_lock = threading.Lock()
+_warned = set()
+
+
+def set_click_handler(fn):
+    """fn(target_id) dipanggil dari thread Windows saat toast pesan diklik. None = tanpa aksi."""
+    global _click_handler
+    _click_handler = fn
+
+
+def _warn_once(key: str, msg: str):
+    if key not in _warned:
+        _warned.add(key)
+        _log(msg)
+
+
+def _dispatch_click(target_id: str):
+    handler = _click_handler
+    if handler is None:
+        return
+    try:
+        handler(target_id)
+    except Exception as e:                # noqa: BLE001 - handler berjalan di thread Windows
+        _log(f"[WARN] Toast click handler failed: {e}")
+
+
+def _expire(entry):
+    notification, token = entry
+    try:
+        notification.remove_activated(token)
+    except Exception:                     # noqa: BLE001
+        pass
+    with _live_lock:
+        try:
+            _live.remove(entry)
+        except ValueError:
+            pass
+
+
+def _attach_click(notification, target_id: str):
+    if notification is None or not hasattr(notification, "add_activated"):
+        _warn_once("noclick", "[WARN] This win11toast version does not return the toast object, so clicking a toast "
+                              "cannot open the chat (pip install -U win11toast).")
+        return
+    token = notification.add_activated(lambda *_args: _dispatch_click(target_id))
+    entry = (notification, token)
+    with _live_lock:
+        _live.append(entry)
+        overflow = _live[:-_MAX_LIVE] if len(_live) > _MAX_LIVE else []
+    for old in overflow:
+        _expire(old)
+    timer = threading.Timer(_CLICK_TTL, _expire, args=(entry,))
+    timer.daemon = True
+    timer.start()
+
+
+# ------------------------------------------------------------------
 # TOAST
-# win11toast.notify() menunggu sampai toast ditutup/di-klik. Bila Focus
-# Assist aktif atau toast diabaikan, thread bisa menggantung lama.
-# Batasi jumlah thread toast yang aktif agar tidak menumpuk.
+# Penampil toast berjalan di thread sendiri; jumlahnya dibatasi agar tidak menumpuk bila ada yang macet.
 _MAX_TOAST_THREADS = 3
 _toast_slots = threading.BoundedSemaphore(_MAX_TOAST_THREADS)
 
@@ -125,13 +246,80 @@ def _show_context() -> bool:
         return True
 
 
-def show_toast(title: str, message: str, enabled: bool = True, popup: bool = True, sound: bool = True):
+# ------------------------------------------------------------------
+# FOTO PROFIL DI SAMPING TEKS TOAST
+# Gambar di samping teks utama toast adalah foto profil pengirim (file PNG kecil di folder sementara); logo
+# Ginkgo kecil di header toast berasal dari identitas di atas. Nama file = hash isi gambar, jadi foto yang sama
+# tidak ditulis dua kali dan foto yang diganti otomatis jadi file baru; file lama dibersihkan sekali per proses.
+_AVATAR_MAX_AGE = 7 * 24 * 3600.0
+_avatar_pruned = False
+
+
+def _avatar_dir() -> str:
+    return os.path.join(tempfile.gettempdir(), "GinkgoApp", "toast_avatars")
+
+
+def _prune_avatars(folder: str):
+    cutoff = time.time() - _AVATAR_MAX_AGE
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if name.endswith(".png") and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+    except OSError:
+        pass
+
+
+def avatar_file(png_bytes: bytes):
+    """Simpan PNG foto profil untuk dipakai toast; kembalikan path-nya, atau None kalau gagal."""
+    global _avatar_pruned
+    if not png_bytes:
+        return None
+    import hashlib
+    folder = _avatar_dir()
+    path = os.path.join(folder, hashlib.sha1(png_bytes).hexdigest()[:20] + ".png")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if not _avatar_pruned:
+            _avatar_pruned = True
+            _prune_avatars(folder)
+        if not os.path.exists(path):
+            tmp = path + f".{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(png_bytes)
+            os.replace(tmp, path)
+        return path
+    except OSError as e:
+        _log(f"[WARN] Could not save the toast avatar: {e}")
+        return None
+
+
+def _show_now(title: str, message: str, target_id=None, icon=None):
+    """Tampilkan satu toast (dipanggil dari thread toast)."""
+    ensure_toast_identity()
+    kwargs = {"duration": "short",
+              # audio silent: suara bawaan toast dimatikan karena suara custom sudah diputar oleh
+              # _play_notification_sound().
+              "audio": {"silent": "true"},
+              "app_id": TOAST_APP_ID}
+    if icon and os.path.exists(icon):
+        kwargs["icon"] = icon               # foto profil di samping teks (win11toast memotongnya bulat)
+    notification = _win11_notify(title, message, **kwargs)
+    if target_id is not None:
+        _attach_click(notification, target_id)
+
+
+def show_toast(title: str, message: str, enabled: bool = True, popup: bool = True, sound: bool = True,
+               target_id=None, icon=None):
     """
     Tampilkan toast Windows + putar suara custom (jika ada).
     Keduanya berjalan di thread terpisah agar UI utama tidak tertahan.
 
     enabled = saklar utama (Settings). popup / sound = pilihan per kontak; default keduanya
     hidup, jadi pemanggil lama tidak berubah perilakunya.
+    target_id = id percakapan (peer / grup / broadcast): bila ada, mengklik toast membuka chat itu
+    (lihat set_click_handler). Toast tanpa target_id (peringatan, undangan) tidak punya aksi klik.
+    icon = path gambar (foto profil pengirim, lihat avatar_file) di samping teks; tanpa icon tidak ada gambar.
     """
     if not enabled:
         return
@@ -146,20 +334,61 @@ def show_toast(title: str, message: str, enabled: bool = True, popup: bool = Tru
         return
 
     if not _toast_slots.acquire(blocking=False):
-        # Sudah ada terlalu banyak toast yang belum ditutup.
+        # Sudah ada terlalu banyak toast yang belum selesai ditampilkan.
         return
 
     def _show():
         try:
-            # audio silent: suara bawaan toast dimatikan karena suara
-            # custom sudah diputar oleh _play_notification_sound().
-            _win11_notify(title, message, duration="short", audio={"silent": "true"})
+            _show_now(title, message, target_id, icon)
         except Exception as e:
             _log(f"[WARN] Failed to show the toast notification: {e}")
         finally:
             _toast_slots.release()
 
     threading.Thread(target=_show, daemon=True).start()
+
+
+# ------------------------------------------------------------------
+# JENDELA KE DEPAN
+def bring_to_front(window):
+    """Bawa window Qt ke depan setelah toast diklik. Windows menolak SetForegroundWindow dari proses yang
+    sedang tidak di latar depan; trik AttachThreadInput ke thread latar depan sekarang meredam itu. Bila tetap
+    ditolak, Qt (activateWindow) hanya membuat ikon taskbar berkedip. Hanya dari thread GUI."""
+    if not IS_WINDOWS:
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        hwnd = _resolve_hwnd(window)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)                       # SW_RESTORE
+        current = kernel32.GetCurrentThreadId()
+        foreground = user32.GetForegroundWindow()
+        fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        attached = bool(fg_thread and fg_thread != current and user32.AttachThreadInput(current, fg_thread, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(current, fg_thread, False)
+    except Exception as e:                                   # noqa: BLE001
+        _log(f"[WARN] bring_to_front failed: {e}")
 
 
 # ------------------------------------------------------------------
