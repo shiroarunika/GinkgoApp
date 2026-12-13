@@ -69,45 +69,94 @@ except ImportError:
 
 
 from core.paths import resource_path as _resource_path
+from utils import notif_sound as _sound_library
 
 
 # ------------------------------------------------------------------
 # SUARA
-# Taruh file .wav (BUKAN .mp3) di supportfile/notif_sound.wav.
-NOTIF_SOUND_FILENAME = "notif_sound.wav"
+# Dua jenis suara (dipilih di Settings, lihat utils/notif_sound.py):
+# - Bawaan Windows: dibawakan oleh toast itu sendiri (suara toast TIDAK dibisukan). Bila tidak ada toast
+#   yang tampil (popup dimatikan untuk kontak itu, win11toast tidak ada, atau toast sedang penuh),
+#   suaranya diputar langsung lewat alias suara sistem supaya tetap berbunyi.
+# - Custom: toast dibisukan dan file diputar oleh pemutar Qt (ui/sound_player.py), yang mendaftarkan diri
+#   lewat set_sound_backend. Suara custom berbunyi walau popup dimatikan.
+# Saklar suara global ([notification] sound_enabled) dan pilihan suara dibaca setiap notifikasi.
+_WINDOWS = _sound_library.WINDOWS_DEFAULT
+_SYSTEM_SOUND_ALIASES = ("SystemNotification", "Notification.Default")
 
-# PlaySound bersifat per-proses: suara baru memotong suara yang sedang
-# berjalan. Lock ini membuat notifikasi yang datang saat suara masih
-# diputar dilewati suaranya (toast tetap muncul), bukan saling potong.
+# PlaySound bersifat per-proses: suara baru memotong suara yang sedang berjalan. Lock ini membuat
+# notifikasi yang datang saat suara sistem masih diputar dilewati suaranya, bukan saling potong.
 _sound_lock = threading.Lock()
+_sound_backend = None
 
 
-def _play_notification_sound():
-    """Putar suara notifikasi custom dari supportfile/. Diam saja bila
-    file tidak ada atau winsound tidak tersedia."""
+def set_sound_backend(fn):
+    """fn(path) memutar file suara custom; boleh dipanggil dari thread mana pun (lihat ui/sound_player.py)."""
+    global _sound_backend
+    _sound_backend = fn
+
+
+def _sound_enabled() -> bool:
+    try:
+        from config import reader as configreader
+        return configreader.get_notification_sound_enabled()
+    except Exception:
+        return True
+
+
+def _sound_plan(sound: bool):
+    """Suara untuk satu notifikasi: None = senyap, _WINDOWS = suara bawaan Windows, atau path file custom."""
+    if not sound or not _sound_enabled():
+        return None
+    try:
+        return _sound_library.current_sound() or _WINDOWS
+    except Exception as e:                      # noqa: BLE001 - suara tidak boleh menggagalkan notifikasi
+        _log(f"[WARN] Could not read the notification sound setting: {e}")
+        return _WINDOWS
+
+
+def _play_system_sound():
+    """Putar suara notifikasi bawaan Windows (mengikuti Sound scheme pengguna). Diam bila tidak tersedia."""
     if not WINSOUND_AVAILABLE:
         return
 
-    sound_path = _resource_path(os.path.join("assets", NOTIF_SOUND_FILENAME))
-    if not os.path.exists(sound_path):
-        sound_path = _resource_path(os.path.join("assets", "icons", NOTIF_SOUND_FILENAME))
-    if not os.path.exists(sound_path):
-        return
-
     def _play():
-        # Non-blocking: kalau suara sebelumnya masih jalan, lewati.
         if not _sound_lock.acquire(blocking=False):
             return
         try:
-            # Mode sinkron: aman karena sudah berada di thread sendiri,
-            # dan lock baru dilepas setelah suara benar-benar selesai.
-            winsound.PlaySound(sound_path, winsound.SND_FILENAME)
-        except Exception as e:
-            _log(f"[WARN] Failed to play the notification sound: {e}")
+            for alias in _SYSTEM_SOUND_ALIASES:
+                try:
+                    # Sinkron: aman karena sudah di thread sendiri, dan lock baru dilepas setelah selesai.
+                    # SND_NODEFAULT: alias yang tidak ada gagal (RuntimeError) alih-alih membunyikan beep.
+                    winsound.PlaySound(alias, winsound.SND_ALIAS | winsound.SND_NODEFAULT)
+                    return
+                except RuntimeError:
+                    continue
+            _warn_once("nosystemsound", "[WARN] Could not play the Windows notification sound.")
+        except Exception as e:                  # noqa: BLE001
+            _log(f"[WARN] Failed to play the Windows notification sound: {e}")
         finally:
             _sound_lock.release()
 
     threading.Thread(target=_play, daemon=True).start()
+
+
+def play_windows_default_sound():
+    """Putar suara bawaan Windows sekarang (pratinjau di Settings)."""
+    _play_system_sound()
+
+
+def _play_custom_sound(path: str):
+    backend = _sound_backend
+    if backend is None:
+        _warn_once("nosoundbackend", "[WARN] The custom notification sound player is not ready; "
+                                     "using the Windows default sound instead.")
+        _play_system_sound()
+        return
+    try:
+        backend(path)
+    except Exception as e:                      # noqa: BLE001
+        _log(f"[WARN] Failed to play the notification sound: {e}")
 
 
 # ------------------------------------------------------------------
@@ -294,14 +343,14 @@ def avatar_file(png_bytes: bytes):
         return None
 
 
-def _show_now(title: str, message: str, target_id=None, icon=None):
-    """Tampilkan satu toast (dipanggil dari thread toast)."""
+def _show_now(title: str, message: str, target_id=None, icon=None, native_sound: bool = False):
+    """Tampilkan satu toast (dipanggil dari thread toast). native_sound=True: toast membawa suara bawaan
+    Windows; False: toast dibisukan (suara custom diputar terpisah, atau memang senyap)."""
     ensure_toast_identity()
     kwargs = {"duration": "short",
-              # audio silent: suara bawaan toast dimatikan karena suara custom sudah diputar oleh
-              # _play_notification_sound().
-              "audio": {"silent": "true"},
               "app_id": TOAST_APP_ID}
+    if not native_sound:
+        kwargs["audio"] = {"silent": "true"}
     if icon and os.path.exists(icon):
         kwargs["icon"] = icon               # foto profil di samping teks (win11toast memotongnya bulat)
     notification = _win11_notify(title, message, **kwargs)
@@ -312,11 +361,12 @@ def _show_now(title: str, message: str, target_id=None, icon=None):
 def show_toast(title: str, message: str, enabled: bool = True, popup: bool = True, sound: bool = True,
                target_id=None, icon=None):
     """
-    Tampilkan toast Windows + putar suara custom (jika ada).
+    Tampilkan toast Windows + putar suara notifikasi yang dipilih di Settings.
     Keduanya berjalan di thread terpisah agar UI utama tidak tertahan.
 
     enabled = saklar utama (Settings). popup / sound = pilihan per kontak; default keduanya
-    hidup, jadi pemanggil lama tidak berubah perilakunya.
+    hidup, jadi pemanggil lama tidak berubah perilakunya. Saklar "Notification sound" di Settings
+    berlaku di atas `sound` (mati = semua notifikasi senyap, toast tetap tampil).
     target_id = id percakapan (peer / grup / broadcast): bila ada, mengklik toast membuka chat itu
     (lihat set_click_handler). Toast tanpa target_id (peringatan, undangan) tidak punya aksi klik.
     icon = path gambar (foto profil pengirim, lihat avatar_file) di samping teks; tanpa icon tidak ada gambar.
@@ -327,19 +377,22 @@ def show_toast(title: str, message: str, enabled: bool = True, popup: bool = Tru
     if not _show_context():
         message = HIDDEN_CONTEXT_TEXT     # Security setting "Show context on notification" is off
 
-    if sound:
-        _play_notification_sound()
+    plan = _sound_plan(sound)
+    if plan not in (None, _WINDOWS):
+        _play_custom_sound(plan)          # suara custom tidak bergantung pada popup
 
-    if not popup or not TOAST_AVAILABLE:
+    # Slot toast diambil hanya bila toast memang akan ditampilkan; dilepas di thread toast.
+    show_popup = bool(popup and TOAST_AVAILABLE and _toast_slots.acquire(blocking=False))
+    if not show_popup:
+        if plan == _WINDOWS:
+            _play_system_sound()          # tidak ada toast yang membawa suaranya
         return
 
-    if not _toast_slots.acquire(blocking=False):
-        # Sudah ada terlalu banyak toast yang belum selesai ditampilkan.
-        return
+    native_sound = plan == _WINDOWS
 
     def _show():
         try:
-            _show_now(title, message, target_id, icon)
+            _show_now(title, message, target_id, icon, native_sound)
         except Exception as e:
             _log(f"[WARN] Failed to show the toast notification: {e}")
         finally:

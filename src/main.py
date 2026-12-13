@@ -210,6 +210,16 @@ def _paint_now(app: QApplication, widget: QWidget):
     app.processEvents()
 
 def main() -> int:
+    zoom = configreader.get_zoom_level()
+    configreader.applied_zoom_level = zoom
+    if zoom != 100:
+        os.environ["QT_SCALE_FACTOR"] = f"{zoom / 100.0:g}"
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+    else:
+        os.environ.pop("QT_SCALE_FACTOR", None)
+
     app = QApplication(sys.argv)
 
     if not single_instance.acquire():

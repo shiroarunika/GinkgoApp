@@ -32,7 +32,7 @@ from .shared import (ACK_MAX_DELAY, ANNOUNCE_DELAYS, DISCOVERY_MAX_SKEW, DISCOVE
                      get_broadcast_addr, get_local_ip, get_netmask, identity_available,
                      is_usable_ip, my_public_key_b64, my_pp_version, my_x25519_public_b64,
                      prepare_listen_socket, require_signed_discovery, run_async, sign_discovery,
-                     verify_discovery, allow_ip_roaming)
+                     udp_broadcast_enabled, verify_discovery, allow_ip_roaming)
 from data import userdata as userdata
 
 KINDS = ("hello", "ack", "bye")
@@ -112,7 +112,7 @@ class DiscoveryService:
 
     # ------------------------------------------------------------------
     # Mengirim
-    def _payload(self, kind: str, ip=None) -> bytes:
+    def _payload(self, kind: str, ip=None, invited: bool = False) -> bytes:
         # Dibuat ULANG tiap dipakai (bukan disimpan) supaya kalau username
         # berubah saat runtime, paket berikutnya otomatis bawa nama baru, dan
         # timestamp + tanda tangannya selalu segar.
@@ -125,6 +125,10 @@ class DiscoveryService:
             "ip": ip or self.ctx.local_ip,
             "pp_ver": my_pp_version(),
         }
+        if invited:
+            # Tandai bahwa hello ini berasal dari invite link (unicast/VPN) agar penerima
+            # ikut menandai pengirim dengan badge VPN. Ikut ditandatangani di bawah.
+            fields["invited"] = True
         if identity_available():
             fields["pk"] = my_public_key_b64()
             xpk = my_x25519_public_b64()
@@ -173,7 +177,7 @@ class DiscoveryService:
         for at in ANNOUNCE_DELAYS:
             if self.ctx.wait(at - previous):
                 return
-            self._sendto(self._payload("hello", ip=self._source_ip_for(target_ip)), target_ip)
+            self._sendto(self._payload("hello", ip=self._source_ip_for(target_ip), invited=True), target_ip)
             previous = at
 
     def _network_ok(self) -> bool:
@@ -190,6 +194,8 @@ class DiscoveryService:
         return True
 
     def _broadcast(self, kind: str):
+        if not udp_broadcast_enabled():
+            return
         if not self._network_ok():
             return
         if self._tx_errors >= 3:
@@ -211,6 +217,20 @@ class DiscoveryService:
             gen = self._announce_gen
         run_async(self._announce_run, gen)
 
+    def _unicast_vpn_hello(self):
+        """Kirim hello unicast satu per satu ke peer VPN (broadcast UDP tidak melewati tunnel VPN)."""
+        if not self._network_ok():
+            return
+        for info in self.peers.view().values():
+            ip = info.get("ip")
+            if (info.get("is_vpn") and ip and not info.get("blocked")
+                    and info.get("status") != "offline"):
+                self._sendto(
+                    self._payload("hello", ip=self._source_ip_for(ip),
+                                  invited=bool(info.get("invite_ip"))),
+                    ip,
+                )
+
     def _announce_run(self, gen: int):
         previous = 0.0
         for at in ANNOUNCE_DELAYS:
@@ -219,6 +239,7 @@ class DiscoveryService:
             if gen != self._announce_gen:
                 return   # digantikan announce() yang lebih baru
             self._broadcast("hello")
+            self._unicast_vpn_hello()
             previous = at
 
     def say_goodbye(self):
@@ -471,9 +492,11 @@ class DiscoveryService:
         pp_ver = clean_str(pp_ver, 40) if isinstance(pp_ver, str) else None
 
         # Blokir -> TOFU -> urutan waktu -> mark_seen, satu operasi atomik di registry.
+        invited = (kind == "hello" and packet.get("invited") is True and pk is not None)
         result = self.peers.admit(peer_id, username, sender_ip, pp_ver=pp_ver, pk=pk, ts=ts,
                                   require_signed=require_signed_discovery(), xpk=xpk,
-                                  roaming=allow_ip_roaming(), ip_mismatch=ip_mismatch)
+                                  roaming=allow_ip_roaming(), ip_mismatch=ip_mismatch,
+                                  invited=invited)
         verdict = result.verdict
         if verdict == "blocked":
             return   # sengaja diam: jangan spam konsol/UI untuk peer yang sudah diblokir user

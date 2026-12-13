@@ -4,6 +4,7 @@ import time
 from collections import OrderedDict
 
 from data import userdata as userdata
+from data.fixed_groups import sanitize_group_settings
 
 from .sanitize import (MAX_GROUP_MEMBERS, MAX_ID_LEN, MAX_NAME_LEN, MAX_TEXT_LEN,
                        clean_group_id, clean_id_list, clean_str, clean_text, sanitize_reply_to)
@@ -19,8 +20,11 @@ GROUP_SENDER_FIELD = {
     "group_update": "id",
     "group_message": "id",
     "leave_group": "id",
+    "group_kick": "id",
+    "group_poll": "id",
+    "reaction": "id",
+    "group_invite_request": "id",
     "message": "id",
-    "urgent_ping": "id",
     "file_offer": "id",
     "file_accept": "id",
     "file_reject": "id",
@@ -28,13 +32,18 @@ GROUP_SENDER_FIELD = {
     "file_result": "id",
     "req_pp": "id",
     "message_ack": "id",
+    "call_invite": "id",
+    "call_accept": "id",
+    "call_reject": "id",
+    "call_end": "id",
+    "call_report": "id",
     "typing": "id",
     "ping": "id",
     "pong": "id",
 }
 
 INTERACTION_TYPES = frozenset({
-    "message", "urgent_ping", "group_invite", "group_message", "file_offer", "file_request"
+    "message", "group_invite", "group_message", "file_offer", "file_request", "call_invite"
 })
 
 
@@ -213,13 +222,6 @@ class IncomingRouter:
             self._typing_last.pop(sender_id, None)
         callback(sender_id, state == "start")
 
-    def on_urgent_ping(self, packet, addr):
-        sender_id = packet.get("id")
-        callback = self._ctx.callbacks.on_message
-        if callback:
-            text = clean_text(packet.get("text"), 200) or "URGENT PING!"
-            callback(sender_id, text, is_urgent=True)
-
     def on_group_invite(self, packet, addr):
         sender_id = packet["id"]
         group_id = clean_group_id(packet.get("group_id"))
@@ -238,11 +240,20 @@ class IncomingRouter:
             self.emit_security("group_key_mismatch", peer_id)
         callback = self._ctx.callbacks.on_group_invite
         if callback:
+            group_type = "fixed" if packet.get("group_type") == "fixed" else "temporary"
+            admin_id = clean_str(packet.get("admin_id"), MAX_ID_LEN).strip()
+            if group_type == "fixed" and not admin_id:
+                admin_id = sender_id
             callback({
                 "group_id": group_id,
                 "group_name": clean_str(packet.get("group_name"), MAX_NAME_LEN).strip() or "Group",
                 "members_ids": members_ids,
                 "sender_id": sender_id,
+                "group_type": group_type,
+                "admin_id": admin_id,
+                "settings": sanitize_group_settings(packet.get("settings")),
+                "admin_hb_ts": float(packet.get("admin_hb_ts") or 0.0),
+                "admin_hb_sig": clean_str(packet.get("admin_hb_sig"), 256),
             })
 
     def on_group_message(self, packet, addr):
@@ -276,3 +287,21 @@ class IncomingRouter:
         callback = self._ctx.callbacks.on_group_leave
         if callback:
             callback({"group_id": group_id, "id": packet["id"]})
+
+    def on_group_kick(self, packet, addr):
+        group_id = clean_group_id(packet.get("group_id"))
+        kicked_id = clean_str(packet.get("kicked_id"), MAX_ID_LEN).strip()
+        if not group_id or not kicked_id:
+            return
+        callback = self._ctx.callbacks.on_group_kick
+        if callback:
+            callback({"group_id": group_id, "id": packet["id"], "kicked_id": kicked_id})
+
+    def on_group_invite_request(self, packet, addr):
+        group_id = clean_group_id(packet.get("group_id"))
+        new_members = clean_id_list(packet.get("new_member_ids"), MAX_GROUP_MEMBERS)
+        if not group_id or not new_members:
+            return
+        callback = self._ctx.callbacks.on_group_invite_request
+        if callback:
+            callback({"group_id": group_id, "id": packet["id"], "new_member_ids": new_members})

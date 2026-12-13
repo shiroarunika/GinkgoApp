@@ -9,7 +9,8 @@ from config import reader as configreader
 from data import userdata as userdata
 
 from .folder import scan_folder
-from .ft_helpers import CHUNK_SIZE, SEND_STALL_TIMEOUT, Throttle, get_file_sealer
+from .ft_helpers import (CHUNK_SIZE, MAX_APPROVAL_TIMEOUT, SEND_STALL_TIMEOUT, Throttle,
+                         clamp_approval_timeout, get_file_sealer)
 from .sanitize import looks_like_voicenote
 from .shared import FILE_PORT, MESSAGE_PORT, _send_framed_tcp, my_pp_version, run_async
 
@@ -95,14 +96,24 @@ class FileSender:
             pairs.append((peer_id, ip))
         return pairs
 
+    @staticmethod
+    def approval_timeout() -> int:
+        """Berapa lama tawaran menunggu jawaban (detik, paling lama 1 jam)."""
+        return clamp_approval_timeout(configreader.file_approval_timeout, default=MAX_APPROVAL_TIMEOUT)
+
     def offer_and_wait(self, target_ip, offer_payload, transfer_id, peer_id) -> str:
+        """Kirim tawaran lalu tunggu Accept/Reject. Status di UI pengirim selama menunggu adalah
+        "offered" (menunggu penerima), bukan "sending": belum ada byte yang mengalir. Batas waktunya
+        ikut dikirim di paket supaya penerima menutup tawaran pada saat yang sama dengan pengirim."""
+        timeout = self.approval_timeout()
+        offer_payload.setdefault("approval_timeout", timeout)
         entry = {"event": threading.Event(), "status": "pending", "ip": target_ip, "peer_id": peer_id}
         self._offers.pending_offers[transfer_id] = entry
         try:
             if not _send_framed_tcp(target_ip, MESSAGE_PORT, offer_payload, peer_id=peer_id):
                 userdata.log(f"[WARN] File offer to {target_ip} was not delivered (unreachable?).")
                 return "failed"
-            entry["event"].wait(timeout=configreader.file_approval_timeout)
+            entry["event"].wait(timeout=timeout)
         finally:
             self._offers.pending_offers.pop(transfer_id, None)
         if entry["status"] == "rejected":

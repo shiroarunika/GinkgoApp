@@ -1,5 +1,5 @@
 """Reads colors from config.conf. Order: new [dark.<group>] sections -> OLD config -> schema defaults."""
-from .schema import ALIAS_GROUPS, SCHEMA, THEMES
+from .schema import ALIAS_GROUPS, PALETTE_VERSION, SCHEMA, THEMES, V1_DEFAULTS
 
 
 def section_name(theme_name: str, group: str) -> str:
@@ -63,6 +63,34 @@ def migrate_config(config) -> bool:
     for sec in LEGACY_SECTIONS:
         if config.has_section(sec):
             config.remove_section(sec)
+    if not config.has_section("theme"):
+        config.add_section("theme")
+    config.set("theme", "palette_version", str(PALETTE_VERSION))
+    return True
+
+
+def upgrade_palette_v2(config) -> bool:
+    """Upgrade unmodified v1 palette defaults to v2 while preserving custom user colors."""
+    try:
+        ver = int(config.get("theme", "palette_version", fallback="1"))
+    except ValueError:
+        ver = 1
+    if ver >= PALETTE_VERSION:
+        return False
+    if not config.has_section("theme"):
+        config.add_section("theme")
+    for theme_name in THEMES:
+        for group, (_title, entries) in SCHEMA.items():
+            sec = section_name(theme_name, group)
+            if not config.has_section(sec):
+                continue
+            for key, dark, white, _legacy, _doc in entries:
+                new_default = white if theme_name == "white" else dark
+                cur = config.get(sec, key, fallback="").strip()
+                old_default = V1_DEFAULTS.get((theme_name, group, key), "")
+                if not cur or (old_default and cur.lower() == old_default.lower()):
+                    config.set(sec, key, new_default)
+    config.set("theme", "palette_version", str(PALETTE_VERSION))
     return True
 
 

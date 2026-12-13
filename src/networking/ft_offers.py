@@ -10,7 +10,7 @@ from .folder import MAX_FOLDER_FILES
 from .ft_helpers import (MAX_OFFERS_PER_SENDER, MAX_OFFERS_TOTAL, OFFER_TTL,
                          RESULT_RETRY_DELAY, RESULT_SEND_ATTEMPTS, RESULT_TIMEOUT,
                          TRANSFER_TTL, auto_accept_safe_files_enabled, claim_unique_dir,
-                         default_save_path, reply_ip)
+                         clamp_approval_timeout, default_save_path, reply_ip)
 from .sanitize import (AUTO_ACCEPT_EXTENSIONS, MAX_ID_LEN, PP_EXTENSIONS,
                        VOICE_HEADER_BYTES, VOICE_MAX_BYTES, clean_group_id,
                        clean_str, safe_filename)
@@ -114,7 +114,8 @@ class OfferManager:
             callback = self._ctx.callbacks.on_file_offer
             if callback:
                 callback(sender_id, {**packet, "name": name, "size": filesize,
-                                     "is_folder": is_folder, "file_count": file_count})
+                                     "is_folder": is_folder, "file_count": file_count,
+                                     "approval_timeout": clamp_approval_timeout(packet.get("approval_timeout"))})
 
     def answer_offer(self, packet, addr, status: str):
         offer = self.pending_offers.get(clean_str(packet.get("transfer_id"), MAX_ID_LEN))

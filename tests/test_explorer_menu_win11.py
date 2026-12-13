@@ -17,14 +17,8 @@ from core import explorer_menu_win11 as w11
 from test_explorer_menu import FakeWinreg
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_CPP = os.path.join(_ROOT, "native", "explorer_cmd", "GinkgoExplorerCmd.cpp")
 _EXE = r"C:\Apps\Ginkgo\GinkgoApp.exe"
 STAMP = f"{_EXE}|{w11.PACKAGE_REVISION}"
-
-
-def _cpp() -> str:
-    with open(_CPP, encoding="utf-8") as fh:
-        return fh.read()
 
 
 class Win11Winreg(FakeWinreg):
@@ -52,26 +46,6 @@ def env(monkeypatch, tmp_path):
 class _Key:
     def __init__(self, path):
         self.path = path
-
-
-# ----------------------------------------------------------------------
-# sinkron dengan DLL
-
-def test_clsid_matches_the_cpp_source():
-    m = re.search(r"CLSID_GinkgoCopyLink\s*=\s*\{(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+),\s*\{([^}]*)\}\}", _cpp())
-    assert m, "CLSID_GinkgoCopyLink not found"
-    d1, d2, d3 = (int(m.group(i), 16) for i in (1, 2, 3))
-    tail = [int(x, 16) for x in m.group(4).split(",")]
-    guid = f"{d1:08X}-{d2:04X}-{d3:04X}-{tail[0]:02X}{tail[1]:02X}-" + "".join(f"{b:02X}" for b in tail[2:])
-    assert guid == w11.VERB_CLSID.upper()
-
-
-def test_cpp_uses_the_same_registry_key_flag_and_value_names():
-    cpp = _cpp()
-    assert w11._REG_KEY.replace("\\", "\\\\") in cpp
-    assert em.CLI_FLAG in cpp
-    for name in ("Command", "Icon"):
-        assert f'L"{name}"' in cpp
 
 
 # ----------------------------------------------------------------------
@@ -256,6 +230,8 @@ class _ModernStub:
 
     def unregister(self):
         self.log.append("unregister")
+        if self.boom:
+            raise RuntimeError("kaboom")
 
     def repair(self):
         self.log.append("repair")
@@ -270,21 +246,21 @@ def classic(monkeypatch):
     return fake
 
 
-def test_set_enabled_returns_the_modern_note_and_keeps_the_classic_entries(classic, monkeypatch):
+def test_set_enabled_keeps_only_classic_entries_and_unregisters_main_menu(classic, monkeypatch):
     stub = _ModernStub(note="restart explorer")
     monkeypatch.setattr(em, "_modern", lambda: stub)
-    assert em.set_enabled(True) == "restart explorer"
-    assert em.is_enabled() and stub.log == ["register"]
-    assert em.set_enabled(False) == "" and not em.is_enabled() and stub.log == ["register", "unregister"]
+    assert em.set_enabled(True) == ""
+    assert em.is_enabled() and stub.log == ["unregister"]
+    assert em.set_enabled(False) == "" and not em.is_enabled() and stub.log == ["unregister", "unregister"]
 
 
 def test_a_failing_modern_part_never_breaks_the_classic_entries(classic, monkeypatch):
     monkeypatch.setattr(em, "_modern", lambda: _ModernStub(boom=True))
     note = em.set_enabled(True)
-    assert em.is_enabled() and "kaboom" in note
+    assert em.is_enabled() and note == ""
 
 
-def test_repair_also_asks_the_modern_module(classic, monkeypatch):
+def test_repair_also_unregisters_the_modern_main_menu(classic, monkeypatch):
     stub = _ModernStub()
     monkeypatch.setattr(em, "_modern", lambda: stub)
-    assert em.repair() is False and stub.log == ["repair"]                   # klasik belum pernah dinyalakan
+    assert em.repair() is False and stub.log == ["unregister"]                 # klasik belum pernah dinyalakan

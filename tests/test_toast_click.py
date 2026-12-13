@@ -54,6 +54,7 @@ def toast_env(monkeypatch, tmp_path):
     reg = RegWithEx()
     shown = []
     created = []
+    played = []
 
     def fake_notify(title, body, **kwargs):
         shown.append((title, body, kwargs))
@@ -66,7 +67,8 @@ def toast_env(monkeypatch, tmp_path):
     monkeypatch.setattr(nh, "_identity_done", False)
     monkeypatch.setattr(nh, "TOAST_AVAILABLE", True)
     monkeypatch.setattr(nh, "_win11_notify", fake_notify, raising=False)
-    monkeypatch.setattr(nh, "_play_notification_sound", lambda: None)
+    monkeypatch.setattr(nh, "_play_system_sound", lambda: played.append("system"))
+    monkeypatch.setattr(nh, "_sound_plan", lambda sound: nh._WINDOWS if sound else None)    # default: suara bawaan Windows
     monkeypatch.setattr(nh, "_show_context", lambda: True)
     monkeypatch.setattr(nh, "_click_handler", None)
     monkeypatch.setattr(nh, "_live", [])
@@ -90,7 +92,7 @@ def toast_env(monkeypatch, tmp_path):
             pass
 
     monkeypatch.setattr(nh.threading, "Timer", NoTimer)
-    return types.SimpleNamespace(reg=reg, shown=shown, created=created, logo=str(logo))
+    return types.SimpleNamespace(reg=reg, shown=shown, created=created, logo=str(logo), played=played)
 
 
 # ----------------------------------------------------------------------
@@ -135,7 +137,7 @@ def test_toast_uses_the_ginkgo_app_id_not_the_python_default_and_has_no_body_ima
     title, body, kw = toast_env.shown[0]
     assert (title, body) == ("New message from Rina", "halo")
     assert kw["app_id"] == "GinkgoApp.Chat" and kw["app_id"] != "Python"
-    assert kw["audio"] == {"silent": "true"} and kw["duration"] == "short"
+    assert "audio" not in kw and kw["duration"] == "short"      # suara bawaan Windows: toast tidak dibisukan
     assert "icon" not in kw                              # logo Ginkgo ada di header (identitas), bukan di samping teks
     assert toast_env.reg.keys[nh._AUMID_KEY.lower()]["IconUri"] == toast_env.logo     # logo header terdaftar
     assert toast_env.reg.keys[nh._AUMID_KEY.lower()]["DisplayName"] == "Ginkgo"       # terdaftar sebelum toast tampil

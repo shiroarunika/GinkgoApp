@@ -388,3 +388,28 @@ def test_remove_forgets_peer(reg, make_party):
     a = make_party("A")
     admit(reg, a)
     assert reg.remove("A") is True and reg.get("A") is None and reg.remove("A") is False
+
+
+def test_invited_peer_marks_vpn_even_without_netmask_or_cgnat(reg, make_party):
+    """Penerima hello dari invite link harus menandai pengirim sebagai VPN meskipun netmask kosong
+    atau IP bukan 100.64.0.0/10 (sehingga pemberi link juga melihat badge VPN)."""
+    reg._presence.lan_provider = lambda: ("192.168.1.5", "")
+    peer = make_party("B")
+    res = admit(reg, peer, ip="10.8.0.2", invited=True)
+    assert res.verdict == "ok"
+    assert reg.view()["B"]["is_vpn"] is True
+    assert reg.get("B")["invite_ip"] == "10.8.0.2"
+
+
+def test_invited_ip_change_promoted_keeps_vpn_badge(reg, make_party):
+    """Peer lama yang terhubung ulang lewat invite link (roaming=False) tetap mendapat badge VPN
+    setelah IP barunya diterima."""
+    reg._presence.lan_provider = lambda: ("192.168.1.5", "255.255.255.0")
+    peer = make_party("B")
+    assert admit(reg, peer, ip="192.168.1.20").verdict == "ok"
+    assert reg.view()["B"]["is_vpn"] is False
+
+    res = admit(reg, peer, ip="10.8.0.2", ts=2000, roaming=False, invited=True)
+    assert res.verdict == "ip_changed"
+    assert reg.promote_pending_ip("B", "10.8.0.2") is True
+    assert reg.view()["B"]["is_vpn"] is True

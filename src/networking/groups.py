@@ -24,8 +24,11 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from .sanitize import MAX_GROUP_MEMBERS, clean_group_id, clean_id_list, clean_str
 from data import userdata as userdata
+from data.fixed_groups import sanitize_group_settings
+
+from . import shared
+from .sanitize import MAX_GROUP_MEMBERS, clean_group_id, clean_id_list, clean_str
 
 GROUP_CHECK_INTERVAL = 15.0     # detik antar putaran pemeriksaan
 GROUP_ACK_TIMEOUT = 8.0         # detik menunggu group_ack sebelum anggota dianggap tidak di grup
@@ -120,6 +123,66 @@ class GroupService:
         except Exception as e:
             userdata.log_exception("Error in the group worker", e, "ERROR")
 
+    def _lookup_info(self, gid: str):
+        lookup = self.ctx.group_lookup
+        if lookup is None:
+            return None
+        try:
+            return lookup(gid)
+        except Exception as _exc:
+            userdata.log_ignored("_lookup_info", _exc)
+            return None
+
+    def sign_heartbeat(self, gid: str, ts: float | None = None) -> tuple[float, str]:
+        stamp = round(time.time() if ts is None else float(ts), 3)
+        try:
+            sig = shared.sign_discovery({
+                "type": "group_hb",
+                "group_id": gid,
+                "admin_id": self.ctx.my_id,
+                "ts": stamp,
+            })
+            return stamp, sig
+        except Exception as exc:
+            userdata.log_ignored("sign_heartbeat", exc)
+            return 0.0, ""
+
+    def verify_heartbeat(self, gid: str, admin_id: str, ts: float, sig_b64: str) -> bool:
+        if not admin_id or not ts or not sig_b64:
+            return False
+        if admin_id == self.ctx.my_id:
+            return True
+        peer = self.peers.get(admin_id) or {}
+        pk = peer.get("pubkey")
+        if not pk:
+            return False
+        return shared.verify_discovery({
+            "type": "group_hb",
+            "group_id": gid,
+            "admin_id": admin_id,
+            "ts": round(float(ts), 3),
+        }, sig_b64, pk)
+
+    def _hb_fields(self, gid: str, info: dict | None) -> dict:
+        if not info or info.get("group_type") != "fixed":
+            return {}
+        admin_id = info.get("admin_id") or ""
+        out = {"group_type": "fixed", "admin_id": admin_id}
+        if isinstance(info.get("settings"), dict):
+            out["settings"] = sanitize_group_settings(info.get("settings"))
+        if admin_id == self.ctx.my_id:
+            ts, sig = self.sign_heartbeat(gid)
+            if ts and sig:
+                out["admin_hb_ts"] = ts
+                out["admin_hb_sig"] = sig
+        else:
+            ts = float(info.get("admin_hb_ts") or 0.0)
+            sig = str(info.get("admin_hb_sig") or "")
+            if ts and sig:
+                out["admin_hb_ts"] = ts
+                out["admin_hb_sig"] = sig
+        return out
+
     def _check_one(self, gid: str, pid: str, members: list):
         nonce = uuid.uuid4().hex[:16]
         with self._lock:
@@ -128,6 +191,7 @@ class GroupService:
             self._pending[(gid, pid)] = (nonce, time.monotonic())
         payload = {"type": "group_check", "group_id": gid, "id": self.ctx.my_id,
                    "nonce": nonce, "members_ids": members}
+        payload.update(self._hb_fields(gid, self._lookup_info(gid)))
         if self.messaging._send_to_peer(pid, payload, timeout=GROUP_SEND_TIMEOUT):
             return          # hasil menunggu group_ack, atau _reap bila tidak datang
         with self._lock:
@@ -157,11 +221,32 @@ class GroupService:
             except Exception as e:
                 userdata.log_exception("Callback on_group_presence error", e, "ERROR")
 
-    def _report_members(self, gid: str, sender_id: str, members: list, explicit: bool):
+    def _extract_meta(self, gid: str, packet: dict, info: dict | None) -> dict:
+        meta: dict = {}
+        if packet.get("group_type") == "fixed" or (info and info.get("group_type") == "fixed"):
+            meta["group_type"] = "fixed"
+        elif packet.get("group_type") == "temporary":
+            meta["group_type"] = "temporary"
+        admin_id = clean_str(packet.get("admin_id"), 64).strip() or (info.get("admin_id", "") if info else "")
+        if admin_id:
+            meta["admin_id"] = admin_id
+        if isinstance(packet.get("settings"), dict):
+            meta["settings"] = sanitize_group_settings(packet.get("settings"))
+        hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+        hb_sig = clean_str(packet.get("admin_hb_sig"), 256)
+        if admin_id and hb_ts and hb_sig and self.verify_heartbeat(gid, admin_id, hb_ts, hb_sig):
+            meta["admin_hb_ts"] = hb_ts
+            meta["admin_hb_sig"] = hb_sig
+        return meta
+
+    def _report_members(self, gid: str, sender_id: str, members: list, explicit: bool, meta: dict | None = None):
         callback = self.ctx.callbacks.on_group_members
-        if callback and members:
+        if callback and (members or (meta and meta.get("not_in_group"))):
             try:
-                callback({"group_id": gid, "id": sender_id, "members_ids": members, "explicit": explicit})
+                data = {"group_id": gid, "id": sender_id, "members_ids": members, "explicit": explicit}
+                if meta:
+                    data.update(meta)
+                callback(data)
             except Exception as e:
                 userdata.log_exception("Callback on_group_members error", e, "ERROR")
 
@@ -170,14 +255,7 @@ class GroupService:
     def _holds(self, gid: str, sender_id: str):
         """Daftar anggota kita untuk grup ini bila kita memegangnya DAN pengirim anggotanya, kalau
         tidak None."""
-        lookup = self.ctx.group_lookup
-        if lookup is None:
-            return None
-        try:
-            info = lookup(gid)
-        except Exception as _exc:
-            userdata.log_ignored("_holds", _exc)
-            return None
+        info = self._lookup_info(gid)
         if not info or sender_id not in (info.get("members") or ()):
             return None
         return list(info["members"])
@@ -188,16 +266,18 @@ class GroupService:
         nonce = clean_str(packet.get("nonce"), 32)
         if not gid or not nonce:
             return
-        roster = self._holds(gid, sender_id)
+        info = self._lookup_info(gid)
+        roster = list(info["members"]) if (info and sender_id in (info.get("members") or ())) else None
         in_group = roster is not None
         if in_group:
-            # Pengirim memeriksa kita sebagai anggota grup yang sama: ia hadir, dan daftarnya boleh
-            # dipercaya karena ia sudah ada di daftar kita.
             self._report_presence(gid, sender_id, True)
+            meta = self._extract_meta(gid, packet, info)
             self._report_members(gid, sender_id,
-                                 clean_id_list(packet.get("members_ids"), MAX_GROUP_MEMBERS), False)
+                                 clean_id_list(packet.get("members_ids"), MAX_GROUP_MEMBERS), False, meta)
         ack = {"type": "group_ack", "group_id": gid, "id": self.ctx.my_id, "nonce": nonce,
                "in_group": in_group, "members_ids": roster or []}
+        if in_group:
+            ack.update(self._hb_fields(gid, info))
         self._submit(self.messaging._send_to_peer, sender_id, ack, GROUP_SEND_TIMEOUT)
 
     def _on_ack(self, packet, addr):
@@ -214,8 +294,12 @@ class GroupService:
         in_group = bool(packet.get("in_group"))
         self._report_presence(gid, sender_id, in_group)
         if in_group:
+            info = self._lookup_info(gid)
+            meta = self._extract_meta(gid, packet, info)
             self._report_members(gid, sender_id,
-                                 clean_id_list(packet.get("members_ids"), MAX_GROUP_MEMBERS), False)
+                                 clean_id_list(packet.get("members_ids"), MAX_GROUP_MEMBERS), False, meta)
+        else:
+            self._report_members(gid, sender_id, [], False, {"not_in_group": True})
 
     def _on_update(self, packet, addr):
         """Anggota lain menambahkan orang: daftar anggota barunya. UI memeriksa bahwa pengirim memang
@@ -223,20 +307,30 @@ class GroupService:
         gid = clean_group_id(packet.get("group_id"))
         members = clean_id_list(packet.get("members_ids"), MAX_GROUP_MEMBERS)
         if gid and members:
-            # Jaminan sidik jari hanya dipercaya dari anggota grup yang KITA pegang (bukan sembarang peer),
-            # supaya peer iseng tidak bisa memalsukan jaminan untuk id yang belum kita kenal.
-            if self._holds(gid, packet["id"]) is not None:
+            info = self._lookup_info(gid)
+            if info and packet["id"] in (info.get("members") or ()):
                 for pid in self.peers.expect_fingerprints(packet["id"], packet.get("members_fp")):
                     self.ctx.emit_security("group_key_mismatch", pid,
                                            (self.peers.get(pid) or {}).get("username", ""))
-            self._report_members(gid, packet["id"], members, True)
+            meta = self._extract_meta(gid, packet, info)
+            self._report_members(gid, packet["id"], members, True, meta)
 
     # ------------------------------------------------------------------
     # Pengiriman
-    def send_update(self, group_id: str, members_ids: list, target_ids: list):
+    def send_update(self, group_id: str, members_ids: list, target_ids: list,
+                    group_type: str = "temporary", admin_id: str = "", settings: dict = None,
+                    admin_hb_ts: float = 0.0, admin_hb_sig: str = ""):
         members_ids = list(dict.fromkeys(members_ids))
         payload = {"type": "group_update", "group_id": group_id, "id": self.ctx.my_id,
-                   "members_ids": members_ids}
+                   "members_ids": members_ids,
+                   "group_type": "fixed" if group_type == "fixed" else "temporary"}
+        if admin_id:
+            payload["admin_id"] = admin_id
+        if isinstance(settings, dict):
+            payload["settings"] = sanitize_group_settings(settings)
+        if admin_hb_ts and admin_hb_sig:
+            payload["admin_hb_ts"] = float(admin_hb_ts)
+            payload["admin_hb_sig"] = admin_hb_sig
         fingerprints = {pid: fp for pid in members_ids
                         if isinstance(pid, str) and pid != self.ctx.my_id
                         for fp in [self.peers.fingerprint_of(pid)] if fp}

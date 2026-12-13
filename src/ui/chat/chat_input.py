@@ -8,6 +8,7 @@ import os
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QImage, QPixmap
 
+from .constants import INPUT_FONT_BOOST_PT
 from .helpers import is_image_file
 from .widgets import MultilineInput
 
@@ -15,6 +16,12 @@ from .widgets import MultilineInput
 class ChatInput(MultilineInput):
     image_pasted = Signal(QImage)        # gambar mentah dari clipboard
     image_files_pasted = Signal(list)    # path file gambar yang disalin / diseret ke kotak
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        font = self.font()
+        font.setPointSizeF(font.pointSizeF() + INPUT_FONT_BOOST_PT)
+        self.setFont(font)
 
     @staticmethod
     def _image_files(source) -> list:

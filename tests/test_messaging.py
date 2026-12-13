@@ -202,7 +202,7 @@ def test_dispatch_overwrites_inner_id_with_the_verified_one(env, alice):
 
 
 @pytest.mark.parametrize("msg_type, extra, engaged", [
-    ("message", {}, True), ("group_message", {}, True), ("urgent_ping", {}, True),
+    ("message", {}, True), ("group_message", {}, True),
     ("file_offer", {}, True), ("file_offer", {"is_pp": True}, False),    # foto profil otomatis bukan interaksi
     ("ping", {}, False), ("typing", {}, False), ("message_ack", {}, False),
 ])
@@ -211,6 +211,15 @@ def test_dispatch_marks_engagement_only_for_real_interaction(env, alice, msg_typ
     assert env.registry.is_idle_new("ALICE")
     env.svc._dispatch({"type": msg_type, "id": "ALICE", **extra}, ADDR)
     assert env.registry.is_idle_new("ALICE") is (not engaged)
+
+
+def test_urgent_ping_from_an_old_peer_is_ignored_and_does_not_count_as_interaction(env, alice):
+    """Fitur Urgent Ping sudah dihapus: peer versi lama yang masih mengirimnya tidak memunculkan apa pun."""
+    assert env.registry.is_idle_new("ALICE")
+    env.svc._dispatch({"type": "urgent_ping", "id": "ALICE", "text": "URGENT PING!"}, ADDR)
+    assert env.messages == []
+    assert env.registry.is_idle_new("ALICE")                 # bukan interaksi: peer tetap dianggap baru/idle
+    assert not hasattr(env.svc, "send_urgent_ping")
 
 
 # ---------------------------------------------------------------- anti-duplikat

@@ -86,6 +86,13 @@ class PeerRegistry:
         self.save(immediate=True)
         return True
 
+    def purge_stale(self, max_age_days: int = 30) -> list:
+        """Hapus peer non-blocked yang tidak terlihat lebih dari `max_age_days` hari."""
+        removed = self._presence.purge_stale(max_age_days * 86400)
+        if removed:
+            self.save(immediate=True)
+        return removed
+
     # ------------------------------------------------------------------
     # Akses
     def get(self, peer_id):
@@ -166,7 +173,8 @@ class PeerRegistry:
 
     def admit(self, peer_id: str, username: str, ip: str, pp_ver=None,
               pk=None, ts=None, require_signed: bool = False, xpk=None,
-              roaming: bool = False, ip_mismatch: bool = False) -> AdmitResult:
+              roaming: bool = False, ip_mismatch: bool = False,
+              invited: bool = False) -> AdmitResult:
         """Gerbang TOFU + mark_seen dalam SATU operasi atomik di bawah lock."""
         with self.lock:
             existing = self.peers.get(peer_id)
@@ -195,7 +203,8 @@ class PeerRegistry:
                     return _rejected("stale")
                 if (not roaming and stored is not None and existing.get("ip")
                         and existing.get("ip") != ip):
-                    return ip_change_locked(existing, ip, renotify_cooldown=KEY_CONFLICT_RENOTIFY)
+                    return ip_change_locked(existing, ip, renotify_cooldown=KEY_CONFLICT_RENOTIFY,
+                                            invited=invited)
                 extra = {"pubkey": pk, "key_state": "trusted"}
                 if xpk is not None:
                     extra["xpk"] = xpk
@@ -210,7 +219,7 @@ class PeerRegistry:
                 return _rejected("limited")
 
             info, is_new, was_offline, changed = self._presence.mark_seen_locked(
-                peer_id, username, ip, pp_ver, extra)
+                peer_id, username, ip, pp_ver, extra, invited=invited)
             if is_new:
                 info[IDLE_NEW] = True
                 self._presence._auto_removed.pop(peer_id, None)
@@ -221,6 +230,7 @@ class PeerRegistry:
                 changed = True
             info.pop("_pending_ip", None)
             info.pop("_pending_ip_notified", None)
+            info.pop("_pending_invite_ip", None)
             if pk is not None and ts is not None:
                 info["_last_ts"] = ts
             return AdmitResult("ok", False, info, is_new, was_offline, changed)

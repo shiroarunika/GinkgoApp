@@ -27,6 +27,7 @@ class ToggleSwitch(QWidget):
         self._shown = False       # posisi yang tampil (bisa beda selagi digeser)
         self._press_x = None
         self._dragged = False
+        self._hovered = False
         self._keyboard_focus = False
         self.setFixedSize(WIDTH, HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -82,6 +83,16 @@ class ToggleSwitch(QWidget):
         else:
             super().keyPressEvent(event)
 
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
     def focusInEvent(self, event):
         self._keyboard_focus = event.reason() in (Qt.FocusReason.TabFocusReason,
                                                   Qt.FocusReason.BacktabFocusReason)
@@ -101,9 +112,18 @@ class ToggleSwitch(QWidget):
         radius = TRACK_HEIGHT / 2
 
         # Kapsul pembungkus; terisi warna aksen saat On
-        border = theme.text.primary if self._keyboard_focus and self.hasFocus() else theme.dialog.input_border
+        if self._keyboard_focus and self.hasFocus():
+            border = theme.text.primary
+        elif self._hovered:
+            border = theme.text.secondary
+        else:
+            border = theme.dialog.input_border
+        if on:
+            fill = theme.dialog_button.primary_hover if self._hovered else theme.dialog.input_focus
+        else:
+            fill = theme.settings_button.hover if self._hovered else theme.dialog.input_background
         p.setPen(QPen(QColor(border), 1))
-        p.setBrush(QColor(theme.dialog.input_focus if on else theme.dialog.input_background))
+        p.setBrush(QColor(fill))
         p.drawRoundedRect(QRectF(0.5, TRACK_TOP + 0.5, self.width() - 1, TRACK_HEIGHT - 1),
                           radius - 0.5, radius - 0.5)
 

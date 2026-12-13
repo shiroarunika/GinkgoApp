@@ -11,7 +11,74 @@ Mode settle (tuple):
     ("anchor", widget, offset_px)  -> jaga widget di offset_px dari tepi atas
     ("value", nilai_scroll)        -> kembali ke nilai scroll tertentu
 """
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import QScrollBar, QStyle, QStyleOptionSlider
+
+
+class ChatScrollBar(QScrollBar):
+    """QScrollBar vertikal yang mendukung perpindahan thumb ke bawah saat lazy-load
+    berjalan di tengah drag mouse, tanpa memantul kembali ke posisi 0 (paling atas)."""
+
+    relative_dragged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Vertical, parent)
+        self._drag_last_y = None
+        self._drag_accum = 0.0
+        self._custom_drag = False
+
+    def enable_relative_drag(self):
+        """Dipanggil saat lazy-load menggeser `value` ke bawah selagi user masih men-drag thumb."""
+        if self.isSliderDown():
+            self._custom_drag = True
+            self._drag_accum = 0.0
+
+    def mousePressEvent(self, event):
+        self._custom_drag = False
+        self._drag_accum = 0.0
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.isSliderDown():
+            self._drag_last_y = event.position().y()
+
+    def mouseMoveEvent(self, event):
+        if self._custom_drag and self.isSliderDown():
+            y = event.position().y()
+            if self._drag_last_y is None:
+                self._drag_last_y = y
+                event.accept()
+                return
+            dy = y - self._drag_last_y
+            self._drag_last_y = y
+
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            groove = self.style().subControlRect(
+                QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarGroove, self
+            )
+            slider = self.style().subControlRect(
+                QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarSlider, self
+            )
+            travel = max(1, groove.height() - slider.height())
+            span = max(0, self.maximum() - self.minimum())
+            if span > 0 and dy != 0:
+                self._drag_accum += dy * span / travel
+                step = int(self._drag_accum)
+                if step != 0:
+                    self._drag_accum -= step
+                    new_val = max(self.minimum(), min(self.maximum(), self.value() + step))
+                    self.relative_dragged.emit()
+                    self.setValue(new_val)
+            event.accept()
+            return
+        if self.isSliderDown():
+            self._drag_last_y = event.position().y()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._custom_drag = False
+        self._drag_last_y = None
+        self._drag_accum = 0.0
+        super().mouseReleaseEvent(event)
 
 
 class ScrollManager:
@@ -33,6 +100,8 @@ class ScrollManager:
         bar = scroll_area.verticalScrollBar()
         bar.rangeChanged.connect(self._on_range_changed)
         bar.actionTriggered.connect(self._on_user_action)
+        if hasattr(bar, "relative_dragged"):
+            bar.relative_dragged.connect(lambda: self._on_user_action(None))
 
     # ------------------------------------------------------------------
     # Status
@@ -64,6 +133,7 @@ class ScrollManager:
         self._settle = mode
         self._token += 1
         token = self._token
+        self._apply()
         QTimer.singleShot(0, self._apply)
         QTimer.singleShot(ms, lambda t=token: self._end(t))
 
@@ -92,6 +162,8 @@ class ScrollManager:
         elif mode[0] == "anchor":
             widget, offset = mode[1], mode[2]
             try:
+                if bar.isSliderDown() and hasattr(bar, "enable_relative_drag"):
+                    bar.enable_relative_drag()
                 bar.setValue(max(0, widget.y() - offset))
             except RuntimeError:  # bubble sudah dihapus (chat berpindah / render ulang)
                 self._settle = None

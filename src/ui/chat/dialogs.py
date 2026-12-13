@@ -5,8 +5,8 @@ blur, sama seperti dialog ganti foto/nama di chat/crop_dialog.py), bukan jendela
     # result = (nama, [peer_id, ...]) atau None kalau dibatalkan
 """
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QFrame, QLabel, QLineEdit, QPushButton, QScrollArea,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QScrollArea, QVBoxLayout, QWidget)
 
 from appearance import styles as _styles
 from ui.components.checkbox_style import checkbox_stylesheet
@@ -190,19 +190,64 @@ class ListDialog(_OverlayDialog):
         box = QVBoxLayout(container)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(6)
-        for main, note in rows:
+        for item in rows:
+            if isinstance(item, dict):
+                main = item.get("main", "")
+                note = item.get("note", "")
+                badge = item.get("badge", "")
+                action_text = item.get("action_text", "")
+                on_action = item.get("on_action")
+            else:
+                main, note = item
+                badge = ""
+                action_text = ""
+                on_action = None
+
             line = QWidget()
             line.setStyleSheet("background: transparent;")
-            lay = QVBoxLayout(line)
+            outer_row = QHBoxLayout(line)
+            outer_row.setContentsMargins(0, 0, 0, 0)
+            outer_row.setSpacing(8)
+
+            lay = QVBoxLayout()
             lay.setContentsMargins(0, 0, 0, 0)
             lay.setSpacing(0)
+
+            top_line = QHBoxLayout()
+            top_line.setContentsMargins(0, 0, 0, 0)
+            top_line.setSpacing(6)
             name = self._label(main, size=13, subtle=False, bold=True)
             name.setTextFormat(Qt.TextFormat.PlainText)
-            lay.addWidget(name)
+            top_line.addWidget(name)
+            if badge:
+                badge_lbl = QLabel(badge)
+                badge_lbl.setTextFormat(Qt.TextFormat.PlainText)
+                badge_lbl.setStyleSheet(
+                    f"background-color: {theme.dialog.input_background};"
+                    f" color: {theme.dialog.text};"
+                    f" border: 1px solid {theme.dialog.border};"
+                    " border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                )
+                top_line.addWidget(badge_lbl)
+            top_line.addStretch(1)
+            lay.addLayout(top_line)
+
             if note:
                 n = self._label(note, size=11)
                 n.setTextFormat(Qt.TextFormat.PlainText)
                 lay.addWidget(n)
+            outer_row.addLayout(lay, 1)
+
+            if action_text and callable(on_action):
+                act_btn = QPushButton(action_text)
+                act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                act_btn.setStyleSheet(_styles.dialog_button(theme, "normal", radius=8, padding="4px 10px"))
+                def _trigger(_checked=False, cb=on_action):
+                    self._finish(False)
+                    cb()
+                act_btn.clicked.connect(_trigger)
+                outer_row.addWidget(act_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
             box.addWidget(line)
         box.addStretch(1)
 

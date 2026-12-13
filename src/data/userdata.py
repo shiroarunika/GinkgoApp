@@ -124,12 +124,15 @@ PEER_PHOTO_DIR = os.path.join(DATA_DIR, "peer_photos")    # foto profil rekan
 DOWNLOAD_DIR = _compute_download_dir()                     # file yang kita terima (Documents\GinkgoApp)
 CLIPBOARD_DIR = os.path.join(DATA_DIR, "clipboard")       # gambar hasil paste yang kita kirim
 VOICE_DIR = os.path.join(DATA_DIR, "voicenotes")          # pesan suara: rekaman kita dan yang kita terima
+NOTIF_SOUND_DIR = os.path.join(DATA_DIR, "notification_sounds")   # suara notifikasi custom (salinan, tanpa enkripsi)
+CALL_RINGTONE_DIR = os.path.join(DATA_DIR, "call_ringtone")       # suara ringtone panggilan masuk (maks 30 detik)
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "ginkgo.log")
 MIGRATION_MARKER = os.path.join(DATA_DIR, ".legacy_migrated")
+FIXED_GROUPS_FILE = os.path.join(DATA_DIR, "fixed_groups.json")
 
 _ALL_DIRS = (DATA_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DOWNLOAD_DIR,
-             CLIPBOARD_DIR, VOICE_DIR, LOG_DIR)
+             CLIPBOARD_DIR, VOICE_DIR, NOTIF_SOUND_DIR, CALL_RINGTONE_DIR, LOG_DIR)
 
 
 def ensure_dirs():

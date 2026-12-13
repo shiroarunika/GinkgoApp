@@ -1,0 +1,142 @@
+"""Audio telepon (Qt): mikrofon -> frame 20 ms untuk jaringan, dan frame dari jaringan -> speaker.
+
+Memakai perangkat yang dipilih di Settings (voice.resolve_device) dan penyesuai format mikrofon yang sama
+dengan pesan suara (voice._PcmConverter), jadi mikrofon 48 kHz stereo pun menghasilkan PCM 16 kHz mono.
+
+- Mikrofon: dibaca tiap 10 ms, dipotong menjadi frame FRAME_BYTES (640 byte = 20 ms) lalu diberikan ke
+  `send_frame` (CallService.send_audio_frame, yang mengenkripsi dan mengirim lewat UDP).
+- Speaker: sink diisi dari `pull_frame` (CallService.pull_playback_frame, dari jitter buffer) secukupnya
+  agar antrean speaker tetap ~2 frame. Jadi kecepatan putar diatur jam perangkat audio, bukan timer UI,
+  dan antrean pendek menjaga jeda tetap kecil.
+"""
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
+from PySide6.QtMultimedia import QAudioSink, QAudioSource
+
+from config import reader as configreader
+from data import userdata
+from networking.call_media import FRAME_BYTES
+
+from .voice import (MIC_PERMISSION_DENIED_MSG, _candidate_formats, _fmt_name, _PcmConverter,
+                    apply_mic_volume, resolve_device, voice_format)
+
+try:
+    from PySide6.QtCore import QMicrophonePermission
+except ImportError:                      # pragma: no cover - versi Qt lama
+    QMicrophonePermission = None
+
+TICK_MS = 10
+MIC_BUFFER_US = 60_000                   # antrean mikrofon di perangkat: 60 ms
+SINK_BUFFER_US = 100_000                 # antrean speaker maksimum: 100 ms
+PLAYOUT_TARGET_BYTES = FRAME_BYTES * 2   # yang dijaga di antrean speaker: 40 ms
+
+
+class CallAudio(QObject):
+    failed = Signal(str)                 # pesan untuk user; pemanggil mengakhiri panggilan
+
+    def __init__(self, send_frame, pull_frame, parent=None):
+        super().__init__(parent)
+        self._send_frame = send_frame
+        self._pull_frame = pull_frame
+        self._source = None
+        self._io = None
+        self._conv = None
+        self._sink = None
+        self._out = None
+        self._acc = bytearray()
+        self._timer = QTimer(self)
+        self._timer.setInterval(TICK_MS)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self._tick)
+        self.active = False
+
+    # ------------------------------------------------------------------
+    def start(self) -> bool:
+        mic, speaker = resolve_device("input"), resolve_device("output")
+        if mic.isNull():
+            self.failed.emit("No microphone was found. Connect a microphone and try again.")
+            return False
+        if speaker.isNull():
+            self.failed.emit("No speaker or headphones were found.")
+            return False
+        app = QCoreApplication.instance()
+        if QMicrophonePermission is not None and app is not None \
+                and app.checkPermission(QMicrophonePermission()) != Qt.PermissionStatus.Granted:
+            self.failed.emit(MIC_PERMISSION_DENIED_MSG)
+            return False
+
+        last_error = "unknown"
+        for fmt in _candidate_formats(mic):
+            source = QAudioSource(mic, fmt, self)
+            source.setBufferSize(fmt.bytesForDuration(MIC_BUFFER_US))
+            io = source.start()
+            error = source.error()
+            ok = io is not None and error.name == "NoError"
+            userdata.log(f"[INFO] Call: microphone {_fmt_name(fmt)} -> {'OK' if ok else error.name}")
+            if ok:
+                self._source, self._io, self._conv = source, io, _PcmConverter(fmt)
+                break
+            last_error = error.name
+            source.stop()
+            source.deleteLater()
+        if self._source is None:
+            self.failed.emit(f"The microphone could not be opened (error: {last_error}). Check that no other "
+                             "program is using it exclusively.")
+            return False
+
+        sink_format = voice_format()
+        self._sink = QAudioSink(speaker, sink_format, self)
+        self._sink.setBufferSize(sink_format.bytesForDuration(SINK_BUFFER_US))
+        self._out = self._sink.start()
+        if self._out is None:
+            self.stop()
+            self.failed.emit("The speaker could not be opened.")
+            return False
+        self.active = True
+        self._timer.start()
+        return True
+
+    def stop(self):
+        self._timer.stop()
+        self.active = False
+        for device in (self._source, self._sink):
+            if device is not None:
+                device.stop()
+                device.deleteLater()
+        self._source = self._io = self._sink = self._out = self._conv = None
+        self._acc = bytearray()
+
+    # ------------------------------------------------------------------
+    def _tick(self):
+        self._drain_microphone()
+        self._fill_speaker()
+        error = self._source.error() if self._source is not None else None
+        if error is not None and error.name == "FatalError":
+            self.stop()
+            self.failed.emit("The microphone stopped working. Check that it is still connected.")
+
+    def _drain_microphone(self):
+        if self._io is None or self._conv is None:
+            return
+        self._feed(bytes(self._io.readAll().data()))
+
+    def _feed(self, raw: bytes):
+        """Mentah dari mikrofon -> PCM 16 kHz mono -> frame utuh 20 ms ke jaringan."""
+        if not raw or self._conv is None:
+            return
+        pcm = apply_mic_volume(self._conv.feed(raw), configreader.get_mic_volume())
+        self._acc += pcm
+        while len(self._acc) >= FRAME_BYTES:
+            frame = bytes(self._acc[:FRAME_BYTES])
+            del self._acc[:FRAME_BYTES]
+            self._send_frame(frame)
+
+    def _fill_speaker(self):
+        if self._sink is None or self._out is None:
+            return
+        free = self._sink.bytesFree()
+        queued = self._sink.bufferSize() - free
+        while queued < PLAYOUT_TARGET_BYTES and free >= FRAME_BYTES:
+            frame = apply_mic_volume(self._pull_frame(), configreader.get_speaker_volume())
+            self._out.write(frame)
+            free -= FRAME_BYTES
+            queued += FRAME_BYTES

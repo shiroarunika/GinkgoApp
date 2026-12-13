@@ -148,7 +148,7 @@ class _Page(QWidget):
 @pytest.fixture
 def main_window_module(qapp, monkeypatch):
     from ui import main_window
-    for name in ("LanChatUI", "SettingUI", "ThemeUI", "DataUI", "SecurityUI"):
+    for name in ("LanChatUI", "SettingUI", "ThemeUI", "DiscoveryUI"):
         monkeypatch.setattr(main_window, name, _Page)
     return main_window
 

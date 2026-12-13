@@ -17,7 +17,7 @@ from utils import icons as icons
 from appearance import scrollbar_stylesheet, theme, qfont
 
 from ..helpers import AVATAR_SIZE
-from ..scroll import ScrollManager
+from ..scroll import ChatScrollBar, ScrollManager
 from ..constants import (EMOJI_COLUMNS, EMOJIS, INPUT_BAR_PADDING, INPUT_MIN_HEIGHT,
                          SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH)
 from ..attachment_strip import AttachmentStrip
@@ -96,6 +96,8 @@ class BuildUIMixin:
 
     def _build_sidebar(self) -> QWidget:
         sidebar = QWidget()
+        sidebar.setObjectName("chatSidebar")
+        sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         sidebar.setStyleSheet(theme.stylesheet_for("sidebar_peer_list"))
 
         layout = QVBoxLayout(sidebar)
@@ -140,11 +142,13 @@ class BuildUIMixin:
             b.setStyleSheet(f"""
                 QPushButton {{
                     background-color: {theme.sidebar_button.background};
-                    color: {theme.text.primary}; border: none;
+                    color: {theme.text.primary};
+                    border: 1px solid {theme.border.default};
                     border-radius: {SIDEBAR_CONTROL_HEIGHT // 2}px;
                     padding: 0 14px; font-size: 8pt;
                 }}
                 QPushButton:hover {{ background-color: {theme.sidebar_button.hover}; }}
+                QPushButton:pressed {{ background-color: {theme.sidebar_button.pressed}; }}
             """)
             action_row.addWidget(b)
         layout.addLayout(action_row)
@@ -164,6 +168,7 @@ class BuildUIMixin:
                 border-radius: {SIDEBAR_CONTROL_HEIGHT // 2}px;
                 padding: 0 14px;
             }}
+            QLineEdit:focus {{ border: 1px solid {theme.dialog.input_focus}; }}
         """)
         search_row.addWidget(self.peer_search, stretch=1)
 
@@ -175,11 +180,13 @@ class BuildUIMixin:
         self.btn_refresh_peers.setStyleSheet(f"""
             QPushButton {{
                 background-color: {theme.sidebar_button.background};
-                color: {theme.text.primary}; border: none;
+                color: {theme.text.primary};
+                border: 1px solid {theme.border.default};
                 border-radius: {SIDEBAR_CONTROL_HEIGHT // 2}px; padding: 0;
             }}
             QPushButton:hover {{ background-color: {theme.sidebar_button.hover}; }}
-            QPushButton:disabled {{ background-color: {theme.sidebar_button.background}; }}
+            QPushButton:pressed {{ background-color: {theme.sidebar_button.pressed}; }}
+            QPushButton:disabled {{ background-color: {theme.sidebar_button.background}; color: {theme.text.muted}; }}
         """)
         self.btn_refresh_peers.clicked.connect(self._refresh_peers_clicked)
         search_row.addWidget(self.btn_refresh_peers)
@@ -188,9 +195,11 @@ class BuildUIMixin:
         self.peer_scroll = QScrollArea()
         self.peer_scroll.setWidgetResizable(True)
         self.peer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.peer_scroll.setStyleSheet("QScrollArea { border: none; }" + scrollbar_stylesheet())
+        self.peer_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }" + scrollbar_stylesheet())
+        self.peer_scroll.viewport().setStyleSheet("background: transparent;")
 
         self.peer_list_container = QWidget()
+        self.peer_list_container.setStyleSheet("background: transparent;")
         self.peer_list_layout = QVBoxLayout(self.peer_list_container)
         self.peer_list_layout.setContentsMargins(0, 0, 0, 0)
         self.peer_list_layout.setSpacing(0)
@@ -274,22 +283,30 @@ class BuildUIMixin:
         self.chat_header_profile.body.addLayout(header_text_layout)
         self.chat_header_layout.addStretch(1)
 
-        self.btn_urgent = QPushButton("Urgent Ping")
-        self.btn_urgent.setStyleSheet(
-            f"QPushButton {{ background-color: {theme.alert.urgent_background}; color: {theme.text.on_accent}; border: none; "
-            f"border-radius: 4px; padding: 4px 10px; font-size: 8pt; font-weight: bold; }}"
-            f"QPushButton:hover {{ background-color: {theme.alert.urgent_hover}; }}"
+        # Telepon suara: kotak seukuran tombol header lain (sudut 4 px, warna bubble_button). Ikon:
+        # assets/icons/phone.png; tanpa file itu dipakai emoji. Tampil hanya di chat pribadi.
+        self.btn_call = QPushButton()
+        self.btn_call.setFixedSize(32, 32)
+        self.btn_call.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_call.setToolTip("Voice call")
+        self.btn_call.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 8px; padding: 0px; font-size: 11pt; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+            f"QPushButton:disabled {{ background-color: {theme.bubble_button.background}; color: {theme.text.muted}; }}"
         )
-        self.btn_urgent.clicked.connect(self._send_urgent_ping)
-        self.btn_urgent.hide()
-        self.chat_header_layout.addWidget(self.btn_urgent)
+        self._set_button_icon(self.btn_call, "phone", "📞", 18)
+        self.btn_call.clicked.connect(self._on_call_clicked)
+        self.btn_call.hide()
+        self.chat_header_layout.addWidget(self.btn_call)
 
         # Grup: siapa pun anggotanya boleh menambah orang. Tampil hanya di chat grup.
         self.btn_add_person = QPushButton("+ Add Person")
         self.btn_add_person.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_person.setStyleSheet(
             f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
-            f" border: none; border-radius: 4px; padding: 4px 10px; font-size: 8pt; font-weight: bold; }}"
+            f" border: none; border-radius: 8px; padding: 4px 10px; font-size: 8pt; font-weight: bold; }}"
             f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
             f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
         )
@@ -300,6 +317,7 @@ class BuildUIMixin:
         layout.addWidget(self.chat_header)
 
         self.chat_scroll = QScrollArea()
+        self.chat_scroll.setVerticalScrollBar(ChatScrollBar(self.chat_scroll))
         self.chat_scroll.setWidgetResizable(True)
         simple_scrollbar = scrollbar_stylesheet()
         self.chat_scroll.setStyleSheet(theme.stylesheet_for("chat_display") + simple_scrollbar)
@@ -347,7 +365,9 @@ class BuildUIMixin:
         # --- Preview reply (muncul di atas input, HANYA saat sedang membalas) ---
         self.reply_preview_bar = QWidget()
         self.reply_preview_bar.setFixedHeight(36)
-        self.reply_preview_bar.setStyleSheet(f"background-color: {theme.reply_bar.background};")
+        self.reply_preview_bar.setStyleSheet(
+            f"background-color: {theme.reply_bar.background}; border-top: 1px solid {theme.border.default};"
+        )
         reply_layout = QHBoxLayout(self.reply_preview_bar)
         reply_layout.setContentsMargins(10, 4, 10, 4)
 
@@ -390,7 +410,8 @@ class BuildUIMixin:
         layout.setSpacing(8)
         group_height = INPUT_MIN_HEIGHT + 12
         bar.setStyleSheet(
-            f"#inputBar {{ background-color: {theme.composer.bar_background}; border-radius: 28px; margin: 8px 8px; }}"
+            f"#inputBar {{ background-color: {theme.composer.bar_background};"
+            f" border: 1px solid {theme.border.default}; border-radius: 28px; margin: 8px 8px; }}"
         )
         
         left = QWidget()
@@ -409,6 +430,7 @@ class BuildUIMixin:
         self.btn_attach.setStyleSheet(
             f"QPushButton {{ background-color: {theme.composer.button_background}; border-radius: 20px; border: none; }}"
             f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.button_pressed}; }}"
         )
         self.btn_attach.clicked.connect(self._on_attach_clicked)
         left_layout.addWidget(self.btn_attach)
@@ -420,6 +442,7 @@ class BuildUIMixin:
         self.btn_emoji.setStyleSheet(
             f"QPushButton {{ background-color: {theme.composer.button_background}; border-radius: 20px; border: none; }}"
             f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.button_pressed}; }}"
         )
         self.btn_emoji.clicked.connect(self._toggle_emoji_panel)
         left_layout.addWidget(self.btn_emoji)
@@ -434,11 +457,41 @@ class BuildUIMixin:
         self.btn_folder.clicked.connect(self._open_folder_dialog)
         self.btn_folder.hide()
         left_layout.addWidget(self.btn_folder)
+        # Tombol polling: tampil bersama tombol folder, khusus Fixed Group.
+        self.btn_poll = QPushButton()
+        self._set_button_icon(self.btn_poll, "poll", "📊")   # supportfile/poll.png
+        self.btn_poll.setFixedSize(40, 40)
+        self.btn_poll.setToolTip("Create a poll")
+        self.btn_poll.setStyleSheet(self.btn_emoji.styleSheet())
+        self.btn_poll.clicked.connect(self._open_create_poll)
+        self.btn_poll.hide()
+        left_layout.addWidget(self.btn_poll)
         self._folder_mode = False
         self._folder_mode_timer = QTimer(self)
         self._folder_mode_timer.setSingleShot(True)
         self._folder_mode_timer.timeout.connect(lambda: self._set_folder_mode(False))
-        layout.addWidget(left, 0, Qt.AlignmentFlag.AlignBottom)
+        # Kolom kiri: tombol Expand di atas, tombol file/emoji tetap menempel di bawah.
+        self.btn_expand = QPushButton("▲ Expand")
+        self.btn_expand.setFixedHeight(26)
+        self.btn_expand.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_expand.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.composer.button_background}; color: {theme.text.primary};"
+            f" border-radius: 13px; border: none; padding: 0 12px; }}"
+            f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.button_pressed}; }}")
+        self.btn_expand.clicked.connect(self._toggle_input_expand)
+        self.btn_expand.hide()
+        left_column = QWidget()
+        left_column.setStyleSheet("background-color: transparent;")
+        column_layout = QVBoxLayout(left_column)
+        column_layout.setContentsMargins(0, 0, 0, 0)
+        column_layout.setSpacing(0)
+        self.expand_column = column_layout
+        column_layout.addWidget(self.btn_expand, 0, Qt.AlignmentFlag.AlignHCenter)
+        column_layout.addStretch(1)
+        column_layout.addWidget(left)
+        left_column.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        layout.addWidget(left_column)
 
         self.text_input = ChatInput()
         self.text_input.image_pasted.connect(self._on_image_pasted)
@@ -447,6 +500,7 @@ class BuildUIMixin:
         self.text_input.paste_hook = self._convert_paste_to_unc
         self.text_input.send_requested.connect(self._send_current_message)
         self.text_input.height_changed.connect(self._on_input_height_changed)
+        self.text_input.expand_available.connect(self._on_expand_available)
         layout.addWidget(self.text_input, stretch=1)
 
         # Bar rekaman suara: menggantikan kotak teks selama merekam (lihat VoiceNoteMixin).
@@ -470,7 +524,8 @@ class BuildUIMixin:
         self.btn_record_cancel.setStyleSheet(
             f"QPushButton {{ background-color: {theme.composer.button_background}; color: {theme.text.primary};"
             f" border-radius: 16px; border: none; padding: 0 14px; }}"
-            f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}")
+            f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.button_pressed}; }}")
         record_layout.addWidget(self.btn_record_cancel)
         self.record_bar.hide()
         layout.addWidget(self.record_bar, stretch=1)
@@ -483,12 +538,14 @@ class BuildUIMixin:
         right_layout.setContentsMargins(0, 0, 8, 0)
         right.setStyleSheet("background-color: transparent;")
         self.btn_send = QPushButton()
-        self._set_button_icon(self.btn_send, "send", "📤")
+        self._set_button_icon(self.btn_send, "send", "📤", tint=theme.text.on_accent)
         self.btn_send.setFixedSize(40, 40)
         self.btn_send.setToolTip("Send message")
         self.btn_send.setStyleSheet(
-            f"QPushButton {{ background-color: {theme.composer.send_background}; border-radius: 20px; border: none; }}"
+            f"QPushButton {{ background-color: {theme.composer.send_background}; color: {theme.text.on_accent};"
+            f" border-radius: 20px; border: none; }}"
             f"QPushButton:hover {{ background-color: {theme.composer.send_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.send_pressed}; }}"
         )
         self.btn_send.clicked.connect(self._on_send_button_clicked)
         right_layout.addWidget(self.btn_send)
@@ -515,9 +572,10 @@ class BuildUIMixin:
             btn.setText(f"{fallback_emoji} {text}")
 
     @staticmethod
-    def _set_button_icon(btn: QPushButton, icon_name: str, fallback_text: str, size: int = INPUT_ICON_SIZE):
+    def _set_button_icon(btn: QPushButton, icon_name: str, fallback_text: str,
+                         size: int = INPUT_ICON_SIZE, tint: str = None):
         """Pasang ikon dari supportfile (menyesuaikan resolusi sendiri); tanpa file, pakai emoji."""
-        ic = icons.icon(icon_name, size, tint=theme.text.primary)
+        ic = icons.icon(icon_name, size, tint=tint or theme.text.primary)
         if ic is not None:
             btn.setIcon(ic)
             btn.setIconSize(QSize(size, size))
@@ -552,9 +610,13 @@ class BuildUIMixin:
                 background-color: {theme.bubble_button.hover};
                 color: {theme.bubble_button.text};
             }}
+            QPushButton:pressed {{
+                background-color: {theme.bubble_button.pressed};
+                color: {theme.bubble_button.text};
+            }}
             QPushButton:disabled {{
                 background-color: {theme.bubble_button.background};
-                color: {theme.bubble_button.text};
+                color: {theme.text.muted};
             }}
         """)
         btn.clicked.connect(lambda checked=False: self._load_older_messages())

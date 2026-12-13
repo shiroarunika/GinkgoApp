@@ -11,8 +11,8 @@ main.py menangani flag itu paling awal, sebelum Qt diimpor, sehingga prosesnya s
 saklar di Settings adalah registry itu sendiri (sama seperti core/startup.py), bukan config.conf.
 
 Catatan Windows 11: entri registry klasik muncul di "Show more options" (atau Shift + klik kanan). Entri di
-menu utama Windows 11 ditangani core/explorer_menu_win11.py (DLL IExplorerCommand + sparse package) dan
-dipanggil dari set_enabled() / repair() di sini.
+menu utama Windows 11 (core/explorer_menu_win11.py) tidak lagi didaftarkan; set_enabled() dan repair()
+memastikan entri menu utama lama dicabut bila masih ada.
 """
 import re
 import sys
@@ -116,24 +116,19 @@ def _modern():
 
 
 def set_enabled(enabled: bool) -> str:
-    """Nyalakan / matikan. Melempar exception kalau registry klasik gagal ditulis. Mengembalikan catatan untuk
-    user ('' kalau tidak ada), mis. petunjuk Developer Mode untuk entri menu utama Windows 11: kegagalan bagian
-    itu TIDAK menggagalkan entri klasik."""
+    """Nyalakan / matikan entri menu klasik (Show more options / Shift + klik kanan). Melempar exception kalau
+    registry klasik gagal ditulis. Entri menu utama Windows 11 tidak didaftarkan lagi dan dicabut bila ada."""
     if winreg is None:
         raise OSError("The Explorer menu is only available on Windows.")
     if enabled:
         _install()
     else:
         _uninstall()
-    note = ""
     try:
-        if enabled:
-            note = _modern().register()[1]
-        else:
-            _modern().unregister()
-    except Exception as exc:                  # noqa: BLE001
-        note = f"The main-menu entry for Windows 11 could not be set up: {exc}"
-    return note
+        _modern().unregister()
+    except Exception:                         # noqa: BLE001 - pembersihan menu utama lama tidak boleh menggagalkan entri klasik
+        pass
+    return ""
 
 
 def repair() -> bool:
@@ -147,8 +142,7 @@ def repair() -> bool:
         _install()
         changed = True
     try:
-        if _modern().repair():
-            changed = True
+        _modern().unregister()
     except Exception:                         # noqa: BLE001 - bagian Windows 11 tidak boleh mengganggu start
         pass
     return changed

@@ -7,6 +7,7 @@ from .transfers import FileTransferMixin
 from .composer import ComposerMixin
 from .attachments import AttachmentMixin
 from .voice_note import VoiceNoteMixin
+from .calls import CallMixin
 from .chat_view import ChatViewMixin
 from .scrolling import ScrollingMixin
 from .typing import TypingMixin
@@ -21,6 +22,7 @@ __all__ = [
     "TypingMixin",
     "AttachmentMixin",
     "VoiceNoteMixin",
+    "CallMixin",
     "ChatViewMixin",
     "ScrollingMixin",
 ]

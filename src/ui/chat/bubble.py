@@ -5,17 +5,20 @@ klik quote, buka gambar) dikeluarkan lewat Signal; yang memutuskan apa yang
 terjadi adalah pemanggil (LanChatUI).
 """
 import os
+import re
 import time
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
     QSizePolicy, QSlider, QStyle, QVBoxLayout, QWidget,
 )
 
 from appearance import theme, qfont, resource_path
+from utils import icons
 
+from .poll_widgets import PollWidget
 from .status_indicator import StatusIndicator
 from .thumbnails import load_thumbnail
 from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, plain_label, plain_tooltip
@@ -26,6 +29,49 @@ from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, pl
 MIN_BUBBLE_WIDTH = 180
 REQUEST_COOLDOWN = 120        # detik: tombol "Request" terkunci setelah diklik (menunggu pengirim)
 MESSAGE_FONT_BOOST_PT = 1.5   # tambahan ukuran font teks pesan (pt)
+EMOJI_INSET = 1               # makin besar angkanya, makin kecil emoji di bubble (px)
+# Emoji: blok SMP, simbol BMP yang memang tampil sebagai emoji, atau simbol ber-FE0F, plus sambungannya.
+_EMOJI_BASE = ("(?:[\U0001F000-\U0001FAFF]|[\u231A\u231B\u23F0\u23F3\u2615\u26A1\u26BD\u26D4\u2705"
+               "\u2728\u274C\u2753\u2757\u2B50\u2B55]|[\u2000-\u2BFF](?=\uFE0F))")
+_EMOJI_MOD = "[\uFE0F\u20E3\U0001F3FB-\U0001F3FF\U000E0020-\U000E007F]"
+_EMOJI_RUN = re.compile(f"(?:{_EMOJI_BASE}{_EMOJI_MOD}*(?:\u200D.{_EMOJI_MOD}*)*)+")
+_HTML_TAG = re.compile(r"(<[^>]+>)")
+_IMG_TAG = re.compile(r'<img\b(?:[^>]*?\balt="([^"]*)")?[^>]*>')
+
+
+def _emoji_img(emoji: str, font: QFont, dpr: float) -> str:
+    """Emoji sebagai gambar setinggi satu baris teks, sehingga tinggi baris tidak berubah."""
+    metrics = QFontMetrics(font)
+    height = metrics.height()
+    emoji_font = QFont("Segoe UI Emoji")
+    emoji_font.setPixelSize(max(1, height - EMOJI_INSET))
+    width = max(height, QFontMetrics(emoji_font).horizontalAdvance(emoji) + 2)
+    pm = QPixmap(round(width * dpr), round(height * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    painter.setFont(emoji_font)
+    painter.drawText(QRectF(0, 0, width, height),
+                     Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextDontClip, emoji)
+    painter.end()
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    pm.save(buffer, "PNG")
+    return (f'<img src="data:image/png;base64,{bytes(data.toBase64()).decode()}" alt="{emoji}" '
+            f'width="{width}" height="{height}" style="vertical-align: bottom;">')
+
+
+def _render_emoji(html: str, font: QFont, dpr: float) -> str:
+    """Ganti emoji di luar tag HTML dengan gambar."""
+    parts = _HTML_TAG.split(html)
+    for i in range(0, len(parts), 2):   # indeks genap = teks, ganjil = tag
+        parts[i] = _EMOJI_RUN.sub(lambda m: _emoji_img(m.group(0), font, dpr), parts[i])
+    return "".join(parts)
+
+
+REACT_OFFSET = 20     # jarak tombol/chip reaksi dari kiri bubble (px)
 IMAGE_CORNER_RADIUS = 8       # px logis: lengkung sudut gambar di bubble (sedikit saja)
 
 
@@ -54,9 +100,18 @@ class _MessageLabel(QLabel):
     """QLabel teks pesan. Saat Ctrl+C, titik putus tak terlihat (zero-width space) yang
     disisipkan linkify_text dibuang dulu supaya link yang disalin tetap utuh."""
 
+    def _with_emoji(self, selected: str) -> str:
+        """Gambar di dalam seleksi (U+FFFC) dikembalikan jadi emoji aslinya."""
+        document = QTextDocument()
+        document.setHtml(self.text())
+        start = max(0, self.selectionStart())
+        before = document.toPlainText().encode("utf-16-le")[:start * 2].count("\ufffc".encode("utf-16-le"))
+        images = iter([m.group(1) or "" for m in _IMG_TAG.finditer(self.text())][before:])
+        return "".join(next(images, "") if ch == "\ufffc" else ch for ch in selected)
+
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.StandardKey.Copy):
-            text = self.selectedText().replace("\u200b", "")
+            text = self._with_emoji(self.selectedText()).replace("\u200b", "")
             if text:
                 QApplication.clipboard().setText(text)
                 event.accept()
@@ -90,9 +145,12 @@ class ChatBubble(QWidget):
     file_save_as = Signal(object)       # msg dict - "Simpan di..." (pilih lokasi sendiri)
     file_reject = Signal(object)        # msg dict - "Tolak"
     file_request = Signal(object)       # msg dict - penerima minta file yang ditolak dikirim ulang
+    poll_voted = Signal(object, list)   # msg dict, pilihan kita
+    poll_details = Signal(object)       # msg dict - "View votes"
+    react_clicked = Signal(object, QPoint)   # msg dict, posisi global untuk pill emoji
 
     def __init__(self, msg: dict, show_name: bool, avatar_pixmap, active_target_id: str,
-                 max_width: int, parent=None):
+                 max_width: int, parent=None, poll_view=None):
         """
         msg              : dict pesan yang dirender
         show_name        : tampilkan avatar + nama pengirim (awal kelompok bubble)
@@ -102,12 +160,14 @@ class ChatBubble(QWidget):
         """
         super().__init__(parent)
         self.msg = msg
+        self._poll_view = poll_view   # (my_id, admin_online, pilihan_tertunda, jumlah_anggota)
         self.status_label = None   # QLabel status ("Terkirim", dst.); None kalau tidak ada
         self.image_pixmap = None   # pixmap gambar yang ditampilkan; None kalau bukan gambar
         self._file = None          # widget bubble file (bar, label status, tombol); None kalau bukan file
         self._voice = None         # widget bubble pesan suara (play, slider, ...); None kalau bukan pesan suara
         self._max_width = max(int(max_width), MIN_BUBBLE_WIDTH)
         self._reply_btn = None
+        self._react_btn = None
         self._menu_areas = []      # widget yang dihitung sebagai "bubble" untuk klik kanan
         self._build(show_name, avatar_pixmap, active_target_id)
 
@@ -156,7 +216,10 @@ class ChatBubble(QWidget):
             bubble_col.addWidget(quote_block)
 
         bubble_frame = QFrame()
-        bubble_frame.setStyleSheet(f"QFrame {{ background-color: {bg_color}; border-radius: 12px; }}")
+        bubble_frame.setObjectName("bubbleFrame")
+        bubble_frame.setStyleSheet(
+            f"QFrame#bubbleFrame {{ background-color: {bg_color}; border: none; border-radius: 12px; }}"
+        )
         bubble_frame.setMaximumWidth(self._max_width)
         bubble_frame.setMinimumWidth(60)
         self._menu_areas.append(bubble_frame)
@@ -166,7 +229,11 @@ class ChatBubble(QWidget):
         bubble_inner.setContentsMargins(10, 8, 10, 8)
         bubble_inner.setSpacing(4)
 
-        if msg_type == "image":
+        if msg_type == "poll" and self._poll_view:
+            self._poll_layout = bubble_inner
+            self._poll_widget = self._make_poll_widget(text_color)
+            bubble_inner.addWidget(self._poll_widget)
+        elif msg_type == "image":
             self._fill_image(bubble_inner, content)
         elif msg_type == "file" and msg.get("is_voice"):
             self._fill_voice(bubble_inner, text_color)
@@ -177,12 +244,16 @@ class ChatBubble(QWidget):
 
         bubble_inner.addLayout(self._build_footer(timestamp, status, is_me))
         bubble_col.addWidget(bubble_frame)
+        if msg.get("msg_id") and msg_type in ("text", "poll"):   # hanya pesan ber-ID sama di semua PC
+            self._build_reaction_strip(bubble_frame, bubble_col)
 
         # Tombol reply (muncul saat hover di atas baris, ala Discord)
         self._reply_btn = self._build_reply_button(msg)
 
         if is_me:
             row_layout.addStretch(1)
+            if self._react_btn is not None:
+                row_layout.addWidget(self._react_btn)
             row_layout.addWidget(self._reply_btn)
             row_layout.addLayout(bubble_col)
             row_layout.addWidget(avatar_slot)
@@ -190,6 +261,8 @@ class ChatBubble(QWidget):
             row_layout.addWidget(avatar_slot)
             row_layout.addLayout(bubble_col)
             row_layout.addWidget(self._reply_btn)
+            if self._react_btn is not None:
+                row_layout.addWidget(self._react_btn)
             row_layout.addStretch(1)
 
     # ------------------------------------------------------------------
@@ -223,16 +296,37 @@ class ChatBubble(QWidget):
             lambda mid=target_msg_id: self.quote_clicked.emit(mid or ""))
         return quote_frame
 
+    def _make_poll_widget(self, color: str) -> PollWidget:
+        my_id, online, pending, members = self._poll_view
+        widget = PollWidget(self.msg["poll"], my_id, online, color, min(self._max_width - 24, 300),
+                            pending, members)
+        widget.voted.connect(lambda picks: self.poll_voted.emit(self.msg, picks))
+        widget.view_votes.connect(lambda: self.poll_details.emit(self.msg))
+        return widget
+
+    def update_poll(self, poll_view):
+        """Ganti isi polling saja. Bubble dan daftar chat tidak dibangun ulang, jadi tidak berkedip."""
+        self._poll_view = poll_view
+        old = self._poll_widget
+        self.setUpdatesEnabled(False)
+        self._poll_widget = self._make_poll_widget(theme.bubble_colors(self.msg.get("is_me", False))[1])
+        self._poll_layout.replaceWidget(old, self._poll_widget)
+        old.hide()
+        old.deleteLater()
+        self._poll_widget.show()
+        self.setUpdatesEnabled(True)
+
     def _fill_text(self, layout: QVBoxLayout, content: str, color: str):
         text_lbl = _MessageLabel()
         text_lbl.setTextFormat(Qt.TextFormat.RichText)
-        text_lbl.setText(linkify_text(content, theme.accent.link))
         text_lbl.setWordWrap(True)
-        text_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+        text_lbl.setStyleSheet(f"color: {color}; background: transparent; border: none;")
         # Teks sedikit lebih besar; lebar bubble tetap (dibatasi _max_width), jadi hanya baris yang bertambah.
         text_font = text_lbl.font()
         text_font.setPointSizeF(text_font.pointSizeF() + MESSAGE_FONT_BOOST_PT)
         text_lbl.setFont(text_font)
+        text_lbl.setText(_render_emoji(linkify_text(content, theme.accent.link),
+                                       text_lbl.font(), self.devicePixelRatioF()))
         text_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.LinksAccessibleByMouse
@@ -248,7 +342,7 @@ class ChatBubble(QWidget):
         # lebar itu. Dengan begitu baris hasil wrap tidak terpotong oleh frame bubble
         # yang kebijakan tingginya Fixed.
         available_width = self._max_width - 20
-        text_width = min(natural_width, available_width)
+        text_width = min(natural_width + 2, available_width)
         text_lbl.setFixedWidth(text_width)
         text_lbl.setMinimumHeight(text_lbl.heightForWidth(text_width))
 
@@ -336,9 +430,27 @@ class ChatBubble(QWidget):
         offer_row = QHBoxLayout(offer_box)
         offer_row.setContentsMargins(0, 2, 0, 0)
         offer_row.setSpacing(6)
-        btn_accept = self._make_offer_button("Accept", f"background-color: {theme.accent.link}; color: {theme.text.on_accent};")
-        btn_save_as = self._make_offer_button("Save as…", f"background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};")
-        btn_reject = self._make_offer_button("Reject", f"background-color: {theme.alert.reject_background}; color: {theme.text.on_accent};")
+        btn_accept = self._make_offer_button(
+            "Accept",
+            theme.dialog_button.primary_background,
+            theme.dialog_button.primary_hover,
+            theme.dialog_button.primary_pressed,
+            theme.dialog_button.primary_text,
+        )
+        btn_save_as = self._make_offer_button(
+            "Save as…",
+            theme.bubble_button.background,
+            theme.bubble_button.hover,
+            theme.bubble_button.pressed,
+            theme.bubble_button.text,
+        )
+        btn_reject = self._make_offer_button(
+            "Reject",
+            theme.alert.reject_background,
+            theme.alert.reject_hover,
+            theme.alert.reject_pressed,
+            theme.text.on_accent,
+        )
         btn_accept.setToolTip("Save to the default downloads folder")
         btn_save_as.setToolTip("Choose the folder to save into" if is_folder else "Choose the location and file name")
         btn_accept.clicked.connect(lambda checked=False: self.file_accept.emit(self.msg))
@@ -359,6 +471,7 @@ class ChatBubble(QWidget):
                 border: none; border-radius: 8px; padding: 0 12px;
             }}
             QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}
+            QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}
             QPushButton:disabled {{ color: {theme.text.muted}; }}
         """)
         open_btn.clicked.connect(self._on_file_button)
@@ -380,11 +493,15 @@ class ChatBubble(QWidget):
         return (not msg.get("is_me")) and msg.get("file_state") in ("rejected", "expired")
 
     @staticmethod
-    def _make_offer_button(text: str, colors: str) -> QPushButton:
+    def _make_offer_button(text: str, bg: str, hover: str, pressed: str, fg: str) -> QPushButton:
         btn = QPushButton(text)
         btn.setFixedHeight(26)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setStyleSheet(f"QPushButton {{ {colors} border: none; border-radius: 8px; padding: 0 12px; }}")
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; border-radius: 8px; padding: 0 12px; }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:pressed {{ background-color: {pressed}; }}"
+        )
         return btn
 
     @staticmethod
@@ -487,8 +604,20 @@ class ChatBubble(QWidget):
         offer_row = QHBoxLayout(offer_box)
         offer_row.setContentsMargins(0, 2, 0, 0)
         offer_row.setSpacing(6)
-        btn_accept = self._make_offer_button("Accept", f"background-color: {accent}; color: {theme.text.on_accent};")
-        btn_reject = self._make_offer_button("Reject", f"background-color: {theme.alert.reject_background}; color: {theme.text.on_accent};")
+        btn_accept = self._make_offer_button(
+            "Accept",
+            theme.dialog_button.primary_background,
+            theme.dialog_button.primary_hover,
+            theme.dialog_button.primary_pressed,
+            theme.dialog_button.primary_text,
+        )
+        btn_reject = self._make_offer_button(
+            "Reject",
+            theme.alert.reject_background,
+            theme.alert.reject_hover,
+            theme.alert.reject_pressed,
+            theme.text.on_accent,
+        )
         btn_accept.clicked.connect(lambda checked=False: self.file_accept.emit(self.msg))
         btn_reject.clicked.connect(lambda checked=False: self.file_reject.emit(self.msg))
         offer_row.addWidget(btn_accept)
@@ -497,7 +626,12 @@ class ChatBubble(QWidget):
         layout.addWidget(offer_box)
 
         btn_request = self._make_offer_button(
-            "Request", f"background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};")
+            "Request",
+            theme.bubble_button.background,
+            theme.bubble_button.hover,
+            theme.bubble_button.pressed,
+            theme.bubble_button.text,
+        )
         btn_request.clicked.connect(lambda checked=False: self.file_request.emit(self.msg))
         layout.addWidget(btn_request, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -540,8 +674,11 @@ class ChatBubble(QWidget):
         elif state == "expired":
             text = "Timeout"
         elif state == "waiting":
-            text, show_bar = ("Sending voice message..." if is_me else "Waiting for decision..."), True
-            bar.setRange(0, 0)
+            if is_me:       # tawaran sudah dikirim, belum ada byte yang mengalir: bukan "mengirim"
+                text = "Voice message offered · waiting for receiver..."
+            else:
+                text, show_bar = "Waiting for decision...", True
+                bar.setRange(0, 0)
         elif state == "transferring":
             percent = min(100, int(done * 100 / total)) if total else 0
             text = f"{'Sending' if is_me else 'Receiving'} voice message... {percent}%"
@@ -643,9 +780,13 @@ class ChatBubble(QWidget):
             text = "Timeout"
             bar.hide()
         elif state == "waiting":
-            text = "Waiting for receiver..." if is_me else "Waiting for decision..."
-            bar.setRange(0, 0)  # animasi sibuk: belum ada byte yang mengalir
-            bar.show()
+            if is_me:       # pengirim: tawaran terkirim dan menunggu jawaban (bisa sampai 1 jam), belum mengirim data
+                text = f"{meta} · Offered · waiting for receiver..."
+                bar.hide()
+            else:
+                text = "Waiting for decision..."
+                bar.setRange(0, 0)  # animasi sibuk: belum ada byte yang mengalir
+                bar.show()
         elif state == "transferring":
             percent = min(100, int(done * 100 / total)) if total else 0
             text = f"{'Sending...' if is_me else 'Receiving...'} {percent}% · {format_size(done)} / {format_size(total)}"
@@ -715,6 +856,7 @@ class ChatBubble(QWidget):
                 font-size: 10pt;
             }}
             QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}
+            QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}
         """)
         reply_btn.clicked.connect(lambda checked=False, m=msg: self.reply_clicked.emit(m))
         reply_btn.hide()
@@ -723,12 +865,75 @@ class ChatBubble(QWidget):
     # ------------------------------------------------------------------
     # Hover di baris manapun (termasuk bubble) menampilkan tombol reply -
     # dipasang di seluruh baris supaya area hover cukup luas.
+    # ---- reaksi emoji
+    def _build_reaction_strip(self, frame, column):
+        self._frame = frame
+        self._strip = QWidget()
+        self._strip.setStyleSheet("background: transparent;")
+        self._strip.setFixedHeight(22)
+        self._chips = QLabel(self._strip)
+        self._chips.setStyleSheet(
+            f"background: {theme.popup.background}; color: {theme.text.primary};"
+            f" border: 1px solid {theme.border.divider}; border-radius: 10px; padding: 0 6px;")
+        self._chips.setFixedHeight(20)
+        self._chips.move(REACT_OFFSET, 1)
+        self._chips.hide()
+        self._strip.hide()
+        column.addWidget(self._strip)
+        # Tombol reaksi ditempatkan di samping bubble (sebelah tombol reply), muncul saat hover.
+        self._react_btn = QPushButton()
+        self._react_btn.setFixedSize(24, 24)
+        self._react_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._react_btn.setToolTip("React")
+        icon = icons.icon("emoji", 14, tint=theme.bubble_button.text)
+        if icon is not None:
+            self._react_btn.setIcon(icon)
+        else:
+            self._react_btn.setText("\u263a")
+        self._react_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {theme.bubble_button.background};
+                color: {theme.bubble_button.text};
+                border: none;
+                border-radius: 12px;
+                padding: 0;
+            }}
+            QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}
+            QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}
+        """)
+        self._react_btn.clicked.connect(self._on_react_clicked)
+        self._react_btn.hide()
+
+    def _on_react_clicked(self):
+        below = self._react_btn.mapToGlobal(QPoint(0, self._react_btn.height()))
+        self.react_clicked.emit(self.msg, below)
+
+    def set_reactions(self, view: dict):
+        """view = {emoji: [nama]}. Hanya strip reaksi yang berubah, chat tidak dibangun ulang."""
+        if self._react_btn is None:
+            return
+        total = sum(len(names) for names in view.values())
+        if total:
+            top = sorted(view, key=lambda e: -len(view[e]))[:3]
+            self._chips.setText("".join(top) + (f" {total}" if total > 1 else ""))
+            self._chips.setToolTip("\n".join(f"{e}  {', '.join(names)}" for e, names in view.items()))
+            self._chips.adjustSize()
+            self._strip.setMinimumWidth(REACT_OFFSET + self._chips.width())
+        else:
+            self._strip.setMinimumWidth(0)
+        self._chips.setVisible(bool(total))
+        self._strip.setVisible(bool(total))
+
     def enterEvent(self, event):
         self._reply_btn.show()
+        if self._react_btn is not None:
+            self._react_btn.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._reply_btn.hide()
+        if self._react_btn is not None:
+            self._react_btn.hide()
         super().leaveEvent(event)
 
     @staticmethod

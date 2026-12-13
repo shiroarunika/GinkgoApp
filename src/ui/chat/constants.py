@@ -12,6 +12,7 @@ MULTI_TARGET_KINDS = ("group", "broadcast_all", "broadcast_custom")
 # Kotak ketik tumbuh ke atas mengikuti isi sampai batas ini (px), setelah itu di-scroll.
 INPUT_MIN_HEIGHT = 44
 INPUT_MAX_HEIGHT = 110
+INPUT_FONT_BOOST_PT = 1.5  # tambahan ukuran font kotak ketik (pt)
 INPUT_BAR_PADDING = 28   # tinggi bar input = tinggi kotak ketik + nilai ini
 
 # Panel emoji di bawah kotak ketik.

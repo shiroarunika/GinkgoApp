@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMessageBox
 
+from appearance import theme
 from ..helpers import classify_target, safe_message_box
 from data import userdata as userdata
 
@@ -48,9 +49,9 @@ class VoiceNoteMixin:
             self.btn_send.setIcon(QIcon())
             self.btn_send.setText("")
             if mic:
-                self._set_button_icon(self.btn_send, "mic", "🎤")
+                self._set_button_icon(self.btn_send, "mic", "🎤", tint=theme.text.on_accent)
             else:
-                self._set_button_icon(self.btn_send, "send", "📤")
+                self._set_button_icon(self.btn_send, "send", "📤", tint=theme.text.on_accent)
         self.btn_send.setToolTip("Record voice message" if mic
                                  else "Send voice message" if self._voice_recording else "Send message")
 

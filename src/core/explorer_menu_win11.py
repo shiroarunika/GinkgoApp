@@ -25,6 +25,7 @@ Batasan (dari cara kerja Windows, bukan pilihan kode):
 """
 import ntpath
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -42,7 +43,7 @@ VERB_CLSID = "B5C4F3A2-8D1E-4F6A-9C27-3E5A7D9B1F40"      # harus sama dengan CLS
 DLL_NAME = "GinkgoExplorerCmd.dll"
 MSIX_NAME = "GinkgoExplorerMenu.msix"                    # paket bertanda tangan (opsional), di sebelah exe
 PUBLISHER = "CN=GinkgoApp"                                # harus sama dengan subjek sertifikat penanda tangan
-PACKAGE_REVISION = 1                                      # naikkan bila isi manifest berubah: memicu daftar ulang
+PACKAGE_REVISION = 2                                      # naikkan bila isi manifest berubah: memicu daftar ulang
 MIN_BUILD = 22000                                         # Windows 11 21H2
 
 _REG_KEY = r"Software\GinkgoApp\ExplorerMenu"             # dibaca DLL: Command, Icon
@@ -75,7 +76,7 @@ _MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
-  <Identity Name="{name}" Publisher="{publisher}" Version="1.0.0.0" ProcessorArchitecture="neutral" />
+  <Identity Name="{name}" Publisher="{publisher}" Version="1.0.0.1" ProcessorArchitecture="neutral" />
   <Properties>
     <DisplayName>Ginkgo App Explorer menu</DisplayName>
     <PublisherDisplayName>Ginkgo App</PublisherDisplayName>
@@ -128,11 +129,25 @@ _MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 # ----------------------------------------------------------------------
 # KELAYAKAN
 
+def _long_path(path: str) -> str:
+    """Ubah path pendek 8.3 (C:\\PROGRA~1\\GINKGO~1) jadi path panjang. Add-AppxPackage kadang gagal
+    (FileNotFoundException) pada path 8.3 walau berkasnya ada."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(path, buf, len(buf))
+        if 0 < n < len(buf):
+            return buf.value
+    except Exception:                      # noqa: BLE001 - cadangan: pakai path apa adanya
+        pass
+    return path
+
+
 def _exe_path():
     """Exe aplikasi hasil bungkus; None di mode dev (di sana tidak ada exe untuk dijadikan ExternalLocation)."""
     if not _IS_BUILD:
         return None
-    return startup._command().strip('"')
+    return _long_path(startup._command().strip('"'))
 
 
 def _windows_build() -> int:
@@ -182,14 +197,42 @@ def render_manifest(exe_name: str) -> str:
     return _MANIFEST.format(name=PACKAGE_NAME, publisher=PUBLISHER, exe=exe_name, clsid=VERB_CLSID, dll=DLL_NAME)
 
 
+def _logo_source_dir():
+    """Cari folder berisi logo asli: di sebelah exe, lalu naik dari lokasi berkas ini sampai 6 tingkat.
+    Di tiap tingkat dicari assets\\explorer_menu\\ lalu assets\\ (penanda: StoreLogo.png)."""
+    bases = []
+    exe = _exe_path()
+    if exe:
+        bases.append(ntpath.dirname(exe))
+    folder = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(6):
+        bases.append(folder)
+        folder = os.path.dirname(folder)
+    for base in bases:
+        for sub in (("assets", "explorer_menu"), ("assets",)):
+            path = os.path.join(base, *sub)
+            if os.path.isfile(os.path.join(path, "StoreLogo.png")):
+                return path
+    return None
+
+
 def write_package_files(folder: str, exe_name: str) -> str:
     """Tulis AppxManifest.xml + Assets ke `folder`; kembalikan path manifest. Dipakai register() (manifest lepas)
-    dan scripts/build_explorer_msix.ps1 (isi paket MSIX), jadi manifest hanya punya satu sumber."""
+    dan scripts/build_explorer_msix.ps1 (isi paket MSIX), jadi manifest hanya punya satu sumber.
+    Logo diambil dari folder assets proyek bila ada; kalau tidak, dibuat kotak polos sebagai cadangan."""
     assets = os.path.join(folder, "Assets")
     os.makedirs(assets, exist_ok=True)
+    src_dir = _logo_source_dir()
     for name, size in (("StoreLogo.png", 50), ("Square44x44Logo.png", 44), ("Square150x150Logo.png", 150)):
-        with open(os.path.join(assets, name), "wb") as fh:
-            fh.write(_solid_png(size))
+        dest = os.path.join(assets, name)
+        src = os.path.join(src_dir, name) if src_dir else None
+        if src and os.path.isfile(src):
+            if os.path.abspath(src).lower() != os.path.abspath(dest).lower():
+                shutil.copyfile(src, dest)
+        else:
+            print(f"[PERINGATAN] Logo {name} tidak ditemukan, memakai kotak hijau (folder dicari: {src_dir})")
+            with open(dest, "wb") as fh:
+                fh.write(_solid_png(size))
     manifest = os.path.join(folder, "AppxManifest.xml")
     with open(manifest, "w", encoding="utf-8", newline="\r\n") as fh:
         fh.write(render_manifest(exe_name))

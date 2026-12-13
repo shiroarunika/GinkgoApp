@@ -36,9 +36,11 @@ class MultilineInput(QTextEdit):
     tinggi diumumkan lewat height_changed supaya bar di sekelilingnya ikut menyesuaikan."""
     send_requested = Signal()
     height_changed = Signal(int)
+    expand_available = Signal(bool)   # True: isi sudah mentok tinggi maksimum, atau sedang diperluas
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.expanded_height = 0      # 0 = tinggi otomatis; > 0 = tinggi tetap hasil Expand
         # Aplikasi hanya mengirim teks biasa (toPlainText). Tanpa ini, link yang disalin dari Edge
         # masuk sebagai HTML (judul halaman berupa hyperlink biru) dan yang terkirim hanya judulnya,
         # bukan URL-nya. Format dari Word/web juga tidak ikut terbawa lagi.
@@ -52,6 +54,7 @@ class MultilineInput(QTextEdit):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         clear_scrollbar_background(self)        # strip latar di sisi scrollbar dihilangkan
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+        self.textChanged.connect(self._fit_height)   # kotak dikosongkan saat diperluas -> kembali kecil
 
     def _fit_height(self, *_):
         if self._fitting:
@@ -60,12 +63,21 @@ class MultilineInput(QTextEdit):
         try:
             chrome = self.height() - self.viewport().height()  # bingkai + padding
             wanted = int(self.document().size().height()) + chrome
-            height = max(INPUT_MIN_HEIGHT, min(INPUT_MAX_HEIGHT, wanted))
+            if self.document().isEmpty():
+                self.expanded_height = 0
+            height = self.expanded_height or max(INPUT_MIN_HEIGHT, min(INPUT_MAX_HEIGHT, wanted))
+            self.expand_available.emit(bool(self.expanded_height) or wanted >= INPUT_MAX_HEIGHT)
             if height != self.height():
                 self.setFixedHeight(height)
                 self.height_changed.emit(height)
         finally:
             self._fitting = False
+
+    def set_expanded_height(self, height: int):
+        """Perluas ke `height` piksel; 0 mengembalikan tinggi otomatis."""
+        self.expanded_height = max(INPUT_MAX_HEIGHT, height) if height > 0 else 0
+        self._fit_height()
+        self.ensureCursorVisible()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

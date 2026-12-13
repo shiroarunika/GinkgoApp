@@ -68,10 +68,11 @@ class MessageService:
         )
         self._incoming.handlers.update({
             "message": self._incoming.on_message,
-            "urgent_ping": self._incoming.on_urgent_ping,
             "group_invite": self._incoming.on_group_invite,
             "group_message": self._incoming.on_group_message,
             "leave_group": self._incoming.on_group_leave,
+            "group_kick": self._incoming.on_group_kick,
+            "group_invite_request": self._incoming.on_group_invite_request,
             "message_ack": self._delivery.on_message_ack,
             "typing": self._incoming.on_typing,
             "ping": self._incoming.on_ping,
@@ -210,13 +211,6 @@ class MessageService:
             return None
         return uuid.uuid4().hex
 
-    def send_urgent_ping(self, peer_id: str):
-        peer = self.peers.get(peer_id)
-        if not peer:
-            return
-        payload = {"type": "urgent_ping", "id": self.ctx.my_id, "text": "URGENT PING!"}
-        self._submit(self._private_pool, self._send_to_peer, peer_id, payload)
-
     def send_message(self, peer_id: str, text: str, msg_id: str = None, reply_to: dict = None):
         if self.peers.get(peer_id) is None:
             return None
@@ -237,7 +231,9 @@ class MessageService:
                     out[pid] = fp
         return out
 
-    def send_group_invite(self, group_id: str, group_name: str, members_ids: list, target_ids: list = None):
+    def send_group_invite(self, group_id: str, group_name: str, members_ids: list, target_ids: list = None,
+                          group_type: str = "temporary", admin_id: str = "", settings: dict = None,
+                          admin_hb_ts: float = 0.0, admin_hb_sig: str = ""):
         members_ids = list(dict.fromkeys(members_ids))
         targets = list(dict.fromkeys(target_ids)) if target_ids is not None else members_ids
         payload = {
@@ -246,11 +242,40 @@ class MessageService:
             "group_name": group_name,
             "members_ids": members_ids,
             "sender_id": self.ctx.my_id,
+            "group_type": "fixed" if group_type == "fixed" else "temporary",
         }
+        if admin_id:
+            payload["admin_id"] = admin_id
+        if isinstance(settings, dict):
+            payload["settings"] = settings
+        if admin_hb_ts and admin_hb_sig:
+            payload["admin_hb_ts"] = float(admin_hb_ts)
+            payload["admin_hb_sig"] = admin_hb_sig
         fingerprints = self._members_fingerprints(members_ids)
         if fingerprints:
             payload["members_fp"] = fingerprints
         self._delivery.send_control(targets, payload)
+
+    def send_control(self, target_ids: list, payload: dict):
+        self._delivery.send_control(target_ids, payload)
+
+    def send_group_kick(self, group_id: str, target_id: str, kicked_id: str):
+        payload = {
+            "type": "group_kick",
+            "group_id": group_id,
+            "id": self.ctx.my_id,
+            "kicked_id": kicked_id,
+        }
+        self._delivery.send_control([target_id], payload)
+
+    def send_group_invite_request(self, group_id: str, admin_id: str, new_member_ids: list):
+        payload = {
+            "type": "group_invite_request",
+            "group_id": group_id,
+            "id": self.ctx.my_id,
+            "new_member_ids": list(dict.fromkeys(new_member_ids)),
+        }
+        self._delivery.send_control([admin_id], payload)
 
     def send_group_message(self, group_id: str, members_ids: list, text: str,
                            msg_id: str = None, reply_to: dict = None):
