@@ -127,6 +127,7 @@ class ThemeUI(QWidget):
         self._edit_mode = configreader.current_theme if configreader.current_theme in ("dark", "white") else "dark"
         self._pending = {"dark": {}, "white": {}}      # {mode: {(group, key): text}} not saved yet
         self._rows = {}
+        self._populated = False
         self._build()
 
     # ------------------------------------------------------------------
@@ -137,7 +138,7 @@ class ThemeUI(QWidget):
 
         head = QHBoxLayout()
         self.btn_back = QPushButton()
-        back_icon = icons.icon("exit_setting", 22)
+        back_icon = icons.icon("exit_setting", 22, tint=theme.text.primary)
         if back_icon is not None:
             self.btn_back.setIcon(back_icon)
             self.btn_back.setIconSize(QSize(22, 22))
@@ -203,7 +204,12 @@ class ThemeUI(QWidget):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }" + scrollbar_stylesheet())
         root.addWidget(self._scroll, stretch=1)
-        self._populate()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._populated:
+            self._populated = True
+            self._populate()
 
     def _populate(self):
         mode = self._edit_mode

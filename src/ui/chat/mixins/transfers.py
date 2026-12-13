@@ -64,8 +64,10 @@ class FileTransferMixin:
         # Didaftarkan supaya laporan progres nanti memakai bubble ini (bukan membuat yang baru).
         self._file_transfers[tid] = {"target_id": target_id, "track_status": False}
 
-        # Pengirim berhenti menunggu setelah file_approval_timeout; kita kedaluwarsakan sedikit lebih awal.
-        timeout = float(getattr(configreader, "file_approval_timeout", 60) or 60)
+        # Pengirim berhenti menunggu setelah batas waktunya (dikirim di paket tawaran, paling lama 1 jam);
+        # kita kedaluwarsakan sedikit lebih awal. Pengirim versi lama tidak mengirimnya: pakai pengaturan kita.
+        timeout = float(packet.get("approval_timeout")
+                        or getattr(configreader, "file_approval_timeout", 60) or 60)
         QTimer.singleShot(int(max(1.0, timeout - 2.0) * 1000), lambda t=tid: self._expire_offer(t))
         if packet.get("is_voicenote"):
             what = f"🎤 Voice message ({format_size(size)})"

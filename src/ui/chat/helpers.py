@@ -161,16 +161,6 @@ def is_image_file(path) -> bool:
     return os.path.splitext(str(path))[1].lower() in IMAGE_EXTENSIONS
 
 
-# Emoji, simbol dingbat, penyeleksi variasi, dan ZWJ. Dipakai untuk teks yang harus tampil polos.
-_EMOJI_RE = re.compile("[\U0001F000-\U0001FFFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF"
-                       "\uFE0E\uFE0F\u200D]")
-
-
-def strip_emoji(text: str) -> str:
-    """Buang emoji dan simbol dari teks, lalu rapikan spasi di tepi."""
-    return _EMOJI_RE.sub("", text or "").strip()
-
-
 def is_voice_path(path) -> bool:
     """True untuk file WAV di folder pesan suara aplikasi (rekaman kita atau yang kita terima)."""
     try:

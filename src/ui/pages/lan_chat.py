@@ -4,12 +4,20 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QWidget
 
 from utils import unc_paths as unc_paths
+from data.fixed_groups import (
+    EXPIRY_CHECK_INTERVAL,
+    expired_group_ids,
+    load_fixed_groups,
+    save_fixed_groups,
+)
 from networking import LANMessenger
 from appearance import theme
 
 from ui.chat import HistoryManager, ProfileManager
 from ui.chat.signals import ChatSignals
 from ui.chat.mixins.cleanup import CleanupMixin
+from ui.chat.mixins.polls import PollMixin
+from ui.chat.mixins.reactions import ReactionMixin
 from ui.chat.mixins import (
     BuildUIMixin,
     SidebarMixin,
@@ -19,6 +27,7 @@ from ui.chat.mixins import (
     ComposerMixin,
     AttachmentMixin,
     VoiceNoteMixin,
+    CallMixin,
     ChatViewMixin,
     ScrollingMixin,
     TypingMixin,
@@ -30,7 +39,7 @@ from ui.chat.constants import (  # noqa: F401
 )
 
 
-class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTransferMixin, ComposerMixin, AttachmentMixin, VoiceNoteMixin, ChatViewMixin, ScrollingMixin, TypingMixin, CleanupMixin, QWidget):
+class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTransferMixin, ComposerMixin, AttachmentMixin, VoiceNoteMixin, CallMixin, ChatViewMixin, ScrollingMixin, TypingMixin, CleanupMixin, PollMixin, ReactionMixin, QWidget):
     """Jendela chat utama. Perilakunya disusun dari mixin di chat/mixins/;
     class ini hanya memegang state, jaringan, dan event level-jendela."""
 
@@ -45,12 +54,17 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
 
         # ---- State (setara versi Tkinter) ----
         self.peer_rows = {}              # id (peer/group/broadcast) -> QWidget row di sidebar
+        fixed_groups = load_fixed_groups()
         self.history = HistoryManager(on_error=lambda msg: self.signals.data_warning.emit(msg))  # histori chat (self.chat_histories = property ke sini)
-        self.history.purge_groups()      # sisa riwayat grup dari proses yang mati mendadak
+        self.history.purge_groups(keep_ids=set(fixed_groups.keys()))
         self.active_peer_id = None
-        # group_id -> {"name":, "members": [peer_id,...], "absent": {id}, "left": {id}}. Tanpa pemilik.
-        # Hanya di memori: grup hilang saat aplikasi ditutup atau jaringan putus.
+        # group_id -> {"name":, "members": [peer_id,...], "absent": {id}, "left": {id}, ...}.
         self.active_groups = {}
+        for gid, entry in fixed_groups.items():
+            entry["absent"] = set(entry.get("members") or ())
+            entry["left"] = set()
+            self.active_groups[gid] = entry
+        self._slow_mode_last = {}
         self.active_broadcasts = {}      # bcast_id -> {"name":, "members": [ip,...]}
         self.unread_peers = set()
         self.last_notified = {}          # peer_id -> time.monotonic() pesan masuk terakhir; yang terbaru tampil paling atas
@@ -104,9 +118,14 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
             on_file_received=self._on_file_received_threadsafe,
         )
         self.net.on_group_invite = self._on_group_invite_threadsafe
+        self.net.on_call_event = self.signals.call_event.emit      # dari thread jaringan: signal Qt = aman
         self.net.on_group_message = self._on_group_message_threadsafe
         self.net.on_group_file = self._on_group_file_threadsafe
         self.net.on_group_leave = self._on_group_leave_threadsafe
+        self.net.on_group_kick = self._on_group_kick_threadsafe
+        self.net.on_group_poll = self.signals.group_poll_received.emit
+        self.net.on_reaction = self.signals.reaction_received.emit
+        self.net.on_group_invite_request = self._on_group_invite_request_threadsafe
         self.net.on_group_presence = self._on_group_presence_threadsafe
         self.net.on_group_members = self._on_group_members_threadsafe
         self.net.on_network_lost = self._on_network_lost_threadsafe
@@ -124,6 +143,14 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self.net.group_snapshot = self._group_snapshot   # dipakai pemeriksaan keanggotaan grup berkala
 
         self._purge_idle_peers_at_start()   # sebelum jaringan jalan: sisa sesi lalu dibersihkan
+        for g in self.active_groups.values():
+            g["absent"] = {m for m in (g.get("members") or ()) if m != self.net.my_id}
+        self._purge_expired_fixed_groups()
+        self._fixed_expiry_timer = QTimer(self)
+        self._fixed_expiry_timer.setInterval(EXPIRY_CHECK_INTERVAL * 1000)
+        self._fixed_expiry_timer.timeout.connect(self._purge_expired_fixed_groups)
+        self._fixed_expiry_timer.start()
+        self._refresh_peer_list()
         startup_errors = self.net.start()
         self._data_warning_shown = False
         if startup_errors:
@@ -134,10 +161,26 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self._refresh_peer_list()
         self._start_cleanup_timers()
 
-    def _purge_group_history(self):
-        """Grup hanya hidup selama aplikasi berjalan: riwayatnya ikut dihapus saat keluar."""
-        for gid in list(self.active_groups):
+    def _save_fixed_groups(self):
+        save_fixed_groups(self.active_groups)
+
+    def _purge_expired_fixed_groups(self):
+        expired = expired_group_ids(self.active_groups, self.net.my_id)
+        if not expired:
+            return
+        for gid in expired:
+            self.active_groups.pop(gid, None)
             self.history.delete(gid)
+            if self.active_peer_id == gid:
+                self._close_active_chat()
+        self._save_fixed_groups()
+        self._refresh_peer_list()
+
+    def _purge_group_history(self):
+        """Grup sementara hanya hidup selama aplikasi berjalan: riwayatnya ikut dihapus saat keluar."""
+        for gid, info in list(self.active_groups.items()):
+            if info.get("group_type") != "fixed":
+                self.history.delete(gid)
 
     @property
     def chat_histories(self):
@@ -174,6 +217,7 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         if hasattr(self, "net"):
             self.net.stop()
         if hasattr(self, "history"):
+            self._save_fixed_groups()
             self._purge_group_history()
             self.history.stop()      # tulis histori yang masih tertunda di penulis latar
         super().closeEvent(event)

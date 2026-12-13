@@ -31,6 +31,8 @@ class ChatViewMixin:
         self._typing_stop()          # beri tahu chat sebelumnya bahwa kita berhenti mengetik
         self._set_folder_mode(False)  # tombol folder kembali jadi tombol emoji
         self.active_peer_id = target_id
+        self._sync_polls(target_id)
+        self._sync_active_sidebar_row()
         self.chat_header.show()
         kind = classify_target(target_id)
         # Hanya chat privat yang dicek presence-nya (grup/broadcast: None).
@@ -70,8 +72,15 @@ class ChatViewMixin:
         self.chat_header_name.setText(header_text)
         self.chat_header_status.setText(status_text)
         self.chat_header_vpn.setVisible(header_vpn)
-        self.btn_urgent.setVisible(kind == "private")
-        self.btn_add_person.setVisible(kind == "group")
+        if kind == "group":
+            g_info = self.active_groups.get(target_id) or {}
+            g_settings = g_info.get("settings") or {}
+            is_admin = g_info.get("group_type") == "fixed" and g_info.get("admin_id") == self.net.my_id
+            self.btn_add_person.setVisible(is_admin or bool(g_settings.get("allow_members_invite", True)))
+        else:
+            self.btn_add_person.setVisible(False)
+        self.btn_call.setVisible(kind == "private")
+        self._refresh_call_button()
         self.chat_header_profile.set_clickable(kind in ("group", "private"))
 
         if target_id in self.unread_peers:
@@ -173,14 +182,15 @@ class ChatViewMixin:
 
     def _clear_chat_display(self):
         self._typing_stop()
+        self._sync_active_sidebar_row()
         self.net.set_active_peer(None)
         self._clear_bubbles()
         self.empty_state_label.show()
         self.chat_header_name.setText("Select a contact to start chatting")
         self.chat_header_vpn.hide()
         self.chat_header_status.setText("")
-        self.btn_urgent.hide()
         self.btn_add_person.hide()
+        self.btn_call.hide()
         self.chat_header.hide()
         self.attachment_strip.set_paths([], animate=False)
         self.text_input.setPlaceholderText("Message...")
@@ -215,6 +225,7 @@ class ChatViewMixin:
             item = self.chat_layout.takeAt(self.BUBBLE_START_INDEX)
             w = item.widget()
             if w:
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
         self._typing_bubble = None   # widgetnya ikut dihapus di atas; _sync_typing_bubble membuatnya lagi
@@ -352,7 +363,15 @@ class ChatViewMixin:
         viewport_w = self.chat_scroll.viewport().width()
         max_w = min(MAX_BUBBLE_PX, max(MIN_BUBBLE_WIDTH, int(viewport_w * BUBBLE_MAX_WIDTH_RATIO))) if viewport_w else 500
 
-        bubble = ChatBubble(msg, show_name, avatar_pixmap, self.active_peer_id, max_w)
+        if msg.get("type") == "poll":   # status saat ini, tidak ikut disimpan di histori
+            poll_view = self._poll_view(self.active_peer_id, msg["poll"]["id"])
+        else:
+            poll_view = None
+        bubble = ChatBubble(msg, show_name, avatar_pixmap, self.active_peer_id, max_w, poll_view=poll_view)
+        bubble.poll_voted.connect(self._vote_poll)
+        bubble.poll_details.connect(self._show_poll_votes)
+        bubble.react_clicked.connect(self._open_reaction_picker)
+        bubble.set_reactions(self._reaction_view(self.active_peer_id, msg))
         bubble.reply_clicked.connect(self._start_reply)
         bubble.quote_clicked.connect(self._scroll_to_message)
         bubble.delete_requested.connect(self._delete_message)

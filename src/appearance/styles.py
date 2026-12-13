@@ -29,8 +29,19 @@ def scrollbar(t) -> str:
     """
 
 
-def _button(group, radius: int, padding: str) -> str:
+def _button(group, radius: int, padding: str, t=None) -> str:
     """Button QSS from one color group (theme.bubble_button or theme.settings_button)."""
+    disabled_fg = t.dialog_button.disabled_text if t is not None else group.text
+    checked_qss = ""
+    if t is not None:
+        checked_qss = f"""
+        QPushButton:checked {{
+            background-color: {t.dialog_button.primary_background};
+            color: {t.dialog_button.primary_text};
+        }}
+        QPushButton:checked:hover {{ background-color: {t.dialog_button.primary_hover}; }}
+        QPushButton:checked:pressed {{ background-color: {t.dialog_button.primary_pressed}; }}
+        """
     return f"""
         QPushButton {{
             background-color: {group.background};
@@ -41,14 +52,18 @@ def _button(group, radius: int, padding: str) -> str:
         }}
         QPushButton:hover {{ background-color: {group.hover}; }}
         QPushButton:pressed {{ background-color: {group.pressed}; }}
-    """
+        QPushButton:disabled {{ color: {disabled_fg}; }}
+    """ + checked_qss
 
 
 def dialog_button(t, kind: str = "normal", radius: int = 10, padding: str = "9px 16px") -> str:
     """Button inside a popup. kind: "normal", "primary" (Create/Save), or "danger"."""
     b = t.dialog_button
     if kind == "primary":
-        bg, hover, pressed, text = b.primary_background, b.primary_hover, b.primary_background, b.primary_text
+        bg = b.primary_background
+        hover = b.primary_hover
+        pressed = getattr(b, "primary_pressed", b.primary_background)
+        text = b.primary_text
     else:
         bg, hover, pressed = b.background, b.hover, b.pressed
         text = b.danger_text if kind == "danger" else b.text
@@ -99,7 +114,7 @@ def component(t, name: str) -> str:
             QPushButton:pressed {{ background-color: {t.topbar.pressed}; }}
         """
     if name == "sidebar_peer_list":
-        return f"QWidget {{ background-color: {t.window.background}; }}"
+        return f"QWidget#chatSidebar {{ background-color: {t.sidebar.row_background}; }}"
     if name == "chat_display":
         return f"""
             QScrollArea {{ background-color: {t.window.background}; border: none; }}
@@ -113,7 +128,7 @@ def component(t, name: str) -> str:
                 border-radius: 8px;
                 padding: 6px;
             }}
-        """ + scrollbar(t) + _button(t.bubble_button, 6, "6px 14px")
+        """ + scrollbar(t) + _button(t.bubble_button, 8, "6px 14px", t)
     if name == "settings_page":
         return f"""
             QWidget {{
@@ -123,18 +138,56 @@ def component(t, name: str) -> str:
             QLabel[role="section_title"] {{ color: {t.text.primary}; font-weight: 600; }}
             QLabel[role="hint"] {{ color: {t.text.secondary}; font-style: italic; }}
             QLineEdit {{
-                background-color: {t.window.background};
+                background-color: {t.dialog.input_background};
                 color: {t.text.primary};
-                border: 1px solid {t.border.default};
-                border-radius: 4px;
-                padding: 3px 6px;
+                border: 1px solid {t.dialog.input_border};
+                border-radius: 8px;
+                padding: 6px 10px;
             }}
+            QLineEdit:hover {{ border-color: {t.text.muted}; }}
+            QLineEdit:focus {{ border: 1px solid {t.dialog.input_focus}; }}
             QFrame[role="divider"] {{
-                background-color: {t.border.default};
+                background-color: {t.border.divider};
                 max-height: 1px;
                 min-height: 1px;
             }}
-        """ + _button(t.settings_button, 4, "6px 14px") + _checkbox(t)
+            QRadioButton {{
+                spacing: 8px;
+                background: transparent;
+                color: {t.text.primary};
+            }}
+            QRadioButton::indicator {{
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border: 1px solid {t.dialog.input_border};
+                background-color: {t.dialog.input_background};
+            }}
+            QRadioButton::indicator:hover {{ border-color: {t.text.primary}; }}
+            QRadioButton::indicator:checked {{
+                border: 4px solid {t.dialog.input_focus};
+                background-color: {t.text.on_accent};
+            }}
+            QSlider::groove:horizontal {{
+                height: 6px;
+                background: {t.dialog.input_border};
+                border-radius: 3px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {t.dialog.input_focus};
+                border-radius: 3px;
+            }}
+            QSlider::handle:horizontal {{
+                width: 16px;
+                height: 16px;
+                margin: -5px 0;
+                border-radius: 8px;
+                background: {t.dialog.input_focus};
+                border: 2px solid {t.text.on_accent};
+            }}
+            QSlider::handle:horizontal:hover {{ background: {t.dialog_button.primary_hover}; }}
+            QSlider::handle:horizontal:pressed {{ background: {t.dialog_button.primary_pressed}; }}
+        """ + _button(t.settings_button, 8, "6px 14px", t) + _checkbox(t)
     return ""
 
 

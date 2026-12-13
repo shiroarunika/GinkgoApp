@@ -9,7 +9,8 @@ class ChatSignals(QObject):
     file_progress = Signal(object)                       # event progres transfer dari networking
     peer_found = Signal(str, dict)
     peer_left = Signal(str)
-    message_received = Signal(str, str, bool, str, object)  # sender_id, text, is_urgent, msg_id, reply_to
+    message_received = Signal(str, str, str, object)  # sender_id, text, msg_id, reply_to
+    call_event = Signal(dict)                         # telepon suara (networking/calls.py): incoming / state / ended
     file_received = Signal(str, str)                    # sender_id, filepath
     pp_received = Signal(str, str)                       # sender_id, filepath
     message_status_changed = Signal(str, str)            # msg_id, status
@@ -18,6 +19,10 @@ class ChatSignals(QObject):
     group_message_received = Signal(dict)
     group_file_received = Signal(str, str, str)          # sender_id, group_id, filepath
     group_leave_received = Signal(dict)
+    group_kick_received = Signal(dict)
+    group_poll_received = Signal(dict)
+    reaction_received = Signal(dict)
+    group_invite_request_received = Signal(dict)
     group_presence_changed = Signal(dict)                # {"group_id","id","present"}
     group_members_received = Signal(dict)                # {"group_id","id","members_ids","explicit"}
     network_lost = Signal()                              # IP lokal hilang/berubah: semua grup dihapus

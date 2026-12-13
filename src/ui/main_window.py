@@ -20,8 +20,7 @@ from appearance import theme, qfont, load_app_fonts, resource_path
 from ui.pages.lan_chat import LanChatUI
 from ui.pages.settings import SettingUI
 from ui.pages.theme import ThemeUI
-from ui.pages.data import DataUI
-from ui.pages.security import SecurityUI
+from ui.pages.discovery import DiscoveryUI
 
 WINDOW_WIDTH = 700
 WINDOW_HEIGHT = 600
@@ -53,13 +52,9 @@ class SideMenu(QWidget):
         self.btn_theme.clicked.connect(lambda: self._select("theme"))
         layout.addWidget(self.btn_theme)
 
-        self.btn_data = self._make_menu_button("Data Management", "data", "\U0001F4BE  ")
-        self.btn_data.clicked.connect(lambda: self._select("data"))
-        layout.addWidget(self.btn_data)
-
-        self.btn_security = self._make_menu_button("Security Settings", "security", "\U0001F512  ")
-        self.btn_security.clicked.connect(lambda: self._select("security"))
-        layout.addWidget(self.btn_security)
+        self.btn_discovery = self._make_menu_button("Discovery", "security", "🔗  ")
+        self.btn_discovery.clicked.connect(lambda: self._select("discovery"))
+        layout.addWidget(self.btn_discovery)
 
         self.btn_settings = self._make_menu_button("Settings", "settings", "⚙️  ")
         self.btn_settings.clicked.connect(lambda: self._select("settings"))
@@ -90,6 +85,9 @@ class SideMenu(QWidget):
             }}
             QPushButton:hover {{
                 background-color: {theme.popup.item_hover};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.popup.item_press};
             }}
         """)
         return btn
@@ -186,30 +184,31 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.stack, stretch=1)
 
         self.chat_app = LanChatUI(username=self.username)
-        self.settings_app = SettingUI()
-        self.theme_app = ThemeUI()
-        self.data_app = DataUI(on_before_export=self._flush_before_export,
-                               on_retention_changed=self.chat_app.apply_retention)
-        self.security_app = SecurityUI(
+        self.settings_app = SettingUI(
             get_net=lambda: getattr(self.chat_app, "net", None),
             get_avatar=lambda pid: self.chat_app.profile.get_pixmap(pid),
-            on_peer_changed=self._on_security_peer_changed)
+            on_peer_changed=self._on_security_peer_changed,
+            on_before_export=self._flush_before_export,
+            on_retention_changed=self.chat_app.apply_retention,
+        )
+        self.theme_app = ThemeUI()
+        self.discovery_app = DiscoveryUI(
+            get_net=lambda: getattr(self.chat_app, "net", None),
+        )
         # Remote Desktop shares the existing LANMessenger instance; no second
         # discovery/chat listener is created and chat/file-transfer remain intact.
 
         self.stack.addWidget(self.chat_app)             # index 0
         self.stack.addWidget(self.settings_app)         # index 1
         self.stack.addWidget(self.theme_app)            # index 2
-        self.stack.addWidget(self.data_app)             # index 3
-        self.stack.addWidget(self.security_app)         # index 4
+        self.stack.addWidget(self.discovery_app)        # index 3
         self.stack.setCurrentWidget(self.chat_app)
         self.chat_app.apply_sidebar_width(self._saved_state.get("sidebar"))
 
         # Tombol back (←) di halaman Settings kembali ke Lan Chat
         self.settings_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
         self.theme_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
-        self.data_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
-        self.security_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
+        self.discovery_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
 
                 # --- Side menu (popup) ---
         self.side_menu = SideMenu(central, self._on_select_page)
@@ -282,10 +281,8 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.chat_app)
         elif page_key == "theme":
             self.stack.setCurrentWidget(self.theme_app)
-        elif page_key == "data":
-            self.stack.setCurrentWidget(self.data_app)
-        elif page_key == "security":
-            self.stack.setCurrentWidget(self.security_app)
+        elif page_key == "discovery":
+            self.stack.setCurrentWidget(self.discovery_app)
         elif page_key == "settings":
             self.stack.setCurrentWidget(self.settings_app)
 
@@ -349,7 +346,7 @@ class MainWindow(QMainWindow):
         tray.activated.connect(self._on_tray_activated)
         tray.show()
         self._tray = tray
-        # Jendela utama yang tersembunyi + popup mandiri (mis. urgent ping) yang ditutup tidak boleh
+        # Jendela utama yang tersembunyi + jendela mandiri (mis. dialog tanpa induk) yang ditutup tidak boleh
         # menghentikan aplikasi: keluar hanya lewat _quit_app() / restart / jendela ditutup tanpa tray.
         QApplication.setQuitOnLastWindowClosed(False)
 

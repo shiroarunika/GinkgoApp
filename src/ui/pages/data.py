@@ -30,7 +30,7 @@ MAX_AUTO_DOWNLOAD_LIMIT_MB = 1_000_000
 LOW_SPACE_BYTES = 1024 ** 3            # sisa disk di bawah ini (atau di bawah 5%) ditandai merah
 LOW_SPACE_FRACTION = 0.05
 STORAGE_RESCAN_SECONDS = 5.0           # buka ulang halaman dalam jeda ini tidak memindai ulang
-TIMEOUT_RANGE = (5, 3600)      # 3600 = umur maksimum tawaran file (OFFER_TTL di networking)
+TIMEOUT_RANGE = (5, 3600)      # 3600 = 1 jam = MAX_APPROVAL_TIMEOUT di networking/ft_helpers.py
 
 
 def _fmt_size(n: int) -> str:
@@ -103,11 +103,12 @@ class DataUI(QWidget):
 
     MIN_PASSWORD = 8
 
-    def __init__(self, on_before_export=None, on_retention_changed=None, parent=None):
+    def __init__(self, on_before_export=None, on_retention_changed=None, embedded: bool = False, parent=None):
         super().__init__(parent)
         self.setStyleSheet(theme.stylesheet_for("settings_page"))
         self._on_before_export = on_before_export
         self._on_retention_changed = on_retention_changed
+        self._embedded = embedded
         self._jobs = set()           # jaga thread tetap direferensikan sampai selesai
         self._storage_busy = False
         self._storage_rerun = False
@@ -116,32 +117,39 @@ class DataUI(QWidget):
 
     # ------------------------------------------------------------------
     def _build(self):
-        # Isi halaman bisa di-scroll: pada jendela kecil bagian bawah tetap terjangkau.
-        root = _centered_scroll_page(self)
-        root.setContentsMargins(20, 14, 20, 14)
-        root.setSpacing(8)
-
-        head = QHBoxLayout()
-        self.btn_back = QPushButton()
-        back_icon = icons.icon("exit_setting", 22)
-        if back_icon is not None:
-            self.btn_back.setIcon(back_icon)
-            self.btn_back.setIconSize(QSize(22, 22))
+        if self._embedded:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(10)
+            self.btn_back = QPushButton()
+            self.btn_back.hide()
         else:
-            self.btn_back.setText("\u2190")
-        self.btn_back.setFixedSize(32, 32)
-        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {theme.text.primary};"
-            f" font-size: 16pt; font-weight: bold; }}"
-            f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 16px; }}")
-        head.addWidget(self.btn_back)
-        title = QLabel("Data Management")
-        title.setFont(qfont("Bold", 14))
-        head.addWidget(title)
-        head.addStretch(1)
-        root.addLayout(head)
-        root.addWidget(_divider())
+            # Isi halaman bisa di-scroll: pada jendela kecil bagian bawah tetap terjangkau.
+            root = _centered_scroll_page(self)
+            root.setContentsMargins(20, 14, 20, 14)
+            root.setSpacing(8)
+
+            head = QHBoxLayout()
+            self.btn_back = QPushButton()
+            back_icon = icons.icon("exit_setting", 22)
+            if back_icon is not None:
+                self.btn_back.setIcon(back_icon)
+                self.btn_back.setIconSize(QSize(22, 22))
+            else:
+                self.btn_back.setText("\u2190")
+            self.btn_back.setFixedSize(32, 32)
+            self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_back.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {theme.text.primary};"
+                f" font-size: 16pt; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 16px; }}")
+            head.addWidget(self.btn_back)
+            title = QLabel("Data Management")
+            title.setFont(qfont("Bold", 14))
+            head.addWidget(title)
+            head.addStretch(1)
+            root.addLayout(head)
+            root.addWidget(_divider())
 
         # Impor yang sudah disiapkan tapi belum diterapkan (hanya tampil bila ada)
         self.pending_box = QFrame()
@@ -233,6 +241,9 @@ class DataUI(QWidget):
         grid.setColumnStretch(1, 1)
         self.entry_max_dl = self._add_grid_input(grid, 0, "Max Auto Download (MB):")
         self.entry_timeout = self._add_grid_input(grid, 1, "File Request Timeout (seconds):")
+        self.entry_timeout.setToolTip(
+            "How long a file you send stays offered while waiting for the receiver to accept, "
+            "from 5 to 3600 seconds (3600 = 1 hour). The receiver closes the offer at the same time.")
         root.addLayout(grid)
         self.btn_save_transfer = QPushButton("Save")
         self.btn_save_transfer.setCursor(Qt.CursorShape.PointingHandCursor)

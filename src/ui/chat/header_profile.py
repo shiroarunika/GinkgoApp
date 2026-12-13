@@ -2,6 +2,8 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QWidget
 
+from appearance import theme
+
 
 class HeaderProfileArea(QWidget):
     """Hanya area di sekitar foto, nama, dan status yang bisa diklik untuk membuka profil, bukan
@@ -11,11 +13,6 @@ class HeaderProfileArea(QWidget):
     Foto dan teks dimasukkan ke `body` (QHBoxLayout) oleh pembuat header."""
     clicked = Signal()
 
-    # Latar transparan eksplisit (tanpa ini Qt mengecat warna palet di belakang area); sorotan
-    # hanya ada saat kursor di atasnya dan area bisa diklik.
-    _BASE_QSS = "QWidget#headerProfile { background-color: transparent; border-radius: 10px; }"
-    _HOVER_QSS = "QWidget#headerProfile:hover { background-color: rgba(128, 128, 128, 40); }"
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("headerProfile")
@@ -24,15 +21,40 @@ class HeaderProfileArea(QWidget):
         self.body = QHBoxLayout(self)
         self.body.setContentsMargins(8, 4, 14, 4)
         self._clickable = False
-        self.setStyleSheet(self._BASE_QSS)
+        self.setProperty("pressed", False)
+        self.setStyleSheet(self._base_qss())
+
+    @staticmethod
+    def _base_qss() -> str:
+        return "QWidget#headerProfile { background-color: transparent; border-radius: 10px; }"
+
+    @staticmethod
+    def _interactive_qss() -> str:
+        return (
+            f"QWidget#headerProfile:hover {{ background-color: {theme.topbar.hover}; }}"
+            f"QWidget#headerProfile[pressed=\"true\"] {{ background-color: {theme.topbar.pressed}; }}"
+        )
 
     def set_clickable(self, on: bool):
         """Hanya chat grup dan pribadi yang punya profil; broadcast tidak."""
         self._clickable = on
         self.setCursor(Qt.CursorShape.PointingHandCursor if on else Qt.CursorShape.ArrowCursor)
-        self.setStyleSheet(self._BASE_QSS + (self._HOVER_QSS if on else ""))
+        self.setStyleSheet(self._base_qss() + (self._interactive_qss() if on else ""))
+
+    def mousePressEvent(self, event):
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.setProperty("pressed", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self.property("pressed"):
+            self.setProperty("pressed", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
         if (self._clickable and event.button() == Qt.MouseButton.LeftButton
                 and self.rect().contains(event.position().toPoint())):
             self.clicked.emit()

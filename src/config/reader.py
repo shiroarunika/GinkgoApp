@@ -580,6 +580,80 @@ def set_notification_enabled(enabled: bool):
 notification_enabled = get_notification_enabled()
 
 
+# --- NOTIFICATION SOUND ---
+# Saklar suara (global) dan pilihan suara. Keduanya dibaca setiap notifikasi muncul, jadi perubahan
+# langsung berlaku tanpa restart. Pilihan: "windows" (suara bawaan Windows, bawaan) atau nama file di
+# folder suara notifikasi (lihat utils/notif_sound.py).
+SOUND_CHOICE_WINDOWS = "windows"
+
+
+def get_notification_sound_enabled() -> bool:
+    """[notification] sound_enabled. Tidak ada di config atau tidak terbaca = True (bawaan: hidup)."""
+    try:
+        return config.getboolean('notification', 'sound_enabled', fallback=True)
+    except Exception:
+        return True
+
+
+def set_notification_sound_enabled(enabled: bool):
+    _set_notification_option('sound_enabled', str(bool(enabled)).lower())
+
+
+def get_notification_sound_choice() -> str:
+    """[notification] sound_choice: "windows" atau nama file suara custom. Kosong/tidak terbaca = "windows"."""
+    try:
+        value = config.get('notification', 'sound_choice', fallback=SOUND_CHOICE_WINDOWS).strip()
+    except Exception:
+        return SOUND_CHOICE_WINDOWS
+    return value or SOUND_CHOICE_WINDOWS
+
+
+def set_notification_sound_choice(choice: str):
+    _set_notification_option('sound_choice', (choice or SOUND_CHOICE_WINDOWS).strip() or SOUND_CHOICE_WINDOWS)
+
+
+def get_call_ringtone_enabled() -> bool:
+    """[notification] call_ringtone_enabled. Tidak ada di config atau tidak terbaca = True (bawaan: hidup)."""
+    try:
+        return config.getboolean('notification', 'call_ringtone_enabled', fallback=True)
+    except Exception:
+        return True
+
+
+def set_call_ringtone_enabled(enabled: bool):
+    _set_notification_option('call_ringtone_enabled', str(bool(enabled)).lower())
+
+
+def get_call_ringtone_choice() -> str:
+    """[notification] call_ringtone_choice: "windows" atau nama file ringtone custom."""
+    try:
+        value = config.get('notification', 'call_ringtone_choice', fallback=SOUND_CHOICE_WINDOWS).strip()
+    except Exception:
+        return SOUND_CHOICE_WINDOWS
+    return value or SOUND_CHOICE_WINDOWS
+
+
+def set_call_ringtone_choice(choice: str):
+    _set_notification_option('call_ringtone_choice', (choice or SOUND_CHOICE_WINDOWS).strip() or SOUND_CHOICE_WINDOWS)
+
+
+def _set_notification_option(key: str, value: str):
+    """Simpan satu nilai di [notification]; kalau gagal menyimpan, nilai di memori dikembalikan dan
+    exception dilempar lagi."""
+    if not config.has_section('notification'):
+        config.add_section('notification')
+    previous = config.get('notification', key, fallback=None)
+    config.set('notification', key, value)
+    try:
+        save_config()
+    except Exception:
+        if previous is None:
+            config.remove_option('notification', key)
+        else:
+            config.set('notification', key, previous)
+        raise
+
+
 def get_show_notification_context() -> bool:
     """[notification] show_context: True = Windows toasts show the message text (default, also when
     the setting is missing); False = every toast shows the generic text "Message" instead.
@@ -667,3 +741,88 @@ def set_unc_advanced_detection(enabled: bool):
     save_config()
 
 unc_advanced_detection = get_unc_advanced_detection()
+
+
+# --- UDP BROADCAST (Security: on/off; default True) ---
+def get_udp_broadcast_enabled() -> bool:
+    try:
+        return config.getboolean('network', 'udp_broadcast_enabled', fallback=True)
+    except Exception:
+        return True
+
+def set_udp_broadcast_enabled(enabled: bool):
+    if not config.has_section('network'):
+        config.add_section('network')
+    config.set('network', 'udp_broadcast_enabled', 'true' if enabled else 'false')
+    save_config()
+
+
+# --- REMOVE STALE PEERS AFTER 30 DAYS (Privacy: default False) ---
+def get_remove_stale_peers_30d() -> bool:
+    try:
+        return config.getboolean('privacy', 'remove_stale_peers_30d', fallback=False)
+    except Exception:
+        return False
+
+def set_remove_stale_peers_30d(enabled: bool):
+    if not config.has_section('privacy'):
+        config.add_section('privacy')
+    config.set('privacy', 'remove_stale_peers_30d', 'true' if enabled else 'false')
+    save_config()
+
+
+# --- MICROPHONE VOLUME (Audio: 0..200%, default 100) ---
+def get_mic_volume() -> int:
+    try:
+        val = int(config.get('audio', 'mic_volume', fallback='100'))
+    except Exception:
+        val = 100
+    return max(0, min(200, val))
+
+def set_mic_volume(percent: int):
+    val = max(0, min(200, int(percent)))
+    if not config.has_section('audio'):
+        config.add_section('audio')
+    config.set('audio', 'mic_volume', str(val))
+    save_config()
+
+
+# --- SPEAKER VOLUME (Audio: 0..200%, default 100) ---
+def get_speaker_volume() -> int:
+    try:
+        val = int(config.get('audio', 'speaker_volume', fallback='100'))
+    except Exception:
+        val = 100
+    return max(0, min(200, val))
+
+def set_speaker_volume(percent: int):
+    val = max(0, min(200, int(percent)))
+    if not config.has_section('audio'):
+        config.add_section('audio')
+    config.set('audio', 'speaker_volume', str(val))
+    save_config()
+
+
+# --- ZOOM LEVEL (General: Discord-style discrete steps, default 100%) ---
+ZOOM_LEVELS = (50, 70, 80, 90, 100, 110, 125, 150)
+applied_zoom_level = 100
+
+
+def _snap_zoom_level(val: int) -> int:
+    return min(ZOOM_LEVELS, key=lambda z: abs(z - val))
+
+
+def get_zoom_level() -> int:
+    try:
+        val = int(config.get('appearance', 'zoom_level', fallback='100'))
+    except Exception:
+        val = 100
+    return _snap_zoom_level(val)
+
+
+def set_zoom_level(percent: int):
+    val = _snap_zoom_level(int(percent))
+    if not config.has_section('appearance'):
+        config.add_section('appearance')
+    config.set('appearance', 'zoom_level', str(val))
+    save_config()

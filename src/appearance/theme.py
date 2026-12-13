@@ -20,6 +20,11 @@ def _ensure_new_config_format():
     the old copy is saved as <config>.before-theme-migration."""
     cfg = configreader.config
     if loader.has_new_sections(cfg):
+        if loader.upgrade_palette_v2(cfg):
+            try:
+                configreader.save_config()
+            except OSError as e:
+                userdata.log(f"[WARN] Failed to save the upgraded theme config: {e}")
         return
     backup = configreader.file + ".before-theme-migration"
     try:

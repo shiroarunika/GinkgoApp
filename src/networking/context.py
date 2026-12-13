@@ -16,6 +16,7 @@ CALLBACK_NAMES = (
     # pesan
     "on_message", "on_message_status", "on_typing",   # on_typing(peer_id, aktif: bool)
     "on_group_invite", "on_group_message", "on_group_leave",
+    "on_group_kick", "on_group_invite_request", "on_group_poll", "on_reaction",
     # status kirim pesan grup/broadcast PER ANGGOTA (lihat MessageService.get_group_delivery):
     # on_group_delivery({"msg_id","group_id","id","status","reason","delivered","total","pending"})
     "on_group_delivery",
@@ -31,6 +32,8 @@ CALLBACK_NAMES = (
     "on_file_request",
     # keamanan: on_security_event(kind, peer_id, username)
     "on_security_event",
+    # telepon suara: on_call_event({"event": "incoming" | "state" | "ended", ...}), lihat networking/calls.py
+    "on_call_event",
 )
 
 

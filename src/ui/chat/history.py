@@ -300,10 +300,9 @@ class HistoryManager:
         with self._lock:
             return bool(messages) or target_id in self._unreadable
 
-    def purge_groups(self) -> int:
-        """Hapus SEMUA histori grup di disk. Grup hanya hidup selama aplikasi berjalan, jadi riwayatnya
-        tidak boleh tertinggal (dipanggil saat start untuk sisa proses yang mati mendadak).
-        File histori grup berawalan "group-" (lihat userdata.file_stem_for_id)."""
+    def purge_groups(self, keep_ids=None) -> int:
+        """Hapus histori grup sementara di disk. Fixed group di `keep_ids` dipertahankan."""
+        keep_stems = {userdata.file_stem_for_id(gid) for gid in (keep_ids or ())}
         removed = 0
         with self._io_lock:
             try:
@@ -313,6 +312,8 @@ class HistoryManager:
                 return 0
             for name in names:
                 if name.startswith("group-") and name.endswith(".json"):
+                    if os.path.splitext(name)[0] in keep_stems:
+                        continue
                     try:
                         os.remove(os.path.join(self.base_dir, name))
                         removed += 1

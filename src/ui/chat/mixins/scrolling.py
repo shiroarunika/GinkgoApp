@@ -159,3 +159,4 @@ class ScrollingMixin:
 
     def _on_user_scroll_release(self):
         self.is_loading_older = False
+        self._update_load_more_row()

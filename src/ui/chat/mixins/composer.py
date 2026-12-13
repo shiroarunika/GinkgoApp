@@ -1,9 +1,11 @@
 """Kirim pesan teks dan aksi bar input lainnya."""
+import time
 import uuid
 
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
+from data.fixed_groups import SLOW_MODE_COOLDOWN
 from utils import unc_detect as unc_detect
 from utils import unc_paths as unc_paths
 from networking.sanitize import MAX_TEXT_LEN
@@ -38,6 +40,19 @@ class ComposerMixin:
                              "Shorten it, split it into several messages, or send it as a file.")
             return
         target_id = self.active_peer_id
+        if classify_target(target_id) == "group":
+            g_info = self.active_groups.get(target_id) or {}
+            if (g_info.get("settings") or {}).get("slow_mode"):
+                now = time.monotonic()
+                elapsed = now - self._slow_mode_last.get(target_id, 0.0)
+                if elapsed < SLOW_MODE_COOLDOWN:
+                    wait_s = max(1, int(SLOW_MODE_COOLDOWN - elapsed + 0.999))
+                    QMessageBox.information(
+                        self, "Slow mode",
+                        f"Slow mode is enabled. Please wait {wait_s}s before sending another message.",
+                    )
+                    return
+                self._slow_mode_last[target_id] = now
         if staged:      # ada gambar di pratinjau: teks menjadi caption-nya
             self._send_staged_images(target_id, text)
             return
@@ -68,10 +83,6 @@ class ComposerMixin:
                 self.net.send_message(target_id, text, msg_id=msg_id, reply_to=reply_wire)
             else:
                 self._append_message(target_id, "System", "text", "Message not delivered", is_me=False)
-
-    def _send_urgent_ping(self):
-        if self.active_peer_id and classify_target(self.active_peer_id) == "private":
-            self.net.send_urgent_ping(self.active_peer_id)
 
     def _toggle_emoji_panel(self):
         """Buka/tutup panel emoji di bawah kotak ketik (bar input terangkat, bukan window baru)."""
@@ -114,6 +125,18 @@ class ComposerMixin:
     def _insert_emoji(self, emoji: str):
         self.text_input.insertPlainText(emoji)
         self.text_input.setFocus()
+
+    def _toggle_input_expand(self):
+        """Perluas kotak ketik sampai setengah tinggi jendela, atau kembalikan."""
+        box = self.text_input
+        box.set_expanded_height(0 if box.expanded_height else self.window().height() // 2)
+        box.setFocus()
+
+    def _on_expand_available(self, available: bool):
+        self.btn_expand.setText("▼ Collapse" if self.text_input.expanded_height else "▲ Expand")
+        self.btn_expand.setVisible(available)
+        # Jarak atas hanya saat tombol tampil, supaya tombol file/emoji tetap di tengah saat normal.
+        self.expand_column.setContentsMargins(0, 12 if available else 0, 0, 0)
 
     def _on_input_height_changed(self, height: int):
         """Kotak ketik memanjang/memendek: bar ikut, area chat menyesuaikan."""

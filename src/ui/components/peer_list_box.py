@@ -27,7 +27,7 @@ class PeerListBox(QFrame):
         self.setObjectName("peerListBox")
         self.setStyleSheet(
             f"QFrame#peerListBox {{ background-color: {theme.popup.background};"
-            f" border: 1px solid {theme.dialog.input_border}; border-radius: {BOX_RADIUS}px; }}"
+            f" border: 1px solid {theme.border.divider}; border-radius: {BOX_RADIUS}px; }}"
             " QLabel { background: transparent; }")
 
         outer = QVBoxLayout(self)
@@ -47,8 +47,9 @@ class PeerListBox(QFrame):
         self.btn_expand.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_expand.setStyleSheet(
             f"QPushButton {{ color: {theme.text.primary}; background: transparent; border: none;"
-            f" padding: 2px 8px; }}"
-            f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 8px; }}")
+            f" padding: 2px 8px; border-radius: 8px; }}"
+            f"QPushButton:hover {{ background-color: {theme.settings_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.settings_button.pressed}; }}")
         self.btn_expand.clicked.connect(self._toggle)
         head.addWidget(self.btn_expand)
         outer.addLayout(head)

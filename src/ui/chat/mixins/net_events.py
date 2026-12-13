@@ -10,11 +10,12 @@ from utils import notif_helper as notif_helper
 from appearance import theme
 
 from networking.sanitize import MAX_GROUP_MEMBERS
+from data.fixed_groups import sanitize_group_settings
 
 from .. import peer_prefs
+from ..constants import MULTI_TARGET_KINDS
 from ..dialogs import ChoiceDialog
-from ..helpers import classify_target, is_image_file, safe_message_box, strip_emoji
-from ..urgent_popup import show_urgent_ping
+from ..helpers import classify_target, is_image_file, safe_message_box
 from data import userdata as userdata
 
 
@@ -33,6 +34,7 @@ class NetEventsMixin:
         s.peer_found.connect(self._handle_peer_found)
         s.peer_left.connect(self._handle_peer_left)
         s.message_received.connect(self._handle_message_received)
+        s.call_event.connect(self._handle_call_event)
         s.file_received.connect(self._handle_file_received)
         s.pp_received.connect(self._handle_pp_received)
         s.message_status_changed.connect(self._handle_message_status_changed)
@@ -41,6 +43,10 @@ class NetEventsMixin:
         s.group_message_received.connect(self._handle_group_message)
         s.group_file_received.connect(self._handle_group_file)
         s.group_leave_received.connect(self._handle_group_leave)
+        s.group_kick_received.connect(self._handle_group_kick)
+        s.group_poll_received.connect(self._handle_group_poll)
+        s.reaction_received.connect(self._handle_reaction)
+        s.group_invite_request_received.connect(self._handle_group_invite_request)
         s.group_presence_changed.connect(self._handle_group_presence)
         s.group_members_received.connect(self._handle_group_members)
         s.network_lost.connect(self._handle_network_lost)
@@ -55,6 +61,16 @@ class NetEventsMixin:
         s.file_request_received.connect(self._handle_file_request)
         s.toast_clicked.connect(self._handle_toast_clicked)
         notif_helper.set_click_handler(s.toast_clicked.emit)     # dipanggil dari thread Windows: signal = aman
+        self._start_notification_sound_player()
+
+    def _start_notification_sound_player(self):
+        """Pemutar suara notifikasi custom dibuat di thread GUI (sekali). Tanpa QtMultimedia atau bila gagal,
+        aplikasi tetap jalan: suara custom diganti suara bawaan Windows (lihat notif_helper)."""
+        try:
+            from ui.sound_player import ensure_player
+            ensure_player()
+        except Exception as e:                                   # noqa: BLE001 - suara tidak boleh menggagalkan startup
+            userdata.log(f"[WARN] The custom notification sound player is unavailable: {e}")
 
     # ------------------------------------------------------------------
     # CALLBACK JARINGAN (dipanggil dari background thread networking)
@@ -68,8 +84,8 @@ class NetEventsMixin:
     def _on_peer_status_changed_threadsafe(self, peer_id, status):
         self.signals.peer_found.emit(peer_id, {"status": status})
 
-    def _on_message_threadsafe(self, sender_id, text, is_urgent=False, msg_id=None, reply_to=None):
-        self.signals.message_received.emit(sender_id, text, is_urgent, msg_id or "", reply_to)
+    def _on_message_threadsafe(self, sender_id, text, msg_id=None, reply_to=None):
+        self.signals.message_received.emit(sender_id, text, msg_id or "", reply_to)
 
     def _on_file_received_threadsafe(self, sender_id, filepath):
         self.signals.file_received.emit(sender_id, filepath)
@@ -94,6 +110,12 @@ class NetEventsMixin:
 
     def _on_group_leave_threadsafe(self, packet):
         self.signals.group_leave_received.emit(packet)
+
+    def _on_group_kick_threadsafe(self, packet):
+        self.signals.group_kick_received.emit(packet)
+
+    def _on_group_invite_request_threadsafe(self, packet):
+        self.signals.group_invite_request_received.emit(packet)
 
     def _on_group_presence_threadsafe(self, packet):
         self.signals.group_presence_changed.emit(packet)
@@ -121,12 +143,14 @@ class NetEventsMixin:
         return self.net.get_peers().get(peer_id, {}).get("username", peer_id)
 
     def _handle_peer_found(self, peer_id, info):
+        self._refresh_poll_availability(peer_id)
         self._refresh_peer_list()
         self._update_private_header_status(peer_id)  # header chat aktif ikut berubah (offline -> online)
         # Foto peer TIDAK diminta di sini. Jaringan meminta sekali per sesi lewat versi foto di
         # paket discovery, dan peer mendorong sendiri foto barunya saat ia menggantinya.
 
     def _handle_peer_left(self, peer_id):
+        self._refresh_poll_availability(peer_id)
         if peer_id in self._typing_in:
             self._handle_typing(peer_id, False)
         self._refresh_peer_list()
@@ -134,18 +158,10 @@ class NetEventsMixin:
         self._update_private_header_status(peer_id)
         self._queue_idle_removal(peer_id)   # peer baru tanpa interaksi dihapus (lihat mixins/cleanup.py)
 
-    def _handle_message_received(self, sender_id, text, is_urgent, msg_id="", reply_to=None):
+    def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None):
         sender_name = self._peer_name(sender_id)
-        if is_urgent:
-            text = strip_emoji(text) or "URGENT PING!"    # peer versi lama masih mengirim emoji
         if sender_id in self._typing_in:
             self._handle_typing(sender_id, False)   # pesannya sudah datang: bubble "Typing" hilang
-        if is_urgent:
-            # Urgent ping tidak dibuat bubble chat: cukup jendela peringatannya (di atas semua
-            # aplikasi, tidak modal), jadi tidak ada notifikasi ganda juga.
-            show_urgent_ping(sender_id, sender_name, text)
-            self._open_chat_with(sender_id)
-            return
         self._append_message(sender_id, sender_name, "text", text, is_me=False,
                              msg_id=msg_id or None, reply_to=self._localize_reply_to(reply_to))
         self._notify_new_message(sender_id, sender_name, text)
@@ -173,16 +189,18 @@ class NetEventsMixin:
         for target_id, history_data in self.chat_histories.items():
             for msg in history_data.get("messages", []):
                 if msg.get("msg_id") == msg_id:
-                    msg["status"] = status
                     target_of_msg = target_id
-                    self._save_history(target_id)
+                    if classify_target(target_of_msg) in MULTI_TARGET_KINDS and msg_id not in self.status_labels:
+                        return
+                    msg["status"] = status
+                    self._save_history(target_of_msg)
                     break
             if target_of_msg:
                 break
 
         if msg_id in self.status_labels:
             self.status_labels[msg_id].set_status(status)
-        elif target_of_msg and self.active_peer_id == target_of_msg:
+        elif target_of_msg and self.active_peer_id == target_of_msg and msg_id in self.bubble_by_msg_id:
             self._render_chat_history(target_of_msg, keep_loaded=True)
 
     # ------------------------------------------------------------------
@@ -208,13 +226,30 @@ class NetEventsMixin:
             if sender_id not in existing["members"]:
                 userdata.log(f"[SECURITY] Invitation to group {gid} from a non-member ({sender_id!r}) rejected.")
                 return
+            if existing.get("group_type") == "fixed":
+                if sender_id == existing.get("admin_id") and sender_id != self.net.my_id:
+                    self._sync_fixed_members_from_admin(gid, members, packet)
+                return
             self._merge_group_members(gid, sender_id, members, explicit=True)
             return
         name = packet.get("group_name") or "Group"
+        group_type = "fixed" if packet.get("group_type") == "fixed" else "temporary"
+        admin_id = packet.get("admin_id") or (sender_id if group_type == "fixed" else "")
+        settings = sanitize_group_settings(packet.get("settings"))
+        hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+        hb_sig = packet.get("admin_hb_sig") or ""
         if configreader.group_invite_mode == "auto":
-            self._join_group(gid, name, members, sender_id)
+            self._join_group(
+                gid, name, members, sender_id,
+                group_type=group_type, admin_id=admin_id, settings=settings,
+                admin_hb_ts=hb_ts, admin_hb_sig=hb_sig,
+            )
             return
-        self._queue_invite({"gid": gid, "name": name, "members": list(members), "sender_id": sender_id})
+        self._queue_invite({
+            "gid": gid, "name": name, "members": list(members), "sender_id": sender_id,
+            "group_type": group_type, "admin_id": admin_id, "settings": settings,
+            "admin_hb_ts": hb_ts, "admin_hb_sig": hb_sig,
+        })
 
     def _queue_invite(self, invite: dict):
         """Popup Accept/Decline di dalam jendela. Beberapa undangan bisa datang sementara satu popup
@@ -245,22 +280,88 @@ class NetEventsMixin:
                     [("Accept", "accept", False), ("Decline", "decline", False)],
                 ).exec()
                 if choice == "accept":
-                    self._join_group(inv["gid"], inv["name"], inv["members"], inv["sender_id"])
+                    self._join_group(
+                        inv["gid"], inv["name"], inv["members"], inv["sender_id"],
+                        group_type=inv.get("group_type", "temporary"),
+                        admin_id=inv.get("admin_id", ""),
+                        settings=inv.get("settings"),
+                        admin_hb_ts=inv.get("admin_hb_ts", 0.0),
+                        admin_hb_sig=inv.get("admin_hb_sig", ""),
+                    )
                 else:
                     # Menolak = memberi tahu yang lain bahwa kita tidak di grup itu.
                     self.net.send_leave_group(inv["gid"], inv["members"])
         finally:
             self._invite_dialog_open = False
 
-    def _join_group(self, gid: str, name: str, members: list, sender_id: str):
+    def _join_group(self, gid: str, name: str, members: list, sender_id: str,
+                    group_type: str = "temporary", admin_id: str = "", settings: dict = None,
+                    admin_hb_ts: float = 0.0, admin_hb_sig: str = ""):
         members = list(dict.fromkeys(members))[:MAX_GROUP_MEMBERS]
         if self.net.my_id not in members:
             members.append(self.net.my_id)
-        self.active_groups[gid] = {"name": name, "members": members, "absent": set(), "left": set()}
+        is_fixed = group_type == "fixed"
+        hb_ts = float(admin_hb_ts or 0.0)
+        hb_sig = str(admin_hb_sig or "")
+        if is_fixed and admin_id and hb_ts and hb_sig:
+            if not self.net.groups.verify_heartbeat(gid, admin_id, hb_ts, hb_sig):
+                hb_ts, hb_sig = 0.0, ""
+        self.active_groups[gid] = {
+            "name": name,
+            "members": members,
+            "absent": set(),
+            "left": set(),
+            "group_type": "fixed" if is_fixed else "temporary",
+            "admin_id": admin_id if is_fixed else "",
+            "settings": sanitize_group_settings(settings),
+            "admin_hb_ts": hb_ts if hb_ts else (time.time() if is_fixed else 0.0),
+            "admin_hb_sig": hb_sig,
+            "created_at": time.time(),
+        }
+        if is_fixed:
+            self._save_fixed_groups()
         self._append_message(gid, "System", "text",
                              f"{self._peer_name(sender_id)} added you to the group.", is_me=False)
         self._refresh_peer_list()
         self.net.check_groups_now(gid)
+
+    def _delete_group_local(self, gid: str):
+        info = self.active_groups.pop(gid, None)
+        if info is None:
+            return
+        if info.get("group_type") == "fixed":
+            self._save_fixed_groups()
+        self.history.delete(gid)
+        if self.active_peer_id == gid:
+            self.active_peer_id = None
+            self._clear_chat_display()
+            self.chat_header.hide()
+        self._refresh_peer_list(immediate=True)
+
+    def _sync_fixed_members_from_admin(self, gid: str, incoming: list, packet: dict):
+        info = self.active_groups.get(gid)
+        if not info or info.get("group_type") != "fixed":
+            return
+        if packet.get("not_in_group") or (incoming and self.net.my_id not in incoming):
+            self._delete_group_local(gid)
+            return
+        if not incoming:
+            return
+        clean = list(dict.fromkeys(incoming))[:MAX_GROUP_MEMBERS]
+        if clean != info["members"]:
+            old_set = set(info["members"])
+            new_set = set(clean)
+            info["members"] = clean
+            info["absent"] = info.get("absent", set()) & new_set
+            for pid in (old_set - new_set):
+                info["left"].add(pid)
+            for pid in (new_set - old_set):
+                info["left"].discard(pid)
+            self._refresh_peer_list()
+            self._refresh_group_header(gid)
+        if isinstance(packet.get("settings"), dict):
+            info["settings"] = sanitize_group_settings(packet.get("settings"))
+        self._save_fixed_groups()
 
     def _group_member(self, gid, peer_id):
         """Info grup kalau gid dikenal dan peer_id anggotanya, kalau tidak None."""
@@ -306,8 +407,47 @@ class NetEventsMixin:
         self.net.check_groups_now(gid)
 
     def _handle_group_members(self, packet):
-        self._merge_group_members(packet.get("group_id"), packet.get("id"),
-                                  packet.get("members_ids") or [], bool(packet.get("explicit")))
+        gid = packet.get("group_id")
+        sender_id = packet.get("id")
+        incoming = packet.get("members_ids") or []
+        info = self.active_groups.get(gid)
+        if info is not None and info.get("group_type") == "fixed":
+            admin_id = info.get("admin_id", "")
+            hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+            hb_sig = str(packet.get("admin_hb_sig") or "")
+            if admin_id and hb_ts > float(info.get("admin_hb_ts") or 0.0) and hb_sig:
+                info["admin_hb_ts"] = hb_ts
+                info["admin_hb_sig"] = hb_sig
+                self._save_fixed_groups()
+            if sender_id == admin_id and admin_id != self.net.my_id:
+                self._sync_fixed_members_from_admin(gid, incoming, packet)
+            return
+        self._merge_group_members(gid, sender_id, incoming, bool(packet.get("explicit")))
+
+    def _handle_group_kick(self, packet):
+        gid = packet.get("group_id")
+        sender_id = packet.get("id")
+        kicked_id = packet.get("kicked_id")
+        info = self.active_groups.get(gid)
+        if not info or info.get("group_type") != "fixed":
+            return
+        if sender_id == info.get("admin_id") and kicked_id == self.net.my_id:
+            self._delete_group_local(gid)
+
+    def _handle_group_invite_request(self, packet):
+        gid = packet.get("group_id")
+        sender_id = packet.get("id")
+        new_ids = packet.get("new_member_ids") or []
+        info = self.active_groups.get(gid)
+        if not info or info.get("group_type") != "fixed":
+            return
+        if info.get("admin_id") != self.net.my_id:
+            return
+        if sender_id not in info.get("members", []):
+            return
+        if not (info.get("settings") or {}).get("allow_members_invite", True):
+            return
+        self._add_people(gid, new_ids)
 
     def _handle_group_presence(self, packet):
         gid, pid = packet.get("group_id"), packet.get("id")
@@ -366,26 +506,31 @@ class NetEventsMixin:
         info["absent"].discard(leaver_id)
         info["left"].add(leaver_id)
         leaver_name = self._peer_name(leaver_id)
+        if info.get("group_type") == "fixed":
+            self._save_fixed_groups()
         self._append_message(gid, "System", "text", f"{leaver_name} has left the group.", is_me=False)
         self._refresh_peer_list()
         self._refresh_group_header(gid)
 
     def _handle_network_lost(self):
-        """IP lokal hilang atau berubah (kabel dicabut, Wi-Fi putus, ganti jaringan). Anggota lain
-        sudah menganggap kita keluar, jadi semua grup (dan riwayatnya) dihapus dari PC ini."""
+        """IP lokal hilang atau berubah: hanya grup sementara yang dihapus; Fixed Group tetap disimpan."""
         if not self.active_groups:
             return
-        for gid in list(self.active_groups):
+        temp_ids = [gid for gid, info in self.active_groups.items() if info.get("group_type") != "fixed"]
+        for gid in temp_ids:
+            self.active_groups.pop(gid, None)
             self.history.delete(gid)
-        self.active_groups.clear()
-        if self.active_peer_id and self.active_peer_id.startswith("GROUP-"):
+        for info in self.active_groups.values():
+            info["absent"] = {m for m in (info.get("members") or ()) if m != self.net.my_id}
+        if self.active_peer_id and self.active_peer_id in temp_ids:
             self.active_peer_id = None
             self._clear_chat_display()
             self.chat_header.hide()
         self._refresh_peer_list(immediate=True)
-        self._show_error("Groups removed",
-                         "The network connection was lost or changed, so all group chats were removed "
-                         "from this PC. Other members now see you as offline.")
+        if temp_ids:
+            self._show_error("Temporary groups removed",
+                             "The network connection was lost or changed, so temporary group chats were "
+                             "removed from this PC. Fixed groups remain saved.")
 
     def _handle_security_event(self, kind, peer_id, username):
         """Kunci identitas peer yang sudah dikenal berubah (kind == "key_changed").

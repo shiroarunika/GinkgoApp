@@ -34,7 +34,6 @@ is encrypted between peers.
   Broadcast sends to all online peers or to a selection of your own.
 - **Reply to messages**, **typing indicator**, and **delivery status** (pending, delivered, failed).
 - **Emoji picker** and messages up to 32 KB.
-- **Urgent Ping:** an attention-grabbing pop-up on the other person's screen.
 - **Voice notes:** record and play back inside the chat (WAV 16 kHz mono, up to 5 minutes), with input and output device selection.
 - Delete a message from your local history (this does not recall it from the recipient).
 - Group invites can be set to **ask for your approval (Accept / Decline)** first.
@@ -69,6 +68,8 @@ is encrypted between peers.
 - Storage management page, image cache, and a changeable destination folder for received files.
 - **Dark and light themes** with a color editor.
 - **Windows notifications (toast)** configurable per contact (toast, sound, taskbar flash).
+- **Voice calls** (one to one): a phone button in the header of a private chat. Audio is encrypted per packet (ChaCha20-Poly1305, fresh X25519 keys for every call, so recorded calls cannot be opened later) and sent over UDP. Before a call connects, both apps run a **1-second network check** (50 test packets each way): if there is too much packet loss (more than 5%), too much jitter (more than 30 ms) or a packet that fails authentication, the call is cancelled on both sides with a warning. Buttons use `assets/icons/phone.png` and `assets/icons/close_phone.png` (a text fallback is used if they are missing).
+- **Notification sound**: a global on/off switch and a choice between the Windows default sound and your own imported sounds (wav, mp3, m4a, aac, wma, ogg, opus; up to 5 MB and 5 seconds, a sound of up to 7 seconds is cut to 5). Imported sounds are copied unencrypted into the app data folder (`notification_sounds`).
 - Tray icon, start at login, single running instance, and restart from inside the app.
 - **Logs** and crash logs that never contain message text, passwords, or keys. They can be exported from Settings.
 

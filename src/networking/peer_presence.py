@@ -24,11 +24,16 @@ def is_idle_new_entry(info: dict) -> bool:
 
 
 def ip_change_locked(existing: dict, ip: str,
-                     renotify_cooldown: float = KEY_CONFLICT_RENOTIFY) -> AdmitResult:
+                     renotify_cooldown: float = KEY_CONFLICT_RENOTIFY,
+                     invited: bool = False) -> AdmitResult:
     """Catat IP baru sebagai `_pending_ip`. Pemanggil memegang lock."""
     now = time.monotonic()
     previous = existing.get("_pending_ip")
     existing["_pending_ip"] = ip
+    if invited:
+        existing["_pending_invite_ip"] = ip
+    else:
+        existing.pop("_pending_invite_ip", None)
     notify = False
     if previous is None:
         existing["_pending_ip_notified"] = now
@@ -143,7 +148,7 @@ class PeerPresenceManager:
             changed = True
         return changed
 
-    def mark_seen_locked(self, peer_id, username, ip, pp_ver=None, extra=None):
+    def mark_seen_locked(self, peer_id, username, ip, pp_ver=None, extra=None, invited: bool = False):
         """Perbarui entri peer saat terlihat online. Pemanggil memegang lock."""
         existing = self._peers.get(peer_id)
         is_new = existing is None
@@ -168,7 +173,11 @@ class PeerPresenceManager:
                 info[key] = value
                 changed = True
         pending = self._invited_pending.pop(peer_id, None)
-        if pending:
+        if invited and ip:
+            if info.get("invite_ip") != ip:
+                info["invite_ip"] = ip
+                changed = True
+        elif pending:
             info["invite_ip"] = pending
         if self.observe_ip_locked(info):
             changed = True
@@ -233,6 +242,8 @@ class PeerPresenceManager:
             info["ip_state"] = IP_VERIFIED
             info.pop("_pending_ip", None)
             info.pop("_pending_ip_notified", None)
+            if info.pop("_pending_invite_ip", None) == ip:
+                info["invite_ip"] = ip
             self.observe_ip_locked(info)
             self.expire_ip_holders_locked(peer_id, ip)
             return True
@@ -281,3 +292,18 @@ class PeerPresenceManager:
             while len(self._auto_removed) > MAX_REMEMBERED_REMOVALS:
                 del self._auto_removed[next(iter(self._auto_removed))]
         return True
+
+    def purge_stale(self, max_age_seconds: float) -> list:
+        """Hapus peer non-blocked yang `last_seen`-nya lebih tua dari `max_age_seconds`.
+        Peer yang diblokir tetap dipertahankan di daftar blocked."""
+        cutoff = time.time() - max_age_seconds
+        removed = []
+        with self._lock:
+            for pid, info in list(self._peers.items()):
+                if info.get("blocked"):
+                    continue
+                last_seen = info.get("last_seen")
+                if isinstance(last_seen, (int, float)) and last_seen > 0 and last_seen < cutoff:
+                    del self._peers[pid]
+                    removed.append(pid)
+        return removed

@@ -18,7 +18,13 @@ PP_SERVE_COOLDOWN = 30.0
 PP_SERVE_WORKERS = 4
 PP_PUSH_WORKERS = 8
 MAX_CONCURRENT_RECEIVES = 16
-OFFER_TTL = 3600.0
+# Batas waktu tawaran file: pengirim menunggu jawaban sebanyak ini (Settings > Data) dan menyebutkannya
+# di paketnya; penerima mengikutinya. 3600 detik (1 jam) adalah batas atas.
+MIN_APPROVAL_TIMEOUT = 5
+MAX_APPROVAL_TIMEOUT = 3600
+# Umur tawaran di sisi penerima: harus lebih lama dari batas atas di atas, kalau tidak tawaran
+# yang masih sah bisa terbuang sebelum penerima sempat menjawab.
+OFFER_TTL = float(MAX_APPROVAL_TIMEOUT + 60)
 TRANSFER_TTL = 600.0
 MAX_OFFERS_PER_SENDER = 20
 MAX_OFFERS_TOTAL = 200
@@ -118,6 +124,15 @@ def remove_stale_profile_files(sender_id: str, keep_path: str):
 
 def reply_ip(ip: str, payload: dict, peer_id=None):
     run_async(_send_framed_tcp, ip, MESSAGE_PORT, payload, 5.0, peer_id)
+
+
+def clamp_approval_timeout(value, default=None):
+    """Batas waktu tawaran (detik) yang aman dari `value`; `default` bila bukan angka yang masuk akal."""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_APPROVAL_TIMEOUT, min(MAX_APPROVAL_TIMEOUT, seconds))
 
 
 def get_file_sealer(target_ip: str, peer_id=None):

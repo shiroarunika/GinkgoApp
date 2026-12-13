@@ -12,12 +12,15 @@ import os
 import threading
 import time
 
+from .calls import CallService
 from .context import CALLBACK_NAMES, Callbacks, NodeContext
 from .discovery import DiscoveryService
 from .file_transfer import FileTransferService
 from .groups import GroupService
 from .messaging import MessageService
 from .peers import PeerRegistry
+from .polls import PollService
+from .reactions import ReactionService
 from .presence import PresenceService
 from .cipher import SecureChannel
 from .shared import (INVITE_FP_SOURCE, NET_WATCH_INTERVAL, PEERS_FILE, set_channel,
@@ -61,6 +64,9 @@ class LANMessenger:
         self.messaging = MessageService(self.ctx, self.registry)
         self.presence = PresenceService(self.ctx, self.registry)  # mode darurat: online = IP membalas
         self.groups = GroupService(self.ctx, self.registry, self.messaging)
+        self.polls = PollService(self.ctx, self.messaging)
+        self.reactions = ReactionService(self.ctx, self.messaging)
+        self.calls = CallService(self.ctx, self.registry)         # telepon suara (networking/calls.py)
         self._net_state = None            # IP terakhir yang teramati; None = jaringan mati
         self._net_lock = threading.Lock()
         self._net_changed_at = 0.0        # waktu (epoch) jaringan KITA terakhir putus / kembali / ganti
@@ -72,6 +78,12 @@ class LANMessenger:
         for msg_type, handler in self.presence.message_handlers().items():
             self.messaging.register_handler(msg_type, handler)
         for msg_type, handler in self.groups.message_handlers().items():
+            self.messaging.register_handler(msg_type, handler)
+        for msg_type, handler in self.reactions.message_handlers().items():
+            self.messaging.register_handler(msg_type, handler)
+        for msg_type, handler in self.polls.message_handlers().items():
+            self.messaging.register_handler(msg_type, handler)
+        for msg_type, handler in self.calls.message_handlers().items():
             self.messaging.register_handler(msg_type, handler)
 
 
@@ -152,6 +164,10 @@ class LANMessenger:
 
     def stop(self):
         try:
+            self.calls.stop()               # panggilan yang berjalan diakhiri dan lawan diberi tahu, sebelum jaringan mati
+        except Exception as e:
+            userdata.log_exception("ending the call failed", e, "WARN")
+        try:
             self.discovery.say_goodbye()   # HARUS sebelum ctx.shutdown(): socket kirim masih hidup
         except Exception as e:
             userdata.log_exception("say_goodbye failed", e, "WARN")
@@ -160,6 +176,21 @@ class LANMessenger:
         self.groups.stop()
         self.files.stop()
         self.registry.flush()    # tulis perubahan yang masih menunggu debounce
+
+    # ------------------------------------------------------------------
+    # Telepon suara (lihat networking/calls.py)
+    def start_call(self, peer_id):
+        """-> (call_id, "") atau (None, alasan)."""
+        return self.calls.start_call(peer_id)
+
+    def accept_call(self, call_id):
+        return self.calls.accept_call(call_id)
+
+    def reject_call(self, call_id):
+        self.calls.reject_call(call_id)
+
+    def hang_up_call(self, call_id=None):
+        self.calls.hang_up(call_id)
 
     def announce(self):
         """Umumkan hello (detik 0, 1, 3). Dipakai sesudah ganti nama/foto atau IP berubah."""
@@ -387,6 +418,10 @@ class LANMessenger:
             elif self.registry.remove_idle(peer_id, require_offline=False):
                 self.files.forget_peer(peer_id)
                 removed.append(peer_id)
+        if configreader.get_remove_stale_peers_30d():
+            for peer_id in self.registry.purge_stale(30):
+                self.files.forget_peer(peer_id)
+                removed.append(peer_id)
         return removed
 
     def _engage_ips(self, ips):
@@ -457,17 +492,28 @@ class LANMessenger:
     def send_typing(self, peer_id, active):
         return self.messaging.send_typing(peer_id, active)
 
-    def send_urgent_ping(self, peer_id):
-        self.mark_engaged([peer_id])
-        return self.messaging.send_urgent_ping(peer_id)
-
-    def send_group_invite(self, group_id, group_name, members_ids, target_ids=None):
+    def send_group_invite(self, group_id, group_name, members_ids, target_ids=None, **kwargs):
         self.mark_engaged(members_ids if target_ids is None else target_ids)
-        return self.messaging.send_group_invite(group_id, group_name, members_ids, target_ids)
+        return self.messaging.send_group_invite(group_id, group_name, members_ids, target_ids, **kwargs)
 
-    def send_group_update(self, group_id, members_ids, target_ids):
+    def send_group_update(self, group_id, members_ids, target_ids, **kwargs):
         """Beri tahu anggota yang sudah ada bahwa daftar anggota bertambah."""
-        return self.groups.send_update(group_id, members_ids, target_ids)
+        return self.groups.send_update(group_id, members_ids, target_ids, **kwargs)
+
+    def send_reaction(self, target_ids, data):
+        return self.reactions.send(target_ids, data)
+
+    def send_group_poll(self, group_id, target_ids, action, data):
+        return self.polls.send(group_id, target_ids, action, data)
+
+    def send_group_kick(self, group_id, target_id, kicked_id):
+        return self.messaging.send_group_kick(group_id, target_id, kicked_id)
+
+    def send_group_invite_request(self, group_id, admin_id, new_member_ids):
+        return self.messaging.send_group_invite_request(group_id, admin_id, new_member_ids)
+
+    def sign_group_heartbeat(self, group_id, ts=None):
+        return self.groups.sign_heartbeat(group_id, ts)
 
     def check_groups_now(self, group_id=None):
         """Jalankan pemeriksaan keanggotaan grup sekarang (satu grup, atau semua)."""

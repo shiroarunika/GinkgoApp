@@ -88,16 +88,44 @@ class AttachmentMixin:
             return
         self._stage_images([path])
 
+    def _check_group_file_allowed(self, target_id: str, filepath: str = None) -> bool:
+        if classify_target(target_id) != "group":
+            return True
+        settings = (self.active_groups.get(target_id) or {}).get("settings") or {}
+        if not settings.get("allow_file_sharing", True):
+            QMessageBox.information(
+                self, "File sharing disabled",
+                "File sharing is disabled in this group.",
+            )
+            return False
+        max_mb = settings.get("max_file_size_mb")
+        if filepath and max_mb is not None:
+            try:
+                size_mb = os.path.getsize(filepath) / (1024 * 1024)
+                if size_mb > float(max_mb):
+                    QMessageBox.warning(
+                        self, "File too large",
+                        f"This file exceeds the group limit of {max_mb} MB.",
+                    )
+                    return False
+            except OSError:
+                pass
+        return True
+
     def _stage_images(self, paths):
         """Tambahkan gambar ke pratinjau di chat aktif. Belum dikirim: dikirim lewat tombol kirim
         atau Enter, bersama caption (teks di kotak ketik) bila ada."""
         target_id = self.active_peer_id
         if not target_id:
             return
+        if not self._check_group_file_allowed(target_id):
+            return
         staged = self._staged_images.setdefault(target_id, [])
         for path in paths:
             path = os.path.abspath(path)
             if path in staged or not os.path.isfile(path):
+                continue
+            if not self._check_group_file_allowed(target_id, path):
                 continue
             if len(staged) >= MAX_STAGED_IMAGES:
                 QMessageBox.information(self, "Too many images",
@@ -233,6 +261,7 @@ class AttachmentMixin:
     def _set_folder_mode(self, on: bool):
         self._folder_mode = on
         self.btn_folder.setVisible(on)
+        self.btn_poll.setVisible(on and self._poll_group(self.active_peer_id) is not None)
         self.btn_emoji.setVisible(not on)
         self.btn_attach.setToolTip("Choose a file" if on else "Send a file")
         # Saat mode pilih: tombol file berubah jadi ikon dokumen (supportfile/send_document.png).
@@ -281,6 +310,8 @@ class AttachmentMixin:
     def _send_non_image_file(self, kind: str, filepath: str, target_id: str = None,
                              is_voicenote: bool = False):
         target_id = target_id or self.active_peer_id
+        if kind == "group" and not self._check_group_file_allowed(target_id, filepath):
+            return
         try:
             size = os.path.getsize(filepath)
         except OSError:
@@ -318,6 +349,8 @@ class AttachmentMixin:
         Penerima SELALU diminta persetujuan (Accept / Save as / Reject)."""
         target_id = target_id or self.active_peer_id
         if not target_id:
+            return
+        if not self._check_group_file_allowed(target_id):
             return
         folder = os.path.abspath(folder)
         scan = scan_folder(folder)

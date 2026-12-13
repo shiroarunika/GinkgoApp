@@ -219,6 +219,22 @@ def ensure_microphone_permission(context: QObject, on_granted, on_denied) -> Non
     app.requestPermission(perm, context, _on_result)
 
 
+def apply_mic_volume(pcm: bytes, volume_percent: int) -> bytes:
+    """Skala PCM 16-bit mono signed (0..200%). 100% = tanpa perubahan."""
+    if not pcm or volume_percent == 100:
+        return pcm
+    factor = max(0, min(200, int(volume_percent))) / 100.0
+    if factor == 0.0:
+        return b"\x00" * (len(pcm) - (len(pcm) % 2))
+    samples = array("h")
+    usable = len(pcm) - (len(pcm) % 2)
+    samples.frombytes(pcm[:usable])
+    for i, s in enumerate(samples):
+        v = int(s * factor)
+        samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    return samples.tobytes()
+
+
 class VoiceRecorder(QObject):
     tick = Signal(int)            # durasi rekaman sejauh ini (ms)
     limit_reached = Signal()      # sudah mencapai VOICE_MAX_SECONDS (pemanggil memanggil finish())
@@ -277,7 +293,8 @@ class VoiceRecorder(QObject):
         if self._io is not None and self._conv is not None:
             raw = bytes(self._io.readAll().data())
             self._raw_bytes += len(raw)
-            self._pcm += self._conv.feed(raw)
+            pcm = self._conv.feed(raw)
+            self._pcm += apply_mic_volume(pcm, configreader.get_mic_volume())
 
     def _elapsed_ms(self) -> int:
         return len(self._pcm) // BYTES_PER_MS
@@ -416,7 +433,8 @@ class VoicePlayer(QObject):
         self._base_ms = from_ms
         offset = (from_ms * BYTES_PER_MS) & ~1
         self._buf = QBuffer(self)
-        self._buf.setData(QByteArray(self._pcm))
+        scaled = apply_mic_volume(self._pcm, configreader.get_speaker_volume())
+        self._buf.setData(QByteArray(scaled))
         self._buf.open(QIODevice.OpenModeFlag.ReadOnly)
         self._buf.seek(offset)
         self._sink = QAudioSink(device, voice_format(), self)

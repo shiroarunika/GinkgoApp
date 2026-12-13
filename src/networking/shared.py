@@ -255,9 +255,11 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def run_async(target, *args) -> threading.Thread:
-    """Jalankan target di thread daemon terpisah (untuk kerja singkat/sekali jalan)."""
-    thread = threading.Thread(target=target, args=args, daemon=True)
+def run_async(target, *args, **kwargs) -> threading.Thread:
+    """Jalankan target di thread daemon terpisah (untuk kerja singkat/sekali jalan).
+    Argumen kata kunci ikut diteruskan: pengiriman file/folder ke grup dan broadcast memakainya
+    (peer_id, is_group, group_id, ...)."""
+    thread = threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True)
     thread.start()
     return thread
 
@@ -388,6 +390,11 @@ def allow_ip_roaming() -> bool:
     """True = paket yang tanda tangan (discovery) atau enkripsinya (pesan) sah juga diterima dari IP
     yang berbeda, dan IP peer diperbarui. Sumber: [security] allow_ip_roaming (dibaca tiap dipakai)."""
     return configreader.get_allow_ip_roaming()
+
+
+def udp_broadcast_enabled() -> bool:
+    """True = kirim pengumuman UDP broadcast; False = hanya unicast / invite token."""
+    return configreader.get_udp_broadcast_enabled()
 
 
 def canonical_discovery(fields: dict) -> bytes:
