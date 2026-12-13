@@ -1,4 +1,5 @@
 """Shared layout primitives, custom combos, background worker, and restart helper for Settings."""
+import ctypes
 import os
 import subprocess
 import sys
@@ -22,27 +23,79 @@ SOUND_ROLE_CUSTOM = Qt.ItemDataRole.UserRole + 1
 SOUND_DELETE_ZONE = 30
 
 
+def _windows_module_path() -> str:
+    """Return the full path of the running Windows executable via Win32 API."""
+    if os.name != "nt":
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf))
+        if 0 < length < len(buf):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def _build_restart_command() -> tuple[list[str], str]:
+    """Return (command, cwd) for relaunching both dev scripts and packaged .exe builds."""
+    extra_args = [arg for arg in sys.argv[1:] if arg != "--restarted"]
+    onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
+    exe_name = os.path.basename(sys.executable or "").lower()
+    argv0 = sys.argv[0] if sys.argv else ""
+    is_packaged = (
+        bool(getattr(sys, "frozen", False))
+        or ("__compiled__" in globals())
+        or bool(onefile_bin)
+        or (argv0.lower().endswith(".exe") and exe_name not in ("python.exe", "pythonw.exe"))
+    )
+
+    if is_packaged:
+        candidates = [
+            onefile_bin,
+            os.path.abspath(argv0) if argv0 else "",
+            sys.executable,
+            _windows_module_path(),
+        ]
+        exe_path = ""
+        for cand in candidates:
+            if cand and cand.lower().endswith(".exe") and os.path.isfile(cand):
+                exe_path = os.path.abspath(cand)
+                break
+        if not exe_path:
+            exe_path = os.path.abspath(onefile_bin or sys.executable or argv0)
+        cwd = os.path.dirname(exe_path) or os.getcwd()
+        return [exe_path] + extra_args + ["--restarted"], cwd
+
+    script = os.path.abspath(argv0) if argv0 else ""
+    cmd = [sys.executable]
+    if script:
+        cmd.append(script)
+    cmd.extend(extra_args)
+    cmd.append("--restarted")
+    return cmd, os.getcwd()
+
+
 def restart_application() -> bool:
     """Launch a fresh instance of the app and close all current windows."""
-    if getattr(sys, "frozen", False):
-        command = [sys.executable] + sys.argv[1:]
-    else:
-        command = [sys.executable] + sys.argv
-    command.append("--restarted")
+    command, cwd = _build_restart_command()
+    env = os.environ.copy()
+    env.pop("QT_SCALE_FACTOR", None)
+    env.pop("NUITKA_ONEFILE_PARENT", None)
 
-    kwargs = {}
+    kwargs = {"cwd": cwd, "env": env, "close_fds": True}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
 
     try:
-        subprocess.Popen(command, cwd=os.getcwd(), **kwargs)
+        subprocess.Popen(command, **kwargs)
     except OSError as exc:
         QMessageBox.critical(
             None,
             "Error",
-            f"Failed to restart the application:\n{exc}\n\nPlease close and reopen it manually.",
+            f"Failed to restart the application ({command[0]}):\n{exc}\n\nPlease close and reopen it manually.",
         )
         return False
 
