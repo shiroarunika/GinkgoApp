@@ -826,3 +826,27 @@ def set_zoom_level(percent: int):
         config.add_section('appearance')
     config.set('appearance', 'zoom_level', str(val))
     save_config()
+
+
+# --- QUICK REPLY ---
+QUICK_REPLY_MODES = ("off", "always", "urgent", "toast")
+
+
+def get_quick_reply_mode() -> str:
+    try:
+        mode = config.get('quick_reply', 'mode').strip().lower()
+    except Exception:
+        return "off"
+    return mode if mode in QUICK_REPLY_MODES else "off"
+
+
+def set_quick_reply_mode(mode: str):
+    if mode not in QUICK_REPLY_MODES:
+        raise ValueError(f"invalid quick reply mode: {mode!r}")
+    if not config.has_section('quick_reply'):
+        config.add_section('quick_reply')
+    config.set('quick_reply', 'mode', mode)
+    save_config()
+
+
+quick_reply_mode = get_quick_reply_mode()

@@ -10,6 +10,7 @@ from appearance import theme
 from networking.shared import require_signed_discovery
 
 from ..helpers import RISKY_EXTENSIONS, classify_target, safe_message_box
+from ..security_dialog import SecurityDialog
 from ..bubble import ChatBubble, MIN_BUBBLE_WIDTH
 from ..datechip import DateChip, day_label, day_of
 from ..constants import BUBBLE_MAX_WIDTH_RATIO, GROUP_GAP_SECONDS, MULTI_TARGET_KINDS
@@ -30,6 +31,8 @@ class ChatViewMixin:
     def _open_chat_with(self, target_id: str, is_group: bool = False, is_broadcast: bool = False):
         self._typing_stop()          # beri tahu chat sebelumnya bahwa kita berhenti mengetik
         self._set_folder_mode(False)  # tombol folder kembali jadi tombol emoji
+        from .. import quick_reply
+        quick_reply.close_quick_reply(target_id)
         self.active_peer_id = target_id
         self._sync_polls(target_id)
         self._sync_active_sidebar_row()
@@ -81,6 +84,7 @@ class ChatViewMixin:
             self.btn_add_person.setVisible(False)
         self.btn_call.setVisible(kind == "private")
         self._refresh_call_button()
+        self._refresh_verify_button()
         self.chat_header_profile.set_clickable(kind in ("group", "private"))
 
         if target_id in self.unread_peers:
@@ -112,25 +116,17 @@ class ChatViewMixin:
         if self.active_peer_id != peer_id or not self._is_rejected_unverified(peer_id):
             return
         name = self._peer_name(peer_id)
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
+        dialog = SecurityDialog(
+            self.window(), "Peer not verified",
             f"\"{name}\" has no identity key, so it is not verified.\n\n"
             "While \"Require Signed Discovery\" is on, everything from this peer is rejected. "
-            "Messages and files are only exchanged encrypted and signed, so you cannot chat with it."
-        )
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
+            "Messages and files are only exchanged encrypted and signed, so you cannot chat with it.")
         self._unverified_dialog_busy = True
         try:
-            box.exec()
+            answer = dialog.exec()
         finally:
             self._unverified_dialog_busy = False
-        if box.clickedButton() is btn_block:
+        if answer == "block":
             self.net.block_peer(peer_id)
             self._refresh_peer_list()
             self._update_private_header_status(peer_id)
@@ -156,6 +152,8 @@ class ChatViewMixin:
     def _update_private_header_status(self, peer_id: str):
         """Segarkan status Online/Offline di header SEKARANG juga kalau chat dengan
         peer ini sedang terbuka (tanpa perlu membuka ulang chat)."""
+        if self.active_peer_id == peer_id:
+            self._refresh_verify_button()
         if self.active_peer_id != peer_id or classify_target(peer_id) != "private":
             return
         peer_info = self.net.get_peers().get(peer_id)
@@ -172,6 +170,8 @@ class ChatViewMixin:
         """Dipanggil timer: segarkan header saat status "Checking…" mulai/selesai.
         Tidak ada callback dari presence untuk ini, jadi cukup tanya (murah: satu lock)."""
         peer_id = self.active_peer_id
+        # Keputusan bisa juga diambil dari halaman Security, tanpa callback ke sini.
+        self._refresh_verify_button()
         if not peer_id or classify_target(peer_id) != "private":
             self._header_checking = False
             return
@@ -191,6 +191,7 @@ class ChatViewMixin:
         self.chat_header_status.setText("")
         self.btn_add_person.hide()
         self.btn_call.hide()
+        self._refresh_verify_button()
         self.chat_header.hide()
         self.attachment_strip.set_paths([], animate=False)
         self.text_input.setPlaceholderText("Message...")

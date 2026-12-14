@@ -16,6 +16,7 @@ from .. import peer_prefs
 from ..constants import MULTI_TARGET_KINDS
 from ..dialogs import ChoiceDialog
 from ..helpers import classify_target, is_image_file, safe_message_box
+from ..security_dialog import SecurityDialog
 from data import userdata as userdata
 
 
@@ -84,8 +85,8 @@ class NetEventsMixin:
     def _on_peer_status_changed_threadsafe(self, peer_id, status):
         self.signals.peer_found.emit(peer_id, {"status": status})
 
-    def _on_message_threadsafe(self, sender_id, text, msg_id=None, reply_to=None):
-        self.signals.message_received.emit(sender_id, text, msg_id or "", reply_to)
+    def _on_message_threadsafe(self, sender_id, text, msg_id=None, reply_to=None, urgent=False):
+        self.signals.message_received.emit(sender_id, text, msg_id or "", reply_to, bool(urgent))
 
     def _on_file_received_threadsafe(self, sender_id, filepath):
         self.signals.file_received.emit(sender_id, filepath)
@@ -158,13 +159,13 @@ class NetEventsMixin:
         self._update_private_header_status(peer_id)
         self._queue_idle_removal(peer_id)   # peer baru tanpa interaksi dihapus (lihat mixins/cleanup.py)
 
-    def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None):
+    def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None, urgent=False):
         sender_name = self._peer_name(sender_id)
         if sender_id in self._typing_in:
             self._handle_typing(sender_id, False)   # pesannya sudah datang: bubble "Typing" hilang
         self._append_message(sender_id, sender_name, "text", text, is_me=False,
                              msg_id=msg_id or None, reply_to=self._localize_reply_to(reply_to))
-        self._notify_new_message(sender_id, sender_name, text)
+        self._notify_new_message(sender_id, sender_name, text, urgent=bool(urgent))
 
     def _handle_file_received(self, sender_id, filepath):
         sender_name = self._peer_name(sender_id)
@@ -183,6 +184,8 @@ class NetEventsMixin:
         if self.active_peer_id == sender_id:
             self.chat_header_avatar.setPixmap(self.profile.get_pixmap(sender_id))
             self._render_chat_history(sender_id, keep_loaded=True)
+        from .. import quick_reply
+        quick_reply.update_avatar_if_open(sender_id, self.profile.get_pixmap(sender_id, quick_reply.AVATAR_PX))
 
     def _handle_message_status_changed(self, msg_id, status):
         target_of_msg = None
@@ -551,12 +554,17 @@ class NetEventsMixin:
                 enabled=configreader.notification_enabled,
             )
             return
+        self._refresh_verify_button()     # tombol Verify muncul sebelum popup dijawab
+        self._queue_security_dialogs((kind, peer_id))
+
+    def _queue_security_dialogs(self, *entries):
+        """Tampilkan popup konfirmasi (kind, peer_id) satu per satu."""
         # Beberapa event bisa datang sementara satu dialog (modal) masih terbuka: antre,
         # jangan membuka dialog kedua. Atribut dibuat lazy karena ini mixin.
         queue = self.__dict__.setdefault("_key_dialog_queue", [])
-        entry = (kind, peer_id)
-        if entry not in queue:
-            queue.append(entry)
+        for entry in entries:
+            if entry not in queue:
+                queue.append(entry)
         if self.__dict__.get("_key_dialog_busy"):
             return
         self._key_dialog_busy = True
@@ -569,6 +577,30 @@ class NetEventsMixin:
                     self._ask_about_new_key(queued_peer)
         finally:
             self._key_dialog_busy = False
+            self._refresh_verify_button()
+
+    def _pending_security_entries(self, peer_id: str) -> list:
+        """Konfirmasi yang belum dijawab untuk peer ini (kunci dulu, lalu IP)."""
+        if not peer_id or classify_target(peer_id) != "private":
+            return []
+        info = self.net.get_key_info(peer_id)
+        if not info or info["blocked"]:
+            return []
+        return [(kind, peer_id) for kind, field in (("key_changed", "pending_fingerprint"),
+                                                    ("ip_changed", "pending_ip")) if info[field]]
+
+    def _refresh_verify_button(self):
+        """Tombol Verify di header hanya tampil selama ada kunci/IP baru yang belum diputuskan."""
+        button = getattr(self, "btn_verify_peer", None)
+        if button is not None:
+            button.setVisible(bool(self._pending_security_entries(self.active_peer_id)))
+
+    def _on_verify_peer_clicked(self):
+        """Buka ulang popup konfirmasi untuk peer yang chat-nya sedang terbuka."""
+        entries = self._pending_security_entries(self.active_peer_id)
+        if entries:
+            self._queue_security_dialogs(*entries)
+        self._refresh_verify_button()
 
     def _ask_about_new_key(self, peer_id: str):
         """Dialog 'kunci identitas berubah': Percayai / Blokir / Nanti."""
@@ -577,39 +609,27 @@ class NetEventsMixin:
             return   # sudah diputuskan / hilang selagi mengantre
         name = info["username"] or peer_id
         pending_fp = info["pending_fingerprint"]   # yang DITAMPILKAN = yang dipercaya (dicocokkan lagi di jaringan)
-        still_active = (
-            f"\n\nWARNING: {name} with the old key is STILL online right now, so this is most likely "
+        warning = (
+            f"{name} with the old key is STILL online right now, so this is most likely "
             "an impersonation, not a reinstall."
             if info["online"] else ""
         )
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
-            f"A device is using the ID \"{name}\" with an identity key that differs from the stored one.\n\n"
-            f"Old key (trusted):\n{info['fingerprint'] or '-'}\n\n"
-            f"New key (not trusted):\n{pending_fp}\n\n"
-            "This can happen if the app data was reset, but it can also mean that someone else "
-            "is impersonating this peer. Until it is trusted, packets with the new key are discarded."
-            f"{still_active}"
-        )
-        btn_trust = box.addButton("Trust new key", QMessageBox.ButtonRole.AcceptRole)
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
-        box.exec()
-        clicked = box.clickedButton()
+        answer = SecurityDialog(
+            self.window(), "Identity key changed",
+            f"A device is using the ID \"{name}\" with an identity key that differs from the stored one. "
+            "This can happen if the app data was reset, but it can also mean that someone else is "
+            "impersonating this peer. Until it is trusted, packets with the new key are discarded.",
+            old=("Old key (trusted)", info["fingerprint"]), new=("New key (not trusted)", pending_fp),
+            warning=warning, trust_text="Trust new key").exec()
 
-        if clicked is btn_trust:
+        if answer == "trust":
             if not self.net.trust_new_key(peer_id, pending_fp):
-                safe_message_box(
-                    self, QMessageBox.Icon.Information, "Key not trusted",
+                ChoiceDialog(
+                    self.window(), "Key not trusted",
                     "The pending key changed or disappeared after the dialog was opened, "
-                    "so nothing was trusted. You will be notified again if it is still pending."
-                )
-        elif clicked is btn_block:
+                    "so nothing was trusted. You will be notified again if it is still pending.",
+                    [("OK", True, False)]).exec()
+        elif answer == "block":
             self.net.block_peer(peer_id)
         # "Later" (atau dialog ditutup): tidak ada perubahan; diingatkan lagi kalau konflik berlanjut.
         self._refresh_peer_list()
@@ -622,39 +642,27 @@ class NetEventsMixin:
             return   # sudah diputuskan / hilang selagi mengantre
         name = info["username"] or peer_id
         new_ip = info["pending_ip"]
-        still_active = (
-            f"\n\nWARNING: {name} is still marked online at the old IP, so this may be a cloned "
+        warning = (
+            f"{name} is still marked online at the old IP, so this may be a cloned "
             "identity rather than the same device that moved."
             if info["online"] else ""
         )
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
-            f"The ID \"{name}\" is now announcing itself from a different IP address.\n\n"
-            f"Old IP (trusted):\n{info['ip'] or '-'}\n\n"
-            f"New IP (not trusted):\n{new_ip}\n\n"
-            "Its identity key is unchanged, but \"Allow Peer IP Roaming\" is OFF, so the IP is not "
-            "updated automatically. Until you accept it, discovery packets from the new IP are discarded."
-            f"{still_active}"
-        )
-        btn_trust = box.addButton("Accept new IP", QMessageBox.ButtonRole.AcceptRole)
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
-        box.exec()
-        clicked = box.clickedButton()
+        answer = SecurityDialog(
+            self.window(), "IP address changed",
+            f"The ID \"{name}\" is now announcing itself from a different IP address. Its identity key "
+            "is unchanged, but \"Allow Peer IP Roaming\" is OFF. Until you accept the new IP, "
+            "discovery packets from it are discarded.",
+            old=("Old IP (trusted)", info["ip"]), new=("New IP (not trusted)", new_ip),
+            warning=warning, trust_text="Accept new IP").exec()
 
-        if clicked is btn_trust:
+        if answer == "trust":
             if not self.net.trust_new_ip(peer_id, new_ip):
-                safe_message_box(
-                    self, QMessageBox.Icon.Information, "IP not accepted",
+                ChoiceDialog(
+                    self.window(), "IP not accepted",
                     "The pending IP changed or disappeared after the dialog was opened, "
-                    "so nothing was accepted. You will be notified again if it is still pending."
-                )
-        elif clicked is btn_block:
+                    "so nothing was accepted. You will be notified again if it is still pending.",
+                    [("OK", True, False)]).exec()
+        elif answer == "block":
             self.net.block_peer(peer_id)
         self._refresh_peer_list()
         self._update_private_header_status(peer_id)
@@ -676,7 +684,48 @@ class NetEventsMixin:
             "The app will keep running, but chat and discovery may not work."
         )
 
-    def _notify_new_message(self, target_id: str, display_name: str, text: str):
+    def _open_quick_reply_for(self, peer_id: str, text: str = None):
+        """Open (or append to) the floating quick-reply card for a personal peer."""
+        if classify_target(peer_id) != "private":
+            return
+        from .. import quick_reply
+        peer_info = self.net.get_peers().get(peer_id) or {}
+        peer_name = peer_info.get("username") or peer_id
+        peer_ip = peer_info.get("ip") or ""
+        avatar = self.profile.get_pixmap(peer_id, quick_reply.AVATAR_PX)
+
+        if text is None:
+            msgs = (getattr(self, "chat_histories", {}) or {}).get(peer_id, {}).get("messages", [])
+            for m in reversed(msgs):
+                if not m.get("is_me") and m.get("type", "text") == "text":
+                    text = m.get("content", "")
+                    break
+
+        def _on_reply(pid: str, reply_text: str):
+            self._deliver_text(pid, reply_text, None)
+            if pid in self.unread_peers:
+                self.unread_peers.discard(pid)
+                self._refresh_peer_list()
+            if not self.unread_peers:
+                notif_helper.flash_taskbar(self.window(), stop=True)
+
+        def _on_maximize(pid: str):
+            win = self.window()
+            if hasattr(win, "show_chat_page"):
+                win.show_chat_page()
+            self._open_chat_with(pid, is_group=False, is_broadcast=False)
+
+        quick_reply.open_quick_reply(
+            peer_id=peer_id,
+            peer_name=peer_name,
+            peer_ip=peer_ip,
+            avatar_pixmap=avatar,
+            initial_text=text,
+            on_reply=_on_reply,
+            on_maximize=_on_maximize,
+        )
+
+    def _notify_new_message(self, target_id: str, display_name: str, text: str, urgent: bool = False):
         # Catat waktunya SEBELUM pengecekan "sedang dilihat": peer yang baru saja mengirim
         # pesan naik ke paling atas daftar, walau chat-nya sedang terbuka dan tanpa notifikasi.
         self.__dict__.setdefault("last_notified", {})[target_id] = time.monotonic()
@@ -697,11 +746,23 @@ class NetEventsMixin:
         #   Hide Windows Toast aktif = tanpa toast, kedip taskbar tetap
         #   Notification sound mati = tanpa suara
         flash = show_popup = play_sound = True
-        if classify_target(target_id) == "private":
+        is_private = classify_target(target_id) == "private"
+        if is_private:
             prefs = peer_prefs.get(target_id)
             flash = prefs["notify"]
             show_popup = prefs["notify"] and not prefs["hide_toast"]
             play_sound = prefs["sound"]
+
+            mode = getattr(configreader, "quick_reply_mode", "off")
+            if mode != "off":
+                from .. import quick_reply
+                app_focused = bool(top_level.isActiveWindow() and not top_level.isMinimized())
+                if quick_reply.append_if_open(target_id, text, is_me=False):
+                    show_popup = False
+                elif not app_focused and (mode == "always" or (mode == "urgent" and urgent)):
+                    self._open_quick_reply_for(target_id, text)
+                    show_popup = False
+
         if flash:
             notif_helper.flash_taskbar(top_level, stop=False)
 
@@ -745,6 +806,9 @@ class NetEventsMixin:
         if kind == "group" and target_id not in self.active_groups:
             return                                   # grup sudah dihapus / ditinggalkan sejak toast muncul
         if kind == "broadcast_custom" and target_id not in self.active_broadcasts:
+            return
+        if kind == "private" and getattr(configreader, "quick_reply_mode", "off") == "toast":
+            self._open_quick_reply_for(target_id, None)
             return
         win = self.window()
         if hasattr(win, "show_chat_page"):

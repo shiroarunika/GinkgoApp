@@ -25,7 +25,7 @@ class ComposerMixin:
     # ------------------------------------------------------------------
     # KIRIM PESAN
 
-    def _send_current_message(self):
+    def _send_current_message(self, urgent: bool = False):
         if not self.active_peer_id:
             return
         text = self.text_input.toPlainText().strip()
@@ -57,11 +57,29 @@ class ComposerMixin:
             self._send_staged_images(target_id, text)
             return
         reply_snapshot = self.reply_target  # simpan sebelum di-clear
-        self._deliver_text(target_id, text, reply_snapshot)
+        self._deliver_text(target_id, text, reply_snapshot, urgent=urgent)
         self.text_input.clear()
         self._cancel_reply()
 
-    def _deliver_text(self, target_id: str, text: str, reply_snapshot):
+    def _on_send_button_right_clicked(self, _pos):
+        """Show the orange urgent-send button above the send button on right-click (private text only)."""
+        if not self.active_peer_id or classify_target(self.active_peer_id) != "private":
+            return
+        if getattr(self, "_send_mode", "send") != "send" or getattr(self, "_voice_recording", False):
+            return
+        if self._staged_images.get(self.active_peer_id):
+            return
+        if not self.text_input.toPlainText().strip():
+            return
+        from ..quick_reply import UrgentSendPopup
+        popup = getattr(self, "_urgent_send_popup", None)
+        if popup is None:
+            popup = UrgentSendPopup(self)
+            popup.urgent_send_clicked.connect(lambda: self._send_current_message(urgent=True))
+            self._urgent_send_popup = popup
+        popup.show_above(self.btn_send)
+
+    def _deliver_text(self, target_id: str, text: str, reply_snapshot, urgent: bool = False):
         """Kirim satu pesan teks ke target (pribadi / grup / broadcast) dan tampilkan bubble-nya."""
         kind = classify_target(target_id)
         reply_wire = self._reply_to_wire(reply_snapshot)
@@ -80,7 +98,7 @@ class ComposerMixin:
             if msg_id:
                 self._append_message(target_id, self.username, "text", text, is_me=True,
                                      msg_id=msg_id, reply_to=reply_snapshot)
-                self.net.send_message(target_id, text, msg_id=msg_id, reply_to=reply_wire)
+                self.net.send_message(target_id, text, msg_id=msg_id, reply_to=reply_wire, urgent=urgent)
             else:
                 self._append_message(target_id, "System", "text", "Message not delivered", is_me=False)
 

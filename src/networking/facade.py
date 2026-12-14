@@ -485,9 +485,9 @@ class LANMessenger:
     def prepare_message_id(self, peer_id):
         return self.messaging.prepare_message_id(peer_id)
 
-    def send_message(self, peer_id, text, msg_id=None, reply_to=None):
+    def send_message(self, peer_id, text, msg_id=None, reply_to=None, urgent: bool = False):
         self.mark_engaged([peer_id])
-        return self.messaging.send_message(peer_id, text, msg_id, reply_to)
+        return self.messaging.send_message(peer_id, text, msg_id, reply_to, urgent=urgent)
 
     def send_typing(self, peer_id, active):
         return self.messaging.send_typing(peer_id, active)

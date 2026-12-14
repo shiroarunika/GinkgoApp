@@ -106,6 +106,28 @@ class GeneralTabMixin:
             self.unc_buttons[mode] = chk
             sec_unc.addWidget(chk)
 
+        sec_qr = _begin_section(root, "Quick reply")
+        qr_note = QLabel(
+            "Choose when to open the floating quick-reply window for personal messages:"
+        )
+        qr_note.setWordWrap(True)
+        sec_qr.addWidget(qr_note)
+        self.quick_reply_group = QButtonGroup(self)
+        self.quick_reply_group.setExclusive(True)
+        self.quick_reply_buttons = {}
+        for mode, label in (
+            ("off", "Off"),
+            ("always", "Always show quick reply"),
+            ("urgent", "Show quick reply on urgent message"),
+            ("toast", "Open quick-reply on windows toast"),
+        ):
+            chk = QCheckBox(label)
+            chk.setChecked(configreader.quick_reply_mode == mode)
+            chk.clicked.connect(lambda _=False, m=mode: self._set_quick_reply_mode(m))
+            self.quick_reply_group.addButton(chk)
+            self.quick_reply_buttons[mode] = chk
+            sec_qr.addWidget(chk)
+
         sec_logs = _begin_section(root, "Export log")
         sec_logs.addWidget(_hint_label(
             "Errors, warnings and key events are recorded in logs/ginkgo.log inside the Ginkgo App data folder. "
@@ -128,6 +150,8 @@ class GeneralTabMixin:
         ])
         for m, chk in self.unc_buttons.items():
             chk.setChecked(m == configreader.get_unc_paste_mode())
+        for m, chk in self.quick_reply_buttons.items():
+            chk.setChecked(m == configreader.get_quick_reply_mode())
         zoom = configreader.get_zoom_level()
         self.slider_zoom.blockSignals(True)
         self.slider_zoom.setValue(configreader.ZOOM_LEVELS.index(zoom))
@@ -194,6 +218,15 @@ class GeneralTabMixin:
             QMessageBox.critical(self, "Error", f"Failed to save the paste setting:\n{e}")
         for m, chk in self.unc_buttons.items():
             chk.setChecked(m == configreader.unc_paste_mode)
+
+    def _set_quick_reply_mode(self, mode: str):
+        try:
+            configreader.set_quick_reply_mode(mode)
+            configreader.quick_reply_mode = mode
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to save the quick reply setting:\n{e}")
+        for m, chk in self.quick_reply_buttons.items():
+            chk.setChecked(m == configreader.quick_reply_mode)
 
     def _export_log(self):
         from core import crashlog

@@ -193,11 +193,12 @@ class IncomingRouter:
             return
         msg_id = clean_str(packet.get("msg_id"), MAX_ID_LEN) or None
         reply_to = sanitize_reply_to(packet.get("reply_to"))
+        urgent = bool(packet.get("urgent"))
 
         def deliver():
             callback = self._ctx.callbacks.on_message
             if callback:
-                callback(sender_id, text, msg_id=msg_id, reply_to=reply_to)
+                callback(sender_id, text, msg_id=msg_id, reply_to=reply_to, urgent=urgent)
 
         self.deliver_incoming(sender_id, msg_id, addr[0], deliver)
 

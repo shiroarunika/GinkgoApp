@@ -9,7 +9,7 @@ class ChatSignals(QObject):
     file_progress = Signal(object)                       # event progres transfer dari networking
     peer_found = Signal(str, dict)
     peer_left = Signal(str)
-    message_received = Signal(str, str, str, object)  # sender_id, text, msg_id, reply_to
+    message_received = Signal(str, str, str, object, bool)  # sender_id, text, msg_id, reply_to, urgent
     call_event = Signal(dict)                         # telepon suara (networking/calls.py): incoming / state / ended
     file_received = Signal(str, str)                    # sender_id, filepath
     pp_received = Signal(str, str)                       # sender_id, filepath

@@ -281,6 +281,21 @@ class BuildUIMixin:
         header_text_layout.addLayout(header_name_row)
         header_text_layout.addWidget(self.chat_header_status)
         self.chat_header_profile.body.addLayout(header_text_layout)
+        # Buka ulang konfirmasi ID/IP yang berubah, tepat di sebelah profil. Tampil hanya selama masih
+        # ada yang menunggu keputusan (lihat _refresh_verify_button di mixins/net_events.py).
+        self.btn_verify_peer = QPushButton("Verify")
+        self.btn_verify_peer.setFixedHeight(22)
+        self.btn_verify_peer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_verify_peer.setToolTip("This peer's ID key or IP changed. Click to review.")
+        self.btn_verify_peer.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 6px; padding: 0 8px; font-size: 7pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+        )
+        self.btn_verify_peer.clicked.connect(self._on_verify_peer_clicked)
+        self.btn_verify_peer.hide()
+        self.chat_header_layout.addWidget(self.btn_verify_peer, 0, Qt.AlignmentFlag.AlignVCenter)
         self.chat_header_layout.addStretch(1)
 
         # Telepon suara: kotak seukuran tombol header lain (sudut 4 px, warna bubble_button). Ikon:
@@ -548,6 +563,8 @@ class BuildUIMixin:
             f"QPushButton:pressed {{ background-color: {theme.composer.send_pressed}; }}"
         )
         self.btn_send.clicked.connect(self._on_send_button_clicked)
+        self.btn_send.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_send.customContextMenuRequested.connect(self._on_send_button_right_clicked)
         right_layout.addWidget(self.btn_send)
         layout.addWidget(right, 0, Qt.AlignmentFlag.AlignBottom)
         self._voice_init()      # tombol kirim <-> mic (pesan suara)

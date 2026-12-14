@@ -255,7 +255,7 @@ class MainWindow(QMainWindow):
             logo_label.setPixmap(pixmap)
         layout.addWidget(logo_label)
 
-        title_label = QLabel(" GinkgoApp Beta 0.1.46")
+        title_label = QLabel(" GinkgoApp Beta 0.1.47")
         title_label.setFont(qfont("Bold", 8))
         layout.addWidget(title_label)
 
@@ -416,6 +416,8 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        from ui.chat import quick_reply
+        quick_reply.close_all_quick_replies()
         if self._tray is not None:
             self._tray.hide()          # ikon tidak tertinggal di tray sesudah proses berakhir
         window_state.save(self, self.chat_app.sidebar_width())
