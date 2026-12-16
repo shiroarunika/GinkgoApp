@@ -7,13 +7,15 @@ MAX_NAME_LEN = 100
 MAX_PREVIEW_LEN = 200
 MAX_GROUP_MEMBERS = 256
 MAX_TEXT_LEN = 32_768          # panjang maksimum satu pesan teks (penerima memotong, composer menolak)
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+MAX_IMAGE_PREVIEW_CHARS = 24 * 1024  # JPEG kecil dalam base64, dikirim bersama tawaran gambar
 
 # Ekstensi yang boleh diterima OTOMATIS (di bawah batas ukuran auto-download). Selain ini,
 # penerima harus menekan Terima. Sengaja allowlist: jenis yang bisa dijalankan atau yang memicu
 # koneksi jaringan saat folder dibuka (.exe .lnk .url .scf .library-ms .hta ...) tidak pernah
 # masuk otomatis. Dokumen berkemampuan makro (.docm .xlsm) juga tidak termasuk.
 AUTO_ACCEPT_EXTENSIONS = frozenset({
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    *IMAGE_EXTENSIONS,
     ".pdf", ".txt", ".csv", ".md", ".log", ".json",
     ".docx", ".xlsx", ".pptx",
     ".zip", ".7z", ".rar",
@@ -46,6 +48,12 @@ def clean_str(value, max_len: int) -> str:
     if not isinstance(value, str):
         return ""
     return value[:max_len]
+
+
+def clean_image_preview(value) -> str:
+    if isinstance(value, str) and len(value) <= MAX_IMAGE_PREVIEW_CHARS and value.isascii():
+        return value
+    return ""
 
 
 def clean_group_id(value) -> str:

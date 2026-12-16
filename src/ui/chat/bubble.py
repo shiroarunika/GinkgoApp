@@ -20,7 +20,7 @@ from utils import icons
 
 from .poll_widgets import PollWidget
 from .status_indicator import StatusIndicator
-from .thumbnails import load_thumbnail
+from .thumbnails import THUMB_MAX, load_image_preview, load_thumbnail
 from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, plain_label, plain_tooltip
 
 
@@ -163,7 +163,10 @@ class ChatBubble(QWidget):
         self._poll_view = poll_view   # (my_id, admin_online, pilihan_tertunda, jumlah_anggota)
         self.status_label = None   # QLabel status ("Terkirim", dst.); None kalau tidak ada
         self.image_pixmap = None   # pixmap gambar yang ditampilkan; None kalau bukan gambar
-        self._file = None          # widget bubble file (bar, label status, tombol); None kalau bukan file
+        self._image_label = None
+        self._image_source = None
+        self._image_controls = None
+        self._file = None          # bar, status, dan tombol transfer
         self._voice = None         # widget bubble pesan suara (play, slider, ...); None kalau bukan pesan suara
         self._max_width = max(int(max_width), MIN_BUBBLE_WIDTH)
         self._reply_btn = None
@@ -234,7 +237,7 @@ class ChatBubble(QWidget):
             self._poll_widget = self._make_poll_widget(text_color)
             bubble_inner.addWidget(self._poll_widget)
         elif msg_type == "image":
-            self._fill_image(bubble_inner, content)
+            self._fill_image(bubble_inner, text_color)
         elif msg_type == "file" and msg.get("is_voice"):
             self._fill_voice(bubble_inner, text_color)
         elif msg_type == "file":
@@ -353,23 +356,62 @@ class ChatBubble(QWidget):
             lambda pos, lbl=text_lbl: self._show_context_menu(lbl.mapToGlobal(pos))
         )
 
-    def _fill_image(self, layout: QVBoxLayout, filepath: str):
-        if os.path.exists(filepath):
-            dpr = self.devicePixelRatioF()
-            thumb, shown = load_thumbnail(filepath, dpr)
-            if thumb is not None:
-                thumb = _round_corners(thumb, IMAGE_CORNER_RADIUS)
-                img_label = QLabel()
-                img_label.setFixedSize(shown)  # tinggi pasti sejak awal -> scroll stabil
-                img_label.setPixmap(thumb)
-                img_label.setCursor(Qt.CursorShape.PointingHandCursor)
-                img_label.mousePressEvent = self._on_left_click(lambda path=filepath: self.open_image.emit(path))
-                layout.addWidget(img_label)
-                self.image_pixmap = thumb
-                return
-        err_lbl = QLabel("[Image not found]")
-        err_lbl.setStyleSheet(f"color: {theme.text.primary};")
-        layout.addWidget(err_lbl)
+    def _fill_image(self, layout: QVBoxLayout, text_color: str):
+        self._image_label = plain_label()
+        self._image_label.setFont(qfont("Regular", 8))
+        self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._image_label.setStyleSheet(f"color: {text_color}; background: transparent;")
+        self._image_label.mousePressEvent = self._on_left_click(self._open_image)
+        layout.addWidget(self._image_label, alignment=Qt.AlignmentFlag.AlignLeft)
+        if not self.msg.get("transfer_id"):
+            self._refresh_image()
+            return
+        self._image_controls = QWidget()
+        row = QHBoxLayout(self._image_controls)
+        row.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._image_controls)
+        self._fill_file_controls(row, QVBoxLayout(), self._max_width - 20)
+
+    def _image_file_path(self) -> str:
+        if self.msg.get("is_me") or self.msg.get("file_state", "done") == "done":
+            return self.msg.get("content") or ""
+        return ""
+
+    def _open_image(self):
+        path = self._image_file_path()
+        if path and self.image_pixmap is not None:
+            self.open_image.emit(path)
+
+    def _refresh_image(self):
+        path = self._image_file_path()
+        preview = self.msg.get("image_preview") if not path else ""
+        source = (path, preview)
+        if source == self._image_source:
+            return
+        self._image_source = source
+        label = self._image_label
+        max_width = min(THUMB_MAX, self._max_width - 20)
+        if path:
+            thumb, size = load_thumbnail(path, self.devicePixelRatioF())
+        else:
+            thumb, size = load_image_preview(preview)
+        if thumb is not None:
+            if size.width() > max_width:
+                size = size.scaled(QSize(max_width, size.height()), Qt.AspectRatioMode.KeepAspectRatio)
+                thumb = thumb.scaled(size * thumb.devicePixelRatio(), Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+            self.image_pixmap = _round_corners(thumb, IMAGE_CORNER_RADIUS)
+            label.setFixedSize(size)
+            label.setPixmap(self.image_pixmap)
+            label.setCursor(Qt.CursorShape.PointingHandCursor if path else Qt.CursorShape.ArrowCursor)
+        else:
+            self.image_pixmap = None
+            label.setCursor(Qt.CursorShape.ArrowCursor)
+            name = self.msg.get("file_name") or "Image"
+            text = "Image preview unavailable" if path else name
+            height = label.fontMetrics().height() + 6 if path else 72
+            label.setFixedSize(max_width, height)
+            label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, max_width - 8))
 
     # ------------------------------------------------------------------
     # Bubble file (selain gambar): ikon + nama + bar progres + tombol Buka.
@@ -407,6 +449,12 @@ class ChatBubble(QWidget):
         name_lbl.setStyleSheet(f"color: {text_color}; background: transparent;")
         col.addWidget(name_lbl)
 
+        # Pasang layout dulu agar kontrol transfer menjadi child sebelum ditampilkan.
+        layout.addLayout(row)
+        self._fill_file_controls(row, col, text_width)
+
+    def _fill_file_controls(self, row: QHBoxLayout, col: QVBoxLayout, text_width: int):
+        is_folder = bool(self.msg.get("is_folder"))
         state_lbl = QLabel()
         state_lbl.setFont(qfont("Regular", 8))
         state_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
@@ -416,7 +464,7 @@ class ChatBubble(QWidget):
         bar.setTextVisible(False)
         bar.setFixedHeight(6)
         bar.setRange(0, 100)
-        bar.setMinimumWidth(160)
+        bar.setMinimumWidth(min(160, text_width))
         bar.setMaximumWidth(text_width)
         bar.setStyleSheet(f"""
             QProgressBar {{ background-color: rgba(128, 128, 128, 70); border: none; border-radius: 3px; }}
@@ -477,7 +525,6 @@ class ChatBubble(QWidget):
         open_btn.clicked.connect(self._on_file_button)
         row.addWidget(open_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        layout.addLayout(row)
         self._file = {"bar": bar, "state": state_lbl, "button": open_btn, "offer_box": offer_box}
         self.refresh_file_state()
 
@@ -753,7 +800,7 @@ class ChatBubble(QWidget):
 
     def refresh_file_state(self):
         """Segarkan bar, teks status, dan tombol dari self.msg. Aman dipanggil
-        berulang; tidak melakukan apa-apa kalau ini bukan bubble file."""
+        berulang saat transfer file, gambar, atau pesan suara berubah."""
         if self._voice is not None:
             self._refresh_voice_state()
             return
@@ -768,10 +815,17 @@ class ChatBubble(QWidget):
         offer_box = self._file["offer_box"]
         offered = (state == "offered")
         meta = format_size(total)
+        state_lbl.setToolTip("")
         if msg.get("is_folder") and msg.get("file_count"):
             meta = f"{int(msg['file_count'])} files · {meta}"
         offer_box.setVisible(offered)
-        button.setVisible(not offered)   # tombol "Buka" baru relevan setelah tawaran diputuskan
+        if self._image_controls is not None:
+            self._refresh_image()
+            show_open = state == "done" and self.image_pixmap is None
+            self._image_controls.setVisible(state != "done" or show_open)
+            button.setVisible(show_open or self._can_request(msg))
+        else:
+            button.setVisible(not offered)
 
         if offered:
             text = f"{meta} · Waiting for decision..."
@@ -779,17 +833,27 @@ class ChatBubble(QWidget):
         elif state == "expired":
             text = "Timeout"
             bar.hide()
+        elif state == "queued":
+            text = f"{meta} · Queued"
+            bar.hide()
         elif state == "waiting":
             if is_me:       # pengirim: tawaran terkirim dan menunggu jawaban (bisa sampai 1 jam), belum mengirim data
-                text = f"{meta} · Offered · waiting for receiver..."
+                text = (f"{meta} · Waiting for receiver..." if self._image_controls is not None
+                        else f"{meta} · Offered · waiting for receiver...")
                 bar.hide()
             else:
-                text = "Waiting for decision..."
+                text = ("Waiting for sender..." if self._image_controls is not None
+                        else "Waiting for decision...")
                 bar.setRange(0, 0)  # animasi sibuk: belum ada byte yang mengalir
                 bar.show()
         elif state == "transferring":
             percent = min(100, int(done * 100 / total)) if total else 0
-            text = f"{'Sending...' if is_me else 'Receiving...'} {percent}% · {format_size(done)} / {format_size(total)}"
+            text = f"{'Sending...' if is_me else 'Receiving...'} {percent}%"
+            sizes = f"{format_size(done)} / {format_size(total)}"
+            if self._image_controls is not None:
+                state_lbl.setToolTip(sizes)
+            else:
+                text = f"{text} · {sizes}"
             bar.setRange(0, 100)
             bar.setValue(percent)
             bar.show()
@@ -797,7 +861,7 @@ class ChatBubble(QWidget):
             text = meta
             bar.hide()
         elif state == "rejected":
-            text = "Reject by reciver" if is_me else "You reject this file"
+            text = "Rejected by receiver" if is_me else "You rejected this file"
             bar.hide()
             if not is_me and self._request_pending(msg):
                 text = "Requested · waiting for the sender..."
@@ -965,7 +1029,8 @@ class ChatBubble(QWidget):
             QMenu::item:selected {{ background-color: {theme.popup.item_hover}; }}
         """)
 
-        act_copy = menu.addAction("Copy") if msg_type in ("text", "image") else None
+        can_copy_image = msg_type == "image" and self.image_pixmap is not None and self._image_file_path()
+        act_copy = menu.addAction("Copy") if msg_type == "text" or can_copy_image else None
         act_delete = menu.addAction("Delete Message")
         act_reply = menu.addAction("Reply")
 
@@ -982,7 +1047,10 @@ class ChatBubble(QWidget):
     def _copy_content(self):
         content = self.msg.get("content", "")
         if self.msg.get("type") == "image":
-            pixmap = QPixmap(content)
+            path = self._image_file_path()
+            if not path:
+                return
+            pixmap = QPixmap(path)
             if not pixmap.isNull():
                 QApplication.clipboard().setPixmap(pixmap)
         else:

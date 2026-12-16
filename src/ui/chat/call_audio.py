@@ -1,7 +1,7 @@
 """Audio telepon (Qt): mikrofon -> frame 20 ms untuk jaringan, dan frame dari jaringan -> speaker.
 
-Memakai perangkat yang dipilih di Settings (voice.resolve_device) dan penyesuai format mikrofon yang sama
-dengan pesan suara (voice._PcmConverter), jadi mikrofon 48 kHz stereo pun menghasilkan PCM 16 kHz mono.
+Perangkat dipilih melalui Settings. Pemroses PCM native mengubah format mikrofon menjadi
+PCM 16 kHz mono, menerapkan volume, dan mengumpulkan frame 20 ms.
 
 - Mikrofon: dibaca tiap 10 ms, dipotong menjadi frame FRAME_BYTES (640 byte = 20 ms) lalu diberikan ke
   `send_frame` (CallService.send_audio_frame, yang mengenkripsi dan mengirim lewat UDP).
@@ -15,9 +15,15 @@ from PySide6.QtMultimedia import QAudioSink, QAudioSource
 from config import reader as configreader
 from data import userdata
 from networking.call_media import FRAME_BYTES
+from networking.sanitize import VOICE_SAMPLE_RATE
 
 from .voice import (MIC_PERMISSION_DENIED_MSG, _candidate_formats, _fmt_name, _PcmConverter,
                     apply_mic_volume, resolve_device, voice_format)
+
+try:
+    from . import _call_audio_native
+except ImportError:
+    _call_audio_native = None
 
 try:
     from PySide6.QtCore import QMicrophonePermission
@@ -39,6 +45,7 @@ class CallAudio(QObject):
         self._pull_frame = pull_frame
         self._source = None
         self._io = None
+        self._capture = None
         self._conv = None
         self._sink = None
         self._out = None
@@ -73,7 +80,15 @@ class CallAudio(QObject):
             ok = io is not None and error.name == "NoError"
             userdata.log(f"[INFO] Call: microphone {_fmt_name(fmt)} -> {'OK' if ok else error.name}")
             if ok:
-                self._source, self._io, self._conv = source, io, _PcmConverter(fmt)
+                self._source, self._io = source, io
+                if _call_audio_native is None:
+                    self._conv = _PcmConverter(fmt)
+                    userdata.log("[INFO] Call: using the Python PCM processor (native extension unavailable).")
+                else:
+                    self._capture = _call_audio_native.new_capture(
+                        fmt.sampleRate(), max(1, fmt.channelCount()), fmt.sampleFormat().name,
+                        VOICE_SAMPLE_RATE, FRAME_BYTES,
+                    )
                 break
             last_error = error.name
             source.stop()
@@ -103,6 +118,7 @@ class CallAudio(QObject):
                 device.stop()
                 device.deleteLater()
         self._source = self._io = self._sink = self._out = self._conv = None
+        self._capture = None
         self._acc = bytearray()
 
     # ------------------------------------------------------------------
@@ -115,15 +131,22 @@ class CallAudio(QObject):
             self.failed.emit("The microphone stopped working. Check that it is still connected.")
 
     def _drain_microphone(self):
-        if self._io is None or self._conv is None:
+        if self._io is None:
             return
         self._feed(bytes(self._io.readAll().data()))
 
     def _feed(self, raw: bytes):
         """Mentah dari mikrofon -> PCM 16 kHz mono -> frame utuh 20 ms ke jaringan."""
-        if not raw or self._conv is None:
+        if not raw:
             return
-        pcm = apply_mic_volume(self._conv.feed(raw), configreader.get_mic_volume())
+        volume = configreader.get_mic_volume()
+        if self._capture is not None:
+            for frame in _call_audio_native.capture_frames(self._capture, raw, volume):
+                self._send_frame(frame)
+            return
+        if self._conv is None:
+            return
+        pcm = apply_mic_volume(self._conv.feed(raw), volume)
         self._acc += pcm
         while len(self._acc) >= FRAME_BYTES:
             frame = bytes(self._acc[:FRAME_BYTES])
@@ -135,8 +158,12 @@ class CallAudio(QObject):
             return
         free = self._sink.bytesFree()
         queued = self._sink.bufferSize() - free
+        volume = configreader.get_speaker_volume()
         while queued < PLAYOUT_TARGET_BYTES and free >= FRAME_BYTES:
-            frame = apply_mic_volume(self._pull_frame(), configreader.get_speaker_volume())
+            frame = self._pull_frame()
+            if volume != 100:
+                scale = _call_audio_native.scale_pcm if _call_audio_native is not None else apply_mic_volume
+                frame = scale(frame, volume)
             self._out.write(frame)
             free -= FRAME_BYTES
             queued += FRAME_BYTES

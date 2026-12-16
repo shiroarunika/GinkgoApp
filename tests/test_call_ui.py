@@ -249,7 +249,7 @@ def chat(qapp, monkeypatch):
 def test_call_button_is_a_square_that_only_shows_in_private_chats(chat):
     button = chat.btn_call
     assert (button.width(), button.height()) == (32, 32) and button.isHidden()
-    assert button.toolTip() == "Voice call" and "border-radius: 4px" in button.styleSheet()
+    assert button.toolTip() == "Voice call" and "border-radius: 8px" in button.styleSheet()
     chat._open_chat_with("PEER1")
     assert not button.isHidden()
     chat._open_chat_with("GROUP-1", is_group=True)

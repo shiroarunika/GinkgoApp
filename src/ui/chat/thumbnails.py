@@ -7,16 +7,18 @@ ulang dari dua lapis cache:
   2. disk: PNG kecil TERENKRIPSI (vault) di folder data, supaya tidak decode gambar asli lagi
      setelah aplikasi dibuka ulang. Ukurannya dibatasi (file terlama dibuang lebih dulu).
 Cache aman dihapus kapan saja; ia dibuat ulang dari gambar aslinya."""
+import base64
 import hashlib
 import os
 import threading
 from collections import OrderedDict
 
-from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 
 from data import userdata as userdata
 from core import vault as vault
+from networking.sanitize import clean_image_preview
 
 THUMB_MAX = 200                        # ukuran tampil (px logis)
 THUMB_DIR = os.path.join(userdata.DATA_DIR, "thumbs")
@@ -197,3 +199,38 @@ def load_thumbnail(path: str, dpr: float = 1.0):
     except Exception as _exc:
         userdata.log_ignored("load_thumbnail", _exc)
         return None, None
+
+
+def make_image_preview(path: str) -> str:
+    """Buat thumbnail JPEG untuk tawaran gambar dari cache thumbnail lokal."""
+    pixmap, _size = load_thumbnail(path)
+    if pixmap is None:
+        return ""
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not pixmap.save(buf, "JPEG", 60):
+        return ""
+    return clean_image_preview(bytes(buf.data().toBase64()).decode("ascii"))
+
+
+def load_image_preview(encoded: str):
+    """Baca JPEG dari tawaran setelah memeriksa panjang data dan dimensi gambar."""
+    encoded = clean_image_preview(encoded)
+    if not encoded:
+        return None, None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None, None
+    buf = QBuffer()
+    buf.setData(QByteArray(raw))
+    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buf, b"JPEG")
+    reader.setAutoDetectImageFormat(False)
+    size = reader.size()
+    if size.isEmpty() or max(size.width(), size.height()) > THUMB_MAX:
+        return None, None
+    image = reader.read()
+    if image.isNull():
+        return None, None
+    return QPixmap.fromImage(image), size

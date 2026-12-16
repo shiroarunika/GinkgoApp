@@ -11,7 +11,9 @@ import os
 import re
 import socket
 import struct
+import sys
 import threading
+import time
 
 from config import reader as configreader
 from data import userdata as userdata
@@ -34,16 +36,21 @@ FILE_PORT = int(configreader.file_portu1)
 DISCOVERY_INTERVAL = 5
 
 # Discovery bertanda tangan Ed25519 + TOFU (lihat bagian "Identitas" di bawah)
-DISCOVERY_PROTO_VERSION = 3                # v3: amplop pesan bertanda waktu (anti-replay), aliran file bersubkey, ACK file/grup
+DISCOVERY_PROTO_VERSION = 3                # v3: amplop pesan bertanda waktu (anti-replay), aliran file bersubkey, ACK file/grup; kompatibel dengan epk FS (v4)
+                                           # v3: amplop pesan bertanda waktu (anti-replay), aliran file bersubkey, ACK file/grup
                                            # v2: paket memuat `xpk` (X25519) dan semua TCP terenkripsi per-pasangan
 DISCOVERY_SIG_DOMAIN = b"fwpt-disc-v1\n"   # awalan yang ikut ditandatangani (pemisah domain)
 DISCOVERY_MAX_SKEW = 60                    # detik; selisih jam maksimum paket discovery
+EPK_SIG_DOMAIN = b"fwpt-epk-v1\n"          # domain tanda tangan paket epk TCP
+EPK_MAX_SKEW = 60                          # detik; selisih jam maksimum paket epk TCP
+EPK_REQ_MAGIC = b"\x04EPQ"                 # 4 byte: permintaan tukar epk lewat TCP
+EPK_RESP_MAGIC = b"\x04EPR"                # 4 byte: balasan epk lewat TCP (juga saat desync)
 KEY_CONFLICT_RENOTIFY = 600.0              # detik; jeda minimum sebelum dialog kunci-berubah diulang
 
 # Mode darurat "online = IP membalas" (lihat presence.py)
 PRESENCE_INTERVAL = 5            # detik antar putaran pengecekan
 # Discovery hello/ack/bye
-ANNOUNCE_DELAYS = (0.0, 1.0, 3.0)   # detik sejak announce(): hello dikirim 3x
+ANNOUNCE_DELAYS = (0.0, 2.0)        # dua kali per pengumuman hello, tanpa loop berkala
 ACK_MAX_DELAY = 0.3                 # detik; jeda acak 0..ini sebelum membalas hello dengan ack
 PRESENCE_CONNECT_TIMEOUT = 1.5   # detik menunggu IP membalas
 PRESENCE_FAIL_THRESHOLD = 2      # gagal beruntun sebelum peer ditandai offline
@@ -51,9 +58,8 @@ PRESENCE_ACTIVE_INTERVAL = 10    # detik antar pengecekan peer aktif (mode norma
 PING_TIMEOUT = 2.5               # detik menunggu SATU ping dijawab pong
 PRESENCE_RETRY_DELAY = 1.0       # detik jeda sebelum mengulang ping yang gagal
 
-# Pemantau jaringan (facade) + sapuan unicast (discovery)
+# Pemantau jaringan (facade)
 NET_WATCH_INTERVAL = 3.0         # detik antar pengecekan IP/kabel
-SWEEP_MAX_HOSTS = 1022           # batas host yang dikirimi hello unicast (setara /22)
 
 # ----------------------------------------------------------------------
 # Batas ukuran (data dari jaringan tidak boleh dipercaya begitu saja)
@@ -104,10 +110,225 @@ def is_usable_ip(ip) -> bool:
     return bool(ip) and ip != "0.0.0.0" and not ip.startswith("127.")
 
 
+_VIRTUAL_IFACE_KEYWORDS = (
+    "virtualbox", "vbox", "vmware", "hyper-v", "vethernet", "virtual", "wsl", "qemu", "host-only",
+)
+
+
+def _win_list_ipv4_adapters() -> list:
+    """Enumerate active IPv4 adapters natively via Windows iphlpapi.GetAdaptersAddresses.
+    Requires no external packages (works without psutil) and detects VirtualBox/VMware/Hyper-V virtual cables."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        AF_INET = 2
+        GAA_FLAG_INCLUDE_PREFIX = 0x0010
+        IP_ADAPTER_DHCP_ENABLED = 0x0004
+        IfOperStatusUp = 1
+
+        class _SOCKADDR(ctypes.Structure):
+            _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_byte * 14)]
+
+        class _SOCKET_ADDRESS(ctypes.Structure):
+            _fields_ = [("lpSockaddr", ctypes.POINTER(_SOCKADDR)), ("iSockaddrLength", ctypes.c_int)]
+
+        class _UNICAST(ctypes.Structure):
+            pass
+
+        _UNICAST._fields_ = [
+            ("Length", wintypes.ULONG),
+            ("Flags", wintypes.DWORD),
+            ("Next", ctypes.POINTER(_UNICAST)),
+            ("Address", _SOCKET_ADDRESS),
+            ("PrefixOrigin", ctypes.c_int),
+            ("SuffixOrigin", ctypes.c_int),
+            ("DadState", ctypes.c_int),
+            ("ValidLifetime", wintypes.ULONG),
+            ("PreferredLifetime", wintypes.ULONG),
+            ("LeaseLifetime", wintypes.ULONG),
+            ("OnLinkPrefixLength", ctypes.c_ubyte),
+        ]
+
+        class _ADAPTER(ctypes.Structure):
+            pass
+
+        _ADAPTER._fields_ = [
+            ("Length", wintypes.ULONG),
+            ("IfIndex", wintypes.DWORD),
+            ("Next", ctypes.POINTER(_ADAPTER)),
+            ("AdapterName", ctypes.c_char_p),
+            ("FirstUnicastAddress", ctypes.POINTER(_UNICAST)),
+            ("FirstAnycastAddress", ctypes.c_void_p),
+            ("FirstMulticastAddress", ctypes.c_void_p),
+            ("FirstDnsServerAddress", ctypes.c_void_p),
+            ("DnsSuffix", wintypes.LPWSTR),
+            ("Description", wintypes.LPWSTR),
+            ("FriendlyName", wintypes.LPWSTR),
+            ("PhysicalAddress", ctypes.c_ubyte * 8),
+            ("PhysicalAddressLength", wintypes.DWORD),
+            ("Flags", wintypes.DWORD),
+            ("Mtu", wintypes.DWORD),
+            ("IfType", wintypes.DWORD),
+            ("OperStatus", ctypes.c_int),
+        ]
+
+        size = wintypes.ULONG(32768)
+        buf = ctypes.create_string_buffer(size.value)
+        fn = ctypes.windll.iphlpapi.GetAdaptersAddresses
+        ret = fn(AF_INET, GAA_FLAG_INCLUDE_PREFIX, None, buf, ctypes.byref(size))
+        if ret == 111:  # ERROR_BUFFER_OVERFLOW
+            buf = ctypes.create_string_buffer(size.value)
+            ret = fn(AF_INET, GAA_FLAG_INCLUDE_PREFIX, None, buf, ctypes.byref(size))
+        if ret != 0:
+            return []
+
+        out = []
+        ptr = ctypes.cast(buf, ctypes.POINTER(_ADAPTER))
+        while ptr:
+            a = ptr.contents
+            if a.OperStatus == IfOperStatusUp:
+                is_static = not bool(a.Flags & IP_ADAPTER_DHCP_ENABLED)
+                fname = a.FriendlyName or ""
+                desc = a.Description or ""
+                u = a.FirstUnicastAddress
+                while u:
+                    uc = u.contents
+                    if uc.Address.lpSockaddr:
+                        sa = uc.Address.lpSockaddr.contents
+                        if sa.sa_family == AF_INET:
+                            ip = socket.inet_ntoa(bytes(b & 0xFF for b in sa.sa_data[2:6]))
+                            plen = int(uc.OnLinkPrefixLength)
+                            if 0 <= plen <= 32:
+                                mask = str(ipaddress.IPv4Network(f"0.0.0.0/{plen}", strict=False).netmask)
+                            else:
+                                mask = "255.255.255.0"
+                            out.append({
+                                "ip": ip,
+                                "mask": mask,
+                                "iface": fname or desc or "Adapter",
+                                "desc": desc,
+                                "is_static": is_static,
+                            })
+                    u = uc.Next
+            ptr = a.Next
+        return out
+    except Exception as _exc:
+        userdata.log_ignored("_win_list_ipv4_adapters", _exc)
+        return []
+
+
+def _all_local_ipv4_set() -> set:
+    ips = set()
+    for a in _win_list_ipv4_adapters():
+        if is_usable_ip(a["ip"]):
+            ips.add(a["ip"])
+    if ips:
+        return ips
+    try:
+        import psutil
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family == socket.AF_INET and is_usable_ip(a.address):
+                    ips.add(a.address)
+    except Exception:
+        pass
+    return ips
+
+
+def list_local_ipv4_interfaces(check_static: bool = True) -> list:
+    """List usable local IPv4 interfaces: [{'ip', 'mask', 'iface', 'desc', 'is_lan', 'is_virtual', 'is_static'}].
+    Includes physical LAN, Wi-Fi, VirtualBox/VMware/Hyper-V virtual cables, and VPN adapters."""
+    items = []
+    seen = set()
+
+    win_adapters = _win_list_ipv4_adapters()
+    if win_adapters:
+        for a in win_adapters:
+            ip = a["ip"]
+            if not is_usable_ip(ip) or ip in seen:
+                continue
+            addr = _ipv4(ip)
+            if addr is None or addr.is_loopback or addr.is_link_local:
+                continue
+            seen.add(ip)
+            low = f"{a['iface']} {a['desc']}".lower()
+            is_vpn = any(kw in low for kw in _VPN_IFACE_KEYWORDS)
+            is_virtual = (not is_vpn) and any(kw in low for kw in _VIRTUAL_IFACE_KEYWORDS)
+            is_lan = (not is_vpn) and addr.is_private and (addr not in VPN_CGNAT_NET)
+            items.append({
+                "ip": ip,
+                "mask": a["mask"] or "255.255.255.0",
+                "iface": a["iface"],
+                "desc": a["desc"],
+                "is_lan": is_lan,
+                "is_virtual": is_virtual,
+                "is_static": a["is_static"],
+            })
+    else:
+        try:
+            import psutil
+            stats = {}
+            try:
+                stats = psutil.net_if_stats()
+            except Exception:
+                pass
+            for iface, addrs in psutil.net_if_addrs().items():
+                if iface in stats and not stats[iface].isup:
+                    continue
+                low = iface.lower()
+                is_vpn = any(kw in low for kw in _VPN_IFACE_KEYWORDS)
+                is_virtual = (not is_vpn) and any(kw in low for kw in _VIRTUAL_IFACE_KEYWORDS)
+                for a in addrs:
+                    if a.family != socket.AF_INET or not is_usable_ip(a.address) or a.address in seen:
+                        continue
+                    addr = _ipv4(a.address)
+                    if addr is None or addr.is_loopback or addr.is_link_local:
+                        continue
+                    seen.add(a.address)
+                    is_lan = (not is_vpn) and addr.is_private and (addr not in VPN_CGNAT_NET)
+                    items.append({
+                        "ip": a.address,
+                        "mask": a.netmask or "255.255.255.0",
+                        "iface": iface,
+                        "desc": "",
+                        "is_lan": is_lan,
+                        "is_virtual": is_virtual,
+                        "is_static": False,
+                    })
+        except Exception as _exc:
+            userdata.log_ignored("list_local_ipv4_interfaces", _exc)
+
+    if not items:
+        fallback = get_local_ip()
+        if is_usable_ip(fallback):
+            items.append({
+                "ip": fallback, "mask": get_netmask(fallback), "iface": "Default", "desc": "",
+                "is_lan": True, "is_virtual": False, "is_static": False,
+            })
+    # Sort: Static LAN -> LAN -> Virtual -> Other
+    items.sort(key=lambda d: (
+        not (d["is_lan"] and d["is_static"] and not d["is_virtual"]),
+        not (d["is_lan"] and not d["is_virtual"]),
+        not d["is_virtual"],
+        d["ip"],
+    ))
+    return items
+
+
 def get_local_ip() -> str:
-    """IP LAN milik PC ini. UDP connect() tidak mengirim paket; ia hanya memilih adapter
-    yang akan dipakai. Dicoba beberapa target karena '<broadcast>' gagal di sebagian
-    jaringan/VM (lalu jatuh ke 127.0.0.1, yang membuat paket discovery ditolak peer)."""
+    """IP LAN milik PC ini. Bila user memilih preferred_ip di config dan IP itu aktif di PC ini,
+    gunakan IP tersebut. Kalau tidak, pilih otomatis lewat UDP connect()."""
+    try:
+        pref = configreader.get_preferred_ip()
+    except Exception:
+        pref = ""
+    if pref and is_usable_ip(pref):
+        active = _all_local_ipv4_set()
+        if not active or pref in active:
+            return pref
     for target in (("<broadcast>", 0), ("10.255.255.255", 1),
                    ("192.168.255.255", 1), ("8.8.8.8", 80)):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -156,6 +377,63 @@ def get_broadcast_addr(local_ip: str, netmask: str = "255.255.255.0") -> str:
         return "255.255.255.255"
 
 
+_VPN_IFACE_KEYWORDS = ("vpn", "tailscale", "zerotier", "wireguard", "hamachi")
+
+
+def get_local_ipv4_networks() -> list:
+    """Return [(ip, netmask, broadcast)] for all local RFC1918 IPv4 LAN & virtual-cable interfaces (excluding VPN/CGNAT)."""
+    nets = []
+    seen = set()
+    win_adapters = _win_list_ipv4_adapters()
+    if win_adapters:
+        for a in win_adapters:
+            low = f"{a['iface']} {a['desc']}".lower()
+            if any(kw in low for kw in _VPN_IFACE_KEYWORDS):
+                continue
+            ip = a["ip"]
+            if not is_usable_ip(ip):
+                continue
+            addr = _ipv4(ip)
+            if (addr is None or not addr.is_private or addr.is_loopback
+                    or addr.is_link_local or addr in VPN_CGNAT_NET):
+                continue
+            mask = a["mask"] or "255.255.255.0"
+            key = (ip, mask)
+            if key not in seen:
+                seen.add(key)
+                nets.append((ip, mask, get_broadcast_addr(ip, mask)))
+    else:
+        try:
+            import psutil
+            for iface, addrs in psutil.net_if_addrs().items():
+                low = iface.lower()
+                if any(kw in low for kw in _VPN_IFACE_KEYWORDS):
+                    continue
+                for a in addrs:
+                    if a.family != socket.AF_INET or not is_usable_ip(a.address):
+                        continue
+                    addr = _ipv4(a.address)
+                    if (addr is None or not addr.is_private or addr.is_loopback
+                            or addr.is_link_local or addr in VPN_CGNAT_NET):
+                        continue
+                    mask = a.netmask or "255.255.255.0"
+                    bcast = get_broadcast_addr(a.address, mask)
+                    key = (a.address, mask)
+                    if key not in seen:
+                        seen.add(key)
+                        nets.append((a.address, mask, bcast))
+        except ImportError:
+            pass
+        except Exception as _exc:
+            userdata.log_ignored("get_local_ipv4_networks", _exc)
+    if not nets:
+        ip = get_local_ip()
+        if is_usable_ip(ip):
+            mask = get_netmask(ip)
+            nets.append((ip, mask, get_broadcast_addr(ip, mask)))
+    return nets
+
+
 # ----------------------------------------------------------------------
 # Deteksi peer yang terhubung lewat VPN (fungsi murni: tanpa socket, tanpa state)
 VPN_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")   # CGNAT: dipakai Tailscale dan VPN mesh lain
@@ -184,6 +462,14 @@ def is_lan_ip(peer_ip, local_ip, netmask) -> bool:
     return addr is not None and lan is not None and addr in lan and addr not in VPN_CGNAT_NET
 
 
+def is_any_local_lan_ip(peer_ip: str) -> bool:
+    """True if `peer_ip` is on any active local IPv4 LAN subnet."""
+    for ip, mask, _bcast in get_local_ipv4_networks():
+        if is_lan_ip(peer_ip, ip, mask):
+            return True
+    return False
+
+
 def is_vpn_ip(peer_ip: str, local_ip: str, netmask: str) -> bool:
     """True kalau `peer_ip` berada di 100.64.0.0/10 (CGNAT) atau di luar subnet LAN lokal
     (`local_ip` + `netmask`). Subnet lokal tidak diketahui (netmask kosong/rusak) -> hanya aturan
@@ -200,42 +486,143 @@ def is_vpn_ip(peer_ip: str, local_ip: str, netmask: str) -> bool:
     return lan is not None and addr not in lan
 
 
-def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 5.0, peer_id=None) -> bool:
-    """
-    Kirim satu payload JSON lewat TCP dengan framing (4 byte panjang +
-    data). Isi SELALU dienkripsi dengan kunci chat pasangan (X25519 + HKDF +
-    ChaCha20-Poly1305) milik peer di `target_ip`: [nonce 12][ciphertext + tag 16].
-    Membuka koneksi baru, kirim, tutup - cocok untuk pesan sesekali (bukan
-    streaming). Return True kalau seluruh data berhasil diserahkan ke OS tanpa
-    exception (TCP sudah menjamin data itu diterima buffer OS lawan).
-    Tidak pernah mengirim plaintext: kalau kunci peer belum ada, return False.
-
-    `peer_id` (bila diberikan) = penerima yang DIMAKSUD. Kuncinya dipilih dari peer itu, bukan dari
-    "siapa yang sekarang ada di IP ini", jadi kalau IP-nya sudah dipakai peer lain (DHCP) pesan
-    tidak terkirim ke orang yang salah: pengiriman gagal.
-    """
-    data = json.dumps(payload).encode("utf-8")
-    try:
-        if peer_id is not None:
-            data = get_channel().seal_for_peer(peer_id, target_ip, data)
-        else:
-            data = get_channel().seal_for_ip(target_ip, data)
-    except Exception as e:
-        userdata.log(f"[WARN] Packet encryption failed, not sent to {target_ip}: {type(e).__name__}: {e}")
+def _apply_epk_response(blob: bytes, target_ip: str, peer_id=None) -> bool:
+    if not blob or blob[:4] != EPK_RESP_MAGIC:
         return False
-    length_prefix = len(data).to_bytes(4, "big")
+    bundle = verify_epk_bundle(blob[4:])
+    if bundle is None:
+        return False
+    if peer_id is not None and bundle["id"] != peer_id:
+        return False
+    try:
+        ch = get_channel()
+        reg = getattr(ch, "_registry", None)
+        apply_fn = getattr(reg, "apply_epk_bundle", None)
+        if apply_fn is None:
+            return False
+        return bool(apply_fn(
+            bundle, target_ip,
+            require_signed=require_signed_discovery(),
+            allow_roaming=allow_ip_roaming(),
+        ))
+    except Exception:
+        return False
 
+
+def try_read_epk_response(sock: socket.socket, target_ip: str, peer_id=None, timeout: float = 1.5) -> bool:
+    """Read an optional [4B len][EPK_RESP_MAGIC + bundle] from `sock` and apply it. True if recovered."""
+    try:
+        sock.settimeout(timeout)
+        hdr = sock.recv(4)
+        if len(hdr) < 4:
+            return False
+        n = int.from_bytes(hdr, "big")
+        if n <= 4 or n > 16384:
+            return False
+        resp = _recv_exact(sock, n)
+        return _apply_epk_response(resp, target_ip, peer_id=peer_id)
+    except (OSError, ConnectionError, ValueError):
+        return False
+
+
+def exchange_epk_tcp(target_ip: str, peer_id=None, timeout: float = 3.0) -> bool:
+    """Actively exchange Ed25519-signed ephemeral X25519 keys over TCP MESSAGE_PORT."""
+    try:
+        ch = get_channel()
+        epk_b64 = ch.ephemeral.current_public_b64()
+        if not epk_b64:
+            return False
+        body = EPK_REQ_MAGIC + make_epk_bundle(ch._my_id, epk_b64)
+    except Exception:
+        return False
+    frame = len(body).to_bytes(4, "big") + body
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
-        sock.connect((target_ip, port))
-        sock.sendall(length_prefix)
-        sock.sendall(data)
-        return True
+        sock.connect((target_ip, MESSAGE_PORT))
+        sock.sendall(frame)
+        return try_read_epk_response(sock, target_ip, peer_id=peer_id, timeout=timeout)
     except OSError:
         return False
     finally:
         sock.close()
+
+
+def _seal_payload(raw_json: bytes, target_ip: str, peer_id=None) -> bytes:
+    if peer_id is not None:
+        return get_channel().seal_for_peer(peer_id, target_ip, raw_json)
+    return get_channel().seal_for_ip(target_ip, raw_json)
+
+
+_NO_EPK_PROBE_TYPES = frozenset({"ping", "pong", "typing", "message_ack", "group_check", "group_ack"})
+
+
+def _should_probe_epk_before_send(peer_id, port: int, payload: dict) -> bool:
+    if peer_id is None or port != MESSAGE_PORT:
+        return False
+    if payload.get("type") in _NO_EPK_PROBE_TYPES:
+        return False
+    try:
+        reg = getattr(get_channel(), "_registry", None)
+        if reg is None:
+            return False
+        get_status = getattr(reg, "get_epk_status", None)
+        can_probe = getattr(reg, "can_probe_epk", None)
+        if get_status is None or can_probe is None:
+            return False
+        return get_status(peer_id) == "epk" and can_probe(peer_id)
+    except Exception:
+        return False
+
+
+def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 5.0, peer_id=None) -> bool:
+    """
+    Kirim satu payload JSON lewat TCP dengan framing (4 byte panjang + data).
+    Mendukung Forward Secrecy (v4) dengan pertukaran epk lewat TCP hanya untuk
+    peer berstatus 'epk' (tidak pernah spam probe ke peer 'legacy'/'unknown'
+    atau pada paket kontrol rutin), `shutdown(SHUT_WR)` agar respons/EOF
+    langsung diterima, dan pemulihan sekali jalan saat desync.
+    """
+    raw_json = json.dumps(payload).encode("utf-8")
+    if _should_probe_epk_before_send(peer_id, port, payload):
+        if not exchange_epk_tcp(target_ip, peer_id=peer_id, timeout=min(timeout, 2.5)):
+            try:
+                mark_failed = getattr(getattr(get_channel(), "_registry", None), "mark_epk_probe_failed", None)
+                if mark_failed is not None:
+                    mark_failed(peer_id)
+            except Exception:
+                pass
+    try:
+        data = _seal_payload(raw_json, target_ip, peer_id=peer_id)
+    except Exception as e:
+        userdata.log(f"[WARN] Packet encryption failed, not sent to {target_ip}: {type(e).__name__}: {e}")
+        return False
+
+    for attempt in range(2):
+        length_prefix = len(data).to_bytes(4, "big")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect((target_ip, port))
+            sock.sendall(length_prefix)
+            sock.sendall(data)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            if attempt == 0 and data[:4] == cipher.FS_MAGIC:
+                if try_read_epk_response(sock, target_ip, peer_id=peer_id, timeout=min(timeout, 1.5)):
+                    data = _seal_payload(raw_json, target_ip, peer_id=peer_id)
+                    continue
+            return True
+        except OSError:
+            return False
+        except Exception as e:
+            userdata.log(f"[WARN] Packet re-seal failed for {target_ip}: {type(e).__name__}: {e}")
+            return False
+        finally:
+            sock.close()
+    return False
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -397,6 +784,30 @@ def udp_broadcast_enabled() -> bool:
     return configreader.get_udp_broadcast_enabled()
 
 
+def forward_secrecy_strict() -> bool:
+    """True = wajib Forward Secrecy (tolak pesan/file non-FS kecuali di-allow per peer)."""
+    try:
+        return configreader.get_forward_secrecy_enabled()
+    except Exception:
+        return False
+
+
+def allow_broadcast_discovery() -> bool:
+    """True = balas discovery broadcast dari peer lain; False = sembunyikan dari pencarian broadcast."""
+    try:
+        return configreader.get_allow_broadcast_discovery()
+    except Exception:
+        return True
+
+
+def ignore_key_change() -> bool:
+    """True (preset Low) = terima perubahan kunci Ed25519 tanpa memicu peringatan keamanan."""
+    try:
+        return configreader.get_ignore_key_change()
+    except Exception:
+        return False
+
+
 def canonical_discovery(fields: dict) -> bytes:
     """Bentuk kanonik yang ditandatangani: urutan kunci tetap, tanpa spasi, ASCII murni."""
     body = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -440,6 +851,64 @@ def verify_discovery(fields: dict, sig_b64, pk_b64) -> bool:
         return True
     except Exception:
         return False
+
+
+def _canonical_epk(fields: dict) -> bytes:
+    body = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return EPK_SIG_DOMAIN + body.encode("ascii")
+
+
+def make_epk_bundle(my_id: str, epk_b64: str) -> bytes:
+    """Bangun paket JSON bertanda tangan Ed25519 untuk pertukaran epk lewat TCP."""
+    private = _load_identity()[0]
+    if private is None:
+        raise RuntimeError("Ed25519 identity is not available")
+    fields = {
+        "type": "epk_bundle",
+        "id": my_id,
+        "pk": my_public_key_b64(),
+        "xpk": my_x25519_public_b64(),
+        "epk": epk_b64,
+        "ts": int(time.time()),
+    }
+    fields["sig"] = base64.b64encode(private.sign(_canonical_epk(fields))).decode("ascii")
+    return json.dumps(fields, separators=(",", ":")).encode("utf-8")
+
+
+def verify_epk_bundle(raw: bytes):
+    """Parse & verifikasi epk_bundle bertanda tangan Ed25519. Return dict atau None."""
+    if Ed25519PublicKey is None or not isinstance(raw, (bytes, bytearray)) or len(raw) > 8192:
+        return None
+    try:
+        pkt = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(pkt, dict) or pkt.get("type") != "epk_bundle":
+        return None
+    peer_id = pkt.get("id")
+    pk_b64 = pkt.get("pk")
+    xpk_b64 = pkt.get("xpk")
+    epk_b64 = pkt.get("epk")
+    sig_b64 = pkt.get("sig")
+    ts = pkt.get("ts")
+    if not isinstance(peer_id, str) or not peer_id or len(peer_id) > 64:
+        return None
+    if not isinstance(ts, int) or isinstance(ts, bool) or abs(time.time() - ts) > EPK_MAX_SKEW:
+        return None
+    if not all(decode_public_key(k) is not None for k in (pk_b64, xpk_b64, epk_b64)):
+        return None
+    if not isinstance(sig_b64, str):
+        return None
+    unsigned = {k: v for k, v in pkt.items() if k != "sig"}
+    try:
+        pk_raw = decode_public_key(pk_b64)
+        sig = base64.b64decode(sig_b64, validate=True)
+        if len(sig) != 64:
+            return None
+        Ed25519PublicKey.from_public_bytes(pk_raw).verify(sig, _canonical_epk(unsigned))
+    except Exception:
+        return None
+    return pkt
 
 
 def key_fingerprint(pk_b64) -> str:

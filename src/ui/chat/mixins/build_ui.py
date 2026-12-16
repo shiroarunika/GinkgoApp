@@ -211,7 +211,7 @@ class BuildUIMixin:
         return sidebar
 
     def _refresh_peers_clicked(self):
-        """Tembak ulang discovery seperti saat app baru menyala (hello pada detik 0, 1, 3).
+        """Tembak ulang discovery seperti saat app baru menyala (hello pada detik 0 dan 2).
         Tombol dikunci sebentar supaya klik berulang tidak membanjiri jaringan besar."""
         self.btn_refresh_peers.setEnabled(False)
         QTimer.singleShot(REFRESH_PEERS_COOLDOWN_MS, lambda: self.btn_refresh_peers.setEnabled(True))

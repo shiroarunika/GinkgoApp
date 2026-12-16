@@ -48,6 +48,7 @@ class GroupService:
         self._wake = threading.Event()
         self._requested = set()               # group_id yang diminta diperiksa segera
         self._requested_all = False
+        self._paused = False
 
     def message_handlers(self) -> dict:
         return {
@@ -74,12 +75,23 @@ class GroupService:
                 self._requested_all = True
         self._wake.set()
 
+    def set_paused(self, paused: bool):
+        """Pause/resume periodic outgoing group checks (e.g. while minimized/in tray)."""
+        self._paused = bool(paused)
+        if not self._paused:
+            self._wake.set()
+
     def _loop(self):
         next_round = time.monotonic() + GROUP_CHECK_INTERVAL
         while self.ctx.running:
             woke = self._wake.wait(1.0)
             if not self.ctx.running:
                 return
+            if self._paused:
+                if woke:
+                    self._wake.clear()
+                self._reap()
+                continue
             if woke:
                 self._wake.clear()
                 with self._lock:

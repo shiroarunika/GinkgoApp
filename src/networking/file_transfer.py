@@ -105,19 +105,19 @@ class FileTransferService:
     # ------------------------------------------------------------------
     # Pengiriman file & folder
     def send_file(self, peer_id: str, filepath: str, is_pp: bool = False, transfer_id: str = None,
-                  is_voicenote: bool = False) -> bool:
+                  is_voicenote: bool = False, image_preview: str = "") -> bool:
         return self._sender.send_file(peer_id, filepath, is_pp=is_pp, transfer_id=transfer_id,
-                                      is_voicenote=is_voicenote)
+                                      is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_group_file(self, group_id: str, members_ids: list, filepath: str, transfer_id: str = None,
-                        is_voicenote: bool = False):
+                        is_voicenote: bool = False, image_preview: str = ""):
         self._sender.send_group_file(group_id, members_ids, filepath, transfer_id=transfer_id,
-                                     is_voicenote=is_voicenote)
+                                     is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_broadcast_file(self, target_ips: list, filepath: str, transfer_id: str = None,
-                            is_voicenote: bool = False):
+                            is_voicenote: bool = False, image_preview: str = ""):
         self._sender.send_broadcast_file(target_ips, filepath, transfer_id=transfer_id,
-                                         is_voicenote=is_voicenote)
+                                         is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_folder(self, peer_id: str, folder: str, transfer_id: str = None) -> bool:
         return self._sender.send_folder(peer_id, folder, transfer_id=transfer_id)

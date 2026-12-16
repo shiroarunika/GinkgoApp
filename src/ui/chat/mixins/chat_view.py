@@ -146,7 +146,18 @@ class ChatViewMixin:
         else:
             text, color = "Status unknown", self._status_color("unknown")
         # "trusted" = kunci Ed25519 peer tersimpan (TOFU). Field "verified" tidak pernah ada di registry.
-        text += " · verified" if peer_info.get("key_state") == "trusted" else " · not verified"
+        if hasattr(self.net, "get_peer_security_status"):
+            sec = self.net.get_peer_security_status(peer_id)
+            missing = []
+            if not sec.get("ed25519"):
+                missing.append("Ed25519")
+            if sec.get("fs_unverified"):
+                missing.append("Forward Secrecy")
+            if not sec.get("e2e_ip_id"):
+                missing.append("E2E IP + ID")
+            text += (" · Unverified " + ", ".join(missing)) if missing else " · verified"
+        else:
+            text += " · verified" if peer_info.get("key_state") == "trusted" else " · Unverified Ed25519"
         return text, color
 
     def _update_private_header_status(self, peer_id: str):
@@ -470,10 +481,10 @@ class ChatViewMixin:
         self.history.load(target_id)
         changed = False
         for m in self.history.messages(target_id):
-            if m.get("type") != "file" or m.get("transfer_id") in self._file_transfers:
+            if "file_state" not in m or m.get("transfer_id") in self._file_transfers:
                 continue
             state = m.get("file_state")
-            if state in ("waiting", "transferring"):
+            if state in ("queued", "waiting", "transferring"):
                 m["file_state"] = "failed"  # transfernya terputus (aplikasi ditutup di tengah jalan)
                 if m.get("status") == "pending":
                     m["status"] = "failed"

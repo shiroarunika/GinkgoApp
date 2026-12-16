@@ -58,6 +58,7 @@ python -m pip install nuitka zstandard ordered-set || goto :fail
 
 echo.
 echo [4/5] Mengompilasi %APP_NAME% dengan Nuitka...
+python scripts\build_call_audio.py --bootstrap || goto :fail
 echo [INFO] Proses compile C pertama kali memakan waktu 5-15 menit. Harap tunggu...
 if exist dist_nuitka\main.dist rmdir /s /q dist_nuitka\main.dist
 
@@ -82,6 +83,7 @@ python -m nuitka ^
     --include-package=appearance ^
     --include-package=networking ^
     --include-package=ui ^
+    --include-module=ui.chat._call_audio_native ^
     --include-package=utils ^
     --include-package=win11toast ^
     --include-package=cryptography ^

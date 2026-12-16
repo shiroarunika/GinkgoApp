@@ -6,9 +6,10 @@ import time
 
 from data import userdata as userdata
 
-from .cipher import NoMatchingKeyError, StaleMessageError
-from .shared import (MAX_CONNECTIONS_PER_IP, MAX_MESSAGE_SIZE, MESSAGE_FRAME_DEADLINE,
-                     MESSAGE_PORT, get_channel, prepare_listen_socket)
+from .cipher import ForwardSecrecyRequiredError, NoMatchingKeyError, StaleMessageError, UnknownEpkError
+from .shared import (EPK_REQ_MAGIC, EPK_RESP_MAGIC, MAX_CONNECTIONS_PER_IP, MAX_MESSAGE_SIZE,
+                     MESSAGE_FRAME_DEADLINE, MESSAGE_PORT, allow_ip_roaming, get_channel,
+                     make_epk_bundle, prepare_listen_socket, require_signed_discovery, verify_epk_bundle)
 
 LISTEN_BACKLOG = 128
 LISTEN_RETRY_MIN = 0.5
@@ -180,6 +181,17 @@ class MessageTransport:
                 self._roaming_fails.append((time.monotonic(), ip))
             raise
 
+    def _send_epk_response(self, conn: socket.socket):
+        try:
+            ch = get_channel()
+            epk_b64 = ch.ephemeral.current_public_b64()
+            if not epk_b64:
+                return
+            body = EPK_RESP_MAGIC + make_epk_bundle(ch._my_id, epk_b64)
+            conn.sendall(len(body).to_bytes(4, "big") + body)
+        except Exception:
+            pass
+
     def handle_connection(self, conn: socket.socket, addr):
         """Baca satu frame terenkripsi dari koneksi TCP, dekripsi, dan teruskan ke dispatcher."""
         ip = addr[0]
@@ -188,13 +200,6 @@ class MessageTransport:
             return
         slot = False
         try:
-            unknown_ip = not self._peers.keyed_peers_by_ip(ip)
-            if unknown_ip:
-                if self._allow_roaming() and self._roaming_allowed(ip):
-                    slot = self._roaming_slots.acquire(blocking=False)
-                if not slot:
-                    self._log_unknown_ip(ip)
-                    return
             deadline = time.monotonic() + MESSAGE_FRAME_DEADLINE
             conn.settimeout(10.0)
             first = conn.recv(4)
@@ -203,12 +208,43 @@ class MessageTransport:
             if len(first) < 4:
                 first += recv_exact_by(conn, 4 - len(first), deadline)
             length = int.from_bytes(first, "big")
+            unknown_ip = not self._peers.keyed_peers_by_ip(ip)
+            if unknown_ip:
+                if self._allow_roaming() and self._roaming_allowed(ip):
+                    slot = self._roaming_slots.acquire(blocking=False)
+                if not slot:
+                    # Still allow signed TCP EPK_REQ_MAGIC from a new/roaming peer if length is small
+                    if length <= 0 or length > 16384:
+                        self._log_unknown_ip(ip)
+                        return
             if length <= 0 or length > (ROAMING_MAX_FRAME if unknown_ip else MAX_MESSAGE_SIZE):
                 userdata.log(f"[WARN] Message from {ip} declares an unreasonable length ({length} bytes), rejected.")
                 return
             data = recv_exact_by(conn, length, deadline)
+            if data[:4] == EPK_REQ_MAGIC:
+                bundle = verify_epk_bundle(data[4:])
+                if bundle is None:
+                    userdata.log(f"[WARN] Invalid EPK bundle from {ip}, rejected.")
+                    return
+                if self._peers.apply_epk_bundle(
+                    bundle, ip,
+                    require_signed=require_signed_discovery(),
+                    allow_roaming=allow_ip_roaming(),
+                ):
+                    self._send_epk_response(conn)
+                return
+            if unknown_ip and not slot:
+                self._log_unknown_ip(ip)
+                return
             try:
                 authed_id, data = self.open_packet(ip, data)
+            except UnknownEpkError as e:
+                userdata.log(f"[INFO] EPK desync from {ip}: {e}; sending fresh EPK for recovery.")
+                self._send_epk_response(conn)
+                return
+            except ForwardSecrecyRequiredError as e:
+                userdata.log(f"[WARN] Forward Secrecy policy blocked packet from {ip}: {e}")
+                return
             except StaleMessageError as e:
                 self._log_stale(e.peer_id, e)
                 return

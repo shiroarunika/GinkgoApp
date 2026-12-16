@@ -30,12 +30,9 @@ CASCADE_STEP = 28
 
 _open_windows: dict[str, "QuickReplyWindow"] = {}
 
-
 class UrgentSendPopup(QWidget):
     """Floating circular orange send button shown above the main send button on right-click."""
-
     urgent_send_clicked = Signal()
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowFlags(

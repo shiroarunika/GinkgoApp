@@ -1,7 +1,7 @@
 """DiscoveryService: pengumuman UDP (hello / ack / bye), bukan siaran berkala.
 
 Jenis paket (field `kind`, ikut ditandatangani Ed25519):
-  hello  "aku online". Dikirim lewat announce() pada detik 0, 1, dan 3. Penerima
+  hello  "aku online". Dikirim lewat announce() pada detik 0 dan 2. Penerima
          menandai pengirim Online lalu membalas `ack` ke IP pengirim dengan jeda
          acak 0..ACK_MAX_DELAY detik (supaya jaringan besar tidak membalas serentak).
   ack    balasan atas hello. Penerima menandai Online, TIDAK membalas lagi
@@ -19,7 +19,6 @@ diperlakukan dengan TOFU. Keputusan yang menyentuh state peer (blokir, perbandin
 kunci, mark_seen) diambil atomik oleh PeerRegistry.admit / PeerRegistry.depart.
 """
 import heapq
-import ipaddress
 import json
 import random
 import socket
@@ -28,11 +27,14 @@ import time
 
 from .sanitize import MAX_ID_LEN, MAX_NAME_LEN, clean_str
 from .shared import (ACK_MAX_DELAY, ANNOUNCE_DELAYS, DISCOVERY_MAX_SKEW, DISCOVERY_PORT,
-                     DISCOVERY_PROTO_VERSION, SWEEP_MAX_HOSTS, decode_public_key,
-                     get_broadcast_addr, get_local_ip, get_netmask, identity_available,
+                     DISCOVERY_PROTO_VERSION, decode_public_key,
+                     exchange_epk_tcp, forward_secrecy_strict,
+                     get_broadcast_addr, get_channel, get_local_ip, get_local_ipv4_networks,
+                     get_netmask, identity_available,
                      is_usable_ip, my_public_key_b64, my_pp_version, my_x25519_public_b64,
                      prepare_listen_socket, require_signed_discovery, run_async, sign_discovery,
-                     udp_broadcast_enabled, verify_discovery, allow_ip_roaming)
+                     udp_broadcast_enabled, verify_discovery, allow_ip_roaming,
+                     allow_broadcast_discovery, ignore_key_change)
 from data import userdata as userdata
 
 KINDS = ("hello", "ack", "bye")
@@ -48,6 +50,7 @@ class DiscoveryService:
         yang berbeda dari yang kita punya (mis. dia baru ganti foto saat kita offline)."""
         self.ctx = ctx
         self.peers = peers
+        self.peers.on_peer_admitted = self._notify_peer_admitted
         self._on_pp_stale = on_pp_stale
         self._drop_log_last = {}   # (alasan, kunci) -> waktu monotonic log terakhir
         self._tx = None            # socket UDP khusus kirim
@@ -68,9 +71,10 @@ class DiscoveryService:
 
     def start(self):
         self._open_tx()
-        self._start_listener()
+        listening = self._start_listener()
         self.ctx.spawn(self._ack_loop)
-        self.announce()
+        if listening:
+            self.announce()
 
     def _close_socket(self, sock):
         if sock is None:
@@ -80,10 +84,7 @@ class DiscoveryService:
                 action()
             except OSError:
                 pass
-        try:
-            self.ctx.sockets.remove(sock)
-        except ValueError:
-            pass
+        self.ctx.unregister_socket(sock)
 
     def _open_tx(self):
         with self._sock_lock:
@@ -93,22 +94,24 @@ class DiscoveryService:
             self._tx = tx
             self.ctx.register_socket(tx)   # ditutup oleh ctx.shutdown()
 
-    def _start_listener(self):
+    def _start_listener(self) -> bool:
         with self._sock_lock:
             self._rx_gen += 1
             gen = self._rx_gen
             self._close_socket(self._rx)   # membangunkan thread listener lama; ia berhenti sendiri
             self._rx = None
-        self.ctx.spawn(self._listen, gen)
+        initial_sock = self._bind_listener(gen)
+        self.ctx.spawn(self._listen, gen, initial_sock)
+        return initial_sock is not None
 
-    def restart_sockets(self):
+    def restart_sockets(self) -> bool:
         """Buat ulang socket UDP (kirim + dengar). Dipakai tombol Refresh / IP berubah:
         di Windows socket yang dibuat sebelum kabel/adapter putus-sambung bisa berhenti
-        menerima paket, dan hanya restart app yang memperbaikinya."""
+        menerima paket. Return True kalau listener langsung berhasil bind."""
         if not self.ctx.running:
-            return
+            return False
         self._open_tx()
-        self._start_listener()
+        return self._start_listener()
 
     # ------------------------------------------------------------------
     # Mengirim
@@ -134,6 +137,12 @@ class DiscoveryService:
             xpk = my_x25519_public_b64()
             if xpk:
                 fields["xpk"] = xpk   # kunci X25519 untuk enkripsi per-pasangan; ikut ditandatangani
+            try:
+                epk = get_channel().ephemeral.current_public_b64()
+                if epk:
+                    fields["epk"] = epk
+            except Exception:
+                pass
             fields["ts"] = int(time.time())
             fields["sig"] = sign_discovery(fields)   # menandatangani semua field di atas (termasuk kind)
         # Tanpa identitas (paket 'cryptography' tidak ada): paket tanpa sig dan tanpa xpk, jadi
@@ -164,20 +173,20 @@ class DiscoveryService:
             s.close()
         return ip if is_usable_ip(ip) else self.ctx.local_ip
 
-    def hello_to(self, target_ip: str):
+    def hello_to(self, target_ip: str, invited: bool = True):
         """Kirim hello UNICAST ke satu IP (invite token / koneksi langsung, mis. lewat VPN) pada detik
-        0, 1, dan 3 supaya tahan paket UDP yang hilang. Tidak memblokir pemanggil."""
+        0 dan 2 supaya tahan paket UDP yang hilang. Tidak memblokir pemanggil."""
         if self.ctx.running:
-            run_async(self._hello_to_run, target_ip)
+            run_async(self._hello_to_run, target_ip, invited)
 
-    def _hello_to_run(self, target_ip: str):
+    def _hello_to_run(self, target_ip: str, invited: bool = True):
         if not identity_available():
             return
         previous = 0.0
         for at in ANNOUNCE_DELAYS:
             if self.ctx.wait(at - previous):
                 return
-            self._sendto(self._payload("hello", ip=self._source_ip_for(target_ip), invited=True), target_ip)
+            self._sendto(self._payload("hello", ip=self._source_ip_for(target_ip), invited=invited), target_ip)
             previous = at
 
     def _network_ok(self) -> bool:
@@ -193,6 +202,21 @@ class DiscoveryService:
         self.ctx.update_network(ip, get_broadcast_addr(ip, get_netmask(ip)))
         return True
 
+    def _broadcast_on_iface(self, payload: bytes, iface_ip: str, iface_bcast: str):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind((iface_ip, 0))
+            for target in {iface_bcast, "255.255.255.255"}:
+                try:
+                    s.sendto(payload, (target, DISCOVERY_PORT))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            s.close()
+
     def _broadcast(self, kind: str):
         if not udp_broadcast_enabled():
             return
@@ -201,25 +225,30 @@ class DiscoveryService:
         if self._tx_errors >= 3:
             self._open_tx()   # kirim gagal beruntun: socket lama mungkin basi sesudah kabel putus-sambung
             self._tx_errors = 0
-        payload = self._payload(kind)
-        # Alamat broadcast subnet + broadcast umum (jaga-jaga netmask salah terdeteksi).
-        for target in {self.ctx.broadcast_addr, "255.255.255.255"}:
-            self._sendto(payload, target)
+        nets = get_local_ipv4_networks()
+        if nets:
+            # Multi-NIC Windows: kirim terikat (bound) pada setiap adapter LAN agar tidak nyangkut di adapter virtual/VPN.
+            for iface_ip, _mask, iface_bcast in nets:
+                self._broadcast_on_iface(self._payload(kind, ip=iface_ip), iface_ip, iface_bcast)
+        else:
+            payload = self._payload(kind)
+            for target in {self.ctx.broadcast_addr, "255.255.255.255"}:
+                self._sendto(payload, target)
 
-    def announce(self):
-        """Umumkan 'aku online' (hello) pada detik 0, 1, dan 3. Aman dipanggil berulang
-        (ganti nama, ganti foto, jaringan berubah): pemanggilan baru menggantikan
-        pengulangan yang masih berjalan. Tidak memblokir pemanggil."""
+    def announce(self, *, repeat: bool = True):
+        """Umumkan hello pada detik 0 dan 2, atau sekali saat listener pulih.
+        Pemanggilan baru menggantikan pengulangan yang masih berjalan."""
         if not self.ctx.running:
             return
         with self._announce_lock:
             self._announce_gen += 1
             gen = self._announce_gen
-        run_async(self._announce_run, gen)
+        delays = ANNOUNCE_DELAYS if repeat else (0.0,)
+        run_async(self._announce_run, gen, delays)
 
-    def _unicast_vpn_hello(self):
-        """Kirim hello unicast satu per satu ke peer VPN (broadcast UDP tidak melewati tunnel VPN)."""
-        if not self._network_ok():
+    def _unicast_known_peers_hello(self):
+        """Kirim hello unicast ke peer VPN yang sedang aktif (broadcast UDP tidak melewati tunnel VPN)."""
+        if not udp_broadcast_enabled() or not self._network_ok():
             return
         for info in self.peers.view().values():
             ip = info.get("ip")
@@ -231,60 +260,30 @@ class DiscoveryService:
                     ip,
                 )
 
-    def _announce_run(self, gen: int):
+    def _announce_run(self, gen: int, delays: tuple[float, ...]):
         previous = 0.0
-        for at in ANNOUNCE_DELAYS:
+        for at in delays:
             if self.ctx.wait(at - previous):
                 return   # aplikasi dihentikan
             if gen != self._announce_gen:
                 return   # digantikan announce() yang lebih baru
             self._broadcast("hello")
-            self._unicast_vpn_hello()
+            self._unicast_known_peers_hello()
             previous = at
 
     def say_goodbye(self):
         """Umumkan 'aku keluar' (bye). Panggil SEBELUM ctx.shutdown(). Selain broadcast,
         dikirim unicast ke peer yang sedang Online supaya tetap sampai di jaringan yang
         meredam broadcast. Peer yang menerima dua kali tidak masalah (idempoten)."""
-        if identity_available() and self._network_ok():
-            # bye tanpa tanda tangan akan diabaikan penerima, jadi tidak ada gunanya dikirim.
-            self._broadcast("bye")
-            payload = self._payload("bye")
-            for info in self.peers.snapshot().values():
-                if info.get("status") == "online" and info.get("ip") and not info.get("blocked"):
-                    self._sendto(payload, info["ip"])
         with self._announce_lock:
             self._announce_gen += 1   # batalkan hello yang masih menunggu
-
-    # ------------------------------------------------------------------
-    # Sapuan unicast
-    def _sweep_targets(self) -> list:
-        """Semua host di subnet kita (selain kita sendiri). Subnet lebih besar dari
-        SWEEP_MAX_HOSTS dipotong menjadi blok /22 yang memuat IP kita."""
-        ip = self.ctx.local_ip
-        try:
-            net = ipaddress.ip_interface(f"{ip}/{get_netmask(ip)}").network
-            if net.num_addresses - 2 > SWEEP_MAX_HOSTS:
-                net = ipaddress.ip_interface(f"{ip}/22").network
-            return [str(h) for h in net.hosts() if str(h) != ip]
-        except ValueError:
-            return []
-
-    def sweep(self):
-        """Kirim hello UNICAST ke setiap host di subnet. Cadangan untuk jaringan/adapter yang
-        broadcast-nya tidak sampai (mis. sesudah kabel putus-sambung): unicast tetap sampai.
-        Peer yang hidup membalas ack seperti biasa. Tidak memblokir pemanggil."""
-        if self.ctx.running:
-            run_async(self._sweep_run)
-
-    def _sweep_run(self):
-        if not self._network_ok():
+        if not identity_available() or not self._network_ok():
             return
-        payload = self._payload("hello")   # satu paket bertanda tangan untuk semua tujuan
-        for i, target in enumerate(self._sweep_targets()):
-            if i % 64 == 63 and self.ctx.wait(0.01):   # jeda kecil supaya tidak sekali semprot
-                return
-            self._sendto(payload, target)
+        self._broadcast("bye")
+        for info in self.peers.snapshot().values():
+            ip = info.get("ip")
+            if info.get("status") == "online" and ip and not info.get("blocked"):
+                self._sendto(self._payload("bye", ip=self._source_ip_for(ip)), ip)
 
     # ------------------------------------------------------------------
     # Ack berjeda
@@ -330,20 +329,19 @@ class DiscoveryService:
                       "process, or another instance of the app is still running.")
             return None
         with self._sock_lock:
-            if gen != self._rx_gen:      # sudah digantikan listener yang lebih baru
+            if not self.ctx.running or gen != self._rx_gen:
                 sock.close()
                 return None
             self._rx = sock
-        self.ctx.register_socket(sock)
-        self._listen_warned = False
+            self.ctx.register_socket(sock)
+            self._listen_warned = False
         return sock
 
-    def _listen(self, gen: int):
+    def _listen(self, gen: int, initial_sock=None):
         """Dengarkan paket discovery. TIDAK berhenti kalau socket error (mis. kabel putus):
         socket dibuat ulang, lalu kita umumkan hello supaya peer lain tahu kita sudah kembali.
         Berhenti hanya kalau app dihentikan atau generasinya digantikan restart_sockets()."""
-        sock = None
-        recovered = False   # True = bind ini adalah pemulihan sesudah socket mati
+        sock = initial_sock
         while self.ctx.running and gen == self._rx_gen:
             if sock is None:
                 sock = self._bind_listener(gen)
@@ -351,10 +349,11 @@ class DiscoveryService:
                     if gen != self._rx_gen or self.ctx.wait(2.0):
                         return
                     continue
-                if recovered:
-                    userdata.log("[INFO] Discovery listener recovered, announcing again.")
-                    self._open_tx()
-                    self.announce()
+                if not self.ctx.running or gen != self._rx_gen:
+                    return
+                userdata.log("[INFO] Discovery listener recovered, announcing again.")
+                self._open_tx()
+                self.announce(repeat=False)
             try:
                 data, addr = sock.recvfrom(4096)
             except socket.timeout:
@@ -370,7 +369,6 @@ class DiscoveryService:
                 userdata.log(f"[WARN] Discovery listener error ({type(e).__name__}: {e}); the socket is being recreated.")
                 self._close_socket(sock)
                 sock = None
-                recovered = True
                 if self.ctx.wait(1.0):
                     return
                 continue
@@ -406,7 +404,7 @@ class DiscoveryService:
         # 1. Bentuk. (Kunci harus base64 kanonik 32 byte, supaya satu kunci hanya punya satu rupa string.)
         ts = packet.get("ts")
         if (not isinstance(sig, str) or decode_public_key(pk) is None
-                or packet.get("v") != DISCOVERY_PROTO_VERSION
+                or packet.get("v") not in (DISCOVERY_PROTO_VERSION, 4)
                 or not isinstance(ts, int) or isinstance(ts, bool)):
             self._log_drop("malformed", sender_ip,
                            f"[SECURITY] Discovery packet from {sender_ip} is signed but malformed, dropped.")
@@ -464,6 +462,7 @@ class DiscoveryService:
         pk = None
         ts = None
         xpk = None
+        epk = None
         ip_mismatch = False
         if "sig" in packet:
             verified = self._verified_key(packet, peer_id, sender_ip)
@@ -476,6 +475,9 @@ class DiscoveryService:
             xpk = packet.get("xpk")
             if decode_public_key(xpk) is None:
                 xpk = None
+            cand_epk = packet.get("epk")
+            if decode_public_key(cand_epk) is not None:
+                epk = cand_epk
 
         if kind == "bye":
             if ip_mismatch:
@@ -496,10 +498,18 @@ class DiscoveryService:
         result = self.peers.admit(peer_id, username, sender_ip, pp_ver=pp_ver, pk=pk, ts=ts,
                                   require_signed=require_signed_discovery(), xpk=xpk,
                                   roaming=allow_ip_roaming(), ip_mismatch=ip_mismatch,
-                                  invited=invited)
+                                  invited=invited, epk=epk, fs_strict=forward_secrecy_strict(),
+                                  ignore_key_change=ignore_key_change())
         verdict = result.verdict
         if verdict == "blocked":
             return   # sengaja diam: jangan spam konsol/UI untuk peer yang sudah diblokir user
+        if verdict == "fs_downgrade":
+            self._log_drop("fs_downgrade", peer_id,
+                           f"[SECURITY] Peer {peer_id!r} at {sender_ip} previously used Forward Secrecy "
+                           "but sent discovery without epk while Forward Secrecy is required.")
+            if result.notify:
+                self.ctx.emit_security("fs_downgrade", peer_id, username)
+            return
         if verdict == "conflict":
             if result.notify:
                 self.ctx.emit_security("key_changed", peer_id, username)
@@ -548,32 +558,37 @@ class DiscoveryService:
                            "from that peer, dropped. A replay, or the peer's PC clock went backwards.")
             return
 
-        info, is_new, was_offline, changed = result.info, result.is_new, result.was_offline, result.changed
+        if result.was_offline and epk is None and self.peers.can_probe_epk(peer_id):
+            run_async(self._probe_epk_once, peer_id, sender_ip)
 
-        # Simpan ke disk hanya kalau ada yang berubah (bukan tiap paket).
-        if changed:
-            # Kontak pertama = kunci baru dipin (TOFU): tulis langsung. Selebihnya debounce.
-            self.peers.save(immediate=is_new)
-
-        callbacks = self.ctx.callbacks
-        if is_new:
-            if callbacks.on_peer_found:
-                callbacks.on_peer_found(peer_id, info)
-        elif was_offline:
-            if callbacks.on_peer_status_changed:
-                callbacks.on_peer_status_changed(peer_id, "online")
-        elif changed and callbacks.on_peer_status_changed:
-            # Peer yang sudah dikenal berganti nama/IP/foto: beri tahu UI supaya daftar peer dan
-            # header chat yang sedang terbuka ikut diperbarui tanpa menunggu chat dibuka ulang.
-            callbacks.on_peer_status_changed(peer_id, "online")
+        self.peers.publish_admission(peer_id, result)
 
         # hello dibalas ack (berjeda acak); ack TIDAK dibalas.
-        if kind == "hello":
+        # Jika 'Allow search my peer from broadcast' OFF, hanya balas hello langsung (invited).
+        if kind == "hello" and (allow_broadcast_discovery() or invited):
             self._schedule_ack(sender_ip)
 
         # Foto profil peer berubah (atau belum pernah kita terima)? Minta ulang.
-        if pp_ver and self._on_pp_stale and pp_ver != info.get("pp_ver_have"):
+        if pp_ver and self._on_pp_stale and pp_ver != result.info.get("pp_ver_have"):
             self._on_pp_stale(peer_id)
+
+    def _notify_peer_admitted(self, peer_id: str, result):
+        callbacks = self.ctx.callbacks
+        try:
+            if result.is_new:
+                if callbacks.on_peer_found:
+                    callbacks.on_peer_found(peer_id, result.info)
+            elif callbacks.on_peer_status_changed:
+                callbacks.on_peer_status_changed(peer_id, "online")
+        except Exception as e:
+            userdata.log_exception(f"Peer discovery callback failed for {peer_id!r}", e, "ERROR")
+
+    def _probe_epk_once(self, peer_id: str, ip: str):
+        """Single negative-cached TCP epk probe when an epk-capable peer transitions Offline -> Online."""
+        if not self.peers.can_probe_epk(peer_id):
+            return
+        if not exchange_epk_tcp(ip, peer_id=peer_id, timeout=2.5):
+            self.peers.mark_epk_probe_failed(peer_id)
 
     def _handle_bye(self, peer_id: str, sender_ip: str, pk, ts):
         if pk is None:

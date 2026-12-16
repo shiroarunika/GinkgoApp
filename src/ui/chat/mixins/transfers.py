@@ -27,7 +27,7 @@ class FileTransferMixin:
     # TAWARAN FILE MASUK
 
     def _handle_file_offer(self, sender_id, packet):
-        """Tawaran file besar: tampil sebagai bubble file berstatus "offered" di chat
+        """Tawaran file besar: tampil sebagai bubble berstatus "offered" di chat
         pengirim (atau grup). Keputusan Terima/Simpan di.../Tolak ada di bubble itu."""
         tid = packet.get("transfer_id")
         if not tid or tid in self._file_transfers:
@@ -40,6 +40,7 @@ class FileTransferMixin:
             size = 0
 
         is_folder = bool(packet.get("is_folder"))
+        is_image = not is_folder and is_image_file(name)
         try:
             file_count = int(packet.get("file_count") or 0) if is_folder else 0
         except (TypeError, ValueError):
@@ -54,12 +55,13 @@ class FileTransferMixin:
             notif_name = sender_name
 
         self._append_message(
-            target_id, sender_name, "file", "", is_me=False,
+            target_id, sender_name, "image" if is_image else "file", "", is_me=False,
             force_sender_id=force_sender, msg_id=tid,
             extra={"file_name": name, "file_size": size, "file_state": "offered",
                    "file_done": 0, "transfer_id": tid, "offer_sender_id": sender_id,
                    "is_folder": is_folder, "file_count": file_count,
-                   "is_voice": bool(packet.get("is_voicenote"))},
+                   "is_voice": bool(packet.get("is_voicenote")),
+                   **({"image_preview": packet.get("image_preview", "")} if is_image else {})},
         )
         # Didaftarkan supaya laporan progres nanti memakai bubble ini (bukan membuat yang baru).
         self._file_transfers[tid] = {"target_id": target_id, "track_status": False}
@@ -120,22 +122,14 @@ class FileTransferMixin:
                 base_dir = userdata.VOICE_DIR if live.get("is_voice") else userdata.DOWNLOAD_DIR
                 save_path = userdata.unique_path(
                     os.path.join(base_dir, safe_filename(live.get("file_name"), "folder" if is_folder else "unknown_file")))
-            if is_folder:
-                # Jaringan membuat folder tujuan (nama unik) dan mengembalikan path akhirnya.
-                final = self.net.accept_file_offer(sender_id, tid, save_path)
-                if final is None:
-                    live["file_state"] = "failed"
-                    self._file_transfers.pop(tid, None)
-                    self._save_history(target_id)
-                    self._refresh_file_bubble(tid)
-                    return
-                save_path = final
-            live["file_state"] = "waiting"
-            live["content"] = save_path
-            self._recv_file_paths[save_path] = tid
-            if not is_folder:
-                self.net.accept_file_offer(sender_id, tid, save_path)
-            QTimer.singleShot(ACCEPT_STALL_SECONDS * 1000, lambda t=tid: self._fail_if_stalled(t))
+            final = self.net.accept_file_offer(sender_id, tid, save_path)
+            if final is None:
+                live["file_state"] = "failed"
+                self._file_transfers.pop(tid, None)
+            else:
+                live["file_state"] = "waiting"
+                live["content"] = final
+                QTimer.singleShot(ACCEPT_STALL_SECONDS * 1000, lambda t=tid: self._fail_if_stalled(t))
         self._save_history(target_id)
         self._refresh_file_bubble(tid)
 
@@ -167,7 +161,7 @@ class FileTransferMixin:
         filenya masih ada. File tidak langsung terkirim: penerima tetap harus menyetujui tawaran baru."""
         live = self._find_file_msg(peer_id, tid)
         name_ = self._peer_name(peer_id)
-        if live is None or live.get("type") != "file" or not live.get("is_me"):
+        if live is None or live.get("type") not in ("file", "image") or not live.get("is_me"):
             userdata.log(f"[INFO] file_request from {name_} for transfer {tid}: the send bubble was not found "
                          "in the chat with that peer, ignored.")
             self._append_message(peer_id, "System", "text",
@@ -198,8 +192,11 @@ class FileTransferMixin:
                              is_me=False)
         if is_folder:
             self._send_folder_to_active(path, target_id=peer_id)
+        elif live.get("type") == "image":
+            self._send_images_now(peer_id, [path])
         else:
-            self._send_non_image_file("private", path, target_id=peer_id)
+            self._send_non_image_file("private", path, target_id=peer_id,
+                                      is_voicenote=bool(live.get("is_voice")))
 
     def _expire_offer(self, tid: str):
         """Tawaran tidak dijawab sampai batas waktu: pengirim sudah menyerah."""
@@ -253,13 +250,11 @@ class FileTransferMixin:
         return extra
 
     def _start_incoming_file(self, event: dict):
-        """Buat bubble untuk file masuk saat transfernya mulai. None kalau tidak perlu
-        (gambar dibuat saat selesai lewat on_file_received/on_group_file)."""
+        """Buat bubble saat unduhan otomatis mulai. Tawaran manual sudah punya bubble."""
         tid = event["transfer_id"]
         name = event.get("name") or "file"
         is_folder = bool(event.get("is_folder"))
-        if not is_folder and is_image_file(name):
-            return None
+        is_image = not is_folder and is_image_file(name)
         sender_id = event.get("peer_id") or ""
         sender_name = self._peer_name(sender_id)
         if event.get("is_group"):
@@ -270,35 +265,41 @@ class FileTransferMixin:
         else:
             target_id = sender_id
             force_sender = None
+        if self._find_file_msg(target_id, tid) is not None:
+            return None
         self._append_message(
-            target_id, sender_name, "file", event.get("path", ""), is_me=False,
+            target_id, sender_name, "image" if is_image else "file", event.get("path", ""), is_me=False,
             force_sender_id=force_sender, msg_id=tid,
             extra={"file_name": name, "file_size": int(event.get("total") or 0),
                    "file_state": "transferring", "file_done": 0, "transfer_id": tid,
-                   "is_folder": is_folder, **({"is_voice": True} if is_voice_path(event.get("path", "")) else {})},
+                   "is_folder": is_folder, **({"is_voice": True} if is_voice_path(event.get("path", "")) else {}),
+                   **({"image_preview": event.get("image_preview", "")} if is_image else {})},
         )
         self._file_transfers[tid] = {"target_id": target_id, "track_status": False}
-        self._recv_file_paths[event.get("path", "")] = tid
         return self._file_transfers[tid]
 
     def _handle_file_progress(self, event: dict):
         tid, state = event.get("transfer_id"), event.get("state")
         if not tid or not state:
             return
-        batch = self._caption_batches.get(tid)
-        if batch is not None:       # gambar ke grup/broadcast yang menunggu caption
-            if state in ("done", "rejected", "failed"):
-                self._caption_batches.pop(tid, None)
+        finished = state in ("done", "rejected", "failed")
+        if finished:
+            batch = self._caption_batches.pop(tid, None)
+            if batch is not None:
                 self._caption_batch_step(batch, tid, state == "done")
-            return
+        receiving = event.get("direction") == "receive"
         rec = self._file_transfers.get(tid)
         if rec is None:
-            if event.get("direction") != "receive":
+            if not receiving:
                 return
             rec = self._start_incoming_file(event)
             if rec is None:
                 return
         target_id = rec["target_id"]
+        path = event.get("path") if receiving else None
+        if state == "done" and path:
+            key = (event.get("peer_id"), path)
+            self._recv_file_paths[key] = self._recv_file_paths.get(key, 0) + 1
         msg = self._find_file_msg(target_id, tid)
         if msg is None:
             self._file_transfers.pop(tid, None)
@@ -308,16 +309,18 @@ class FileTransferMixin:
         msg["file_done"] = int(event.get("done") or 0)
         if event.get("total"):
             msg["file_size"] = int(event["total"])
-        if event.get("direction") == "receive" and event.get("path"):
-            msg["content"] = event["path"]
+        if path:
+            msg["content"] = path
 
-        if state == "done" and event.get("direction") == "receive" and msg.get("is_voice"):
+        if state == "done":
+            msg.pop("image_preview", None)
+        if state == "done" and receiving and msg.get("is_voice"):
             sender_name = self._peer_name(event.get("peer_id") or "")
             if event.get("is_group") and target_id in self.active_groups:
                 sender_name = f"{sender_name} di {self.active_groups[target_id].get('name', 'Group')}"
             self._notify_new_message(target_id, sender_name, "🎤 Voice message")
 
-        if state in ("done", "rejected", "failed"):
+        if finished:
             self._file_transfers.pop(tid, None)
             if rec["track_status"]:
                 # perbarui label "Terkirim/Gagal" di footer sekaligus menyimpan histori
@@ -327,20 +330,14 @@ class FileTransferMixin:
 
         self._refresh_file_bubble(tid)
 
-    def _handle_file_send_done(self, target_id: str, filepath: str, ok: bool, transfer_id: str = ""):
-        if transfer_id:
-            # File biasa: status akhir sudah datang lewat laporan progres. Ini hanya pengaman
-            # kalau laporan final tidak sampai.
-            if transfer_id in self._file_transfers:
-                msg = self._find_file_msg(target_id, transfer_id) or {}
-                self._handle_file_progress({
-                    "transfer_id": transfer_id, "direction": "send",
-                    "state": "done" if ok else "failed",
-                    "done": msg.get("file_size", 0) if ok else msg.get("file_done", 0),
-                    "total": msg.get("file_size", 0),
-                })
+    def _handle_file_send_done(self, target_id: str, _filepath: str, ok: bool, transfer_id: str):
+        # Pengaman kalau laporan progres final tidak sampai.
+        if transfer_id not in self._file_transfers:
             return
-        if ok:
-            self._append_message(target_id, self.username, "image", filepath, is_me=True)
-        else:
-            self._append_message(target_id, "System", "text", "Failed.", is_me=False)
+        msg = self._find_file_msg(target_id, transfer_id) or {}
+        self._handle_file_progress({
+            "transfer_id": transfer_id, "direction": "send",
+            "state": "done" if ok else "failed",
+            "done": msg.get("file_size", 0) if ok else msg.get("file_done", 0),
+            "total": msg.get("file_size", 0),
+        })

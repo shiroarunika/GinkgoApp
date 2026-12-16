@@ -157,10 +157,11 @@ class SideMenu(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, setup_mode: bool = False):
         super().__init__()
+        self._setup_mode = bool(setup_mode)
         self.username = configreader.username
-        self.setWindowTitle("Ginkgo App")
+        self.setWindowTitle("Ginkgo App - Setup" if self._setup_mode else "Ginkgo App")
         self._saved_state = window_state.restore_geometry(self, WINDOW_WIDTH, WINDOW_HEIGHT)
 
         icon_path = resource_path("assets/icons/icon.ico")
@@ -168,6 +169,17 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(icon_path))
 
         self.setStyleSheet(theme.stylesheet_for("main_window"))
+        self._shutdown_done = False
+        self._tray = None
+        self._tray_hint_shown = False
+        self.side_menu = None
+
+        if self._setup_mode:
+            from ui.pages.setup_wizard import SetupWizard
+            self.setup_wizard = SetupWizard(self)
+            self.setCentralWidget(self.setup_wizard)
+            QApplication.instance().aboutToQuit.connect(self._shutdown)
+            return
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -195,7 +207,6 @@ class MainWindow(QMainWindow):
         self.discovery_app = DiscoveryUI(
             get_net=lambda: getattr(self.chat_app, "net", None),
         )
-        # Remote Desktop shares the existing LANMessenger instance; no second
         # discovery/chat listener is created and chat/file-transfer remain intact.
 
         self.stack.addWidget(self.chat_app)             # index 0
@@ -218,9 +229,6 @@ class MainWindow(QMainWindow):
         QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
 
         # --- System tray: tombol silang menyembunyikan jendela, aplikasi tetap berjalan ---
-        self._shutdown_done = False
-        self._tray = None
-        self._tray_hint_shown = False
         self._setup_tray()
         # Jaring pengaman: apa pun cara aplikasi berhenti (Quit di tray, restart, sesi Windows
         # berakhir), jaringan dihentikan dan data ditulis. _shutdown() aman dipanggil berulang.
@@ -255,7 +263,7 @@ class MainWindow(QMainWindow):
             logo_label.setPixmap(pixmap)
         layout.addWidget(logo_label)
 
-        title_label = QLabel(" GinkgoApp Beta 0.1.47")
+        title_label = QLabel(" GinkgoApp Beta 0.1.48")
         title_label.setFont(qfont("Bold", 8))
         layout.addWidget(title_label)
 
@@ -289,7 +297,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event):
         """Tutup popup kalau user klik di luar popup dan di luar tombol MENU."""
-        if event.type() == QEvent.Type.MouseButtonPress and self.side_menu.isVisible():
+        if event.type() == QEvent.Type.MouseButtonPress and self.side_menu is not None and self.side_menu.isVisible():
             gp = event.globalPosition().toPoint()
             in_menu = self.side_menu.rect().contains(self.side_menu.mapFromGlobal(gp))
             in_menu_button = self.btn_menu.rect().contains(self.btn_menu.mapFromGlobal(gp))
@@ -305,7 +313,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.side_menu.isVisible():
+        if self.side_menu is not None and self.side_menu.isVisible():
             self.side_menu.resize(SIDEMENU_WIDTH, self.height() - TOPBAR_HEIGHT)
 
     # ------------------------------------------------------------------
@@ -361,6 +369,9 @@ class MainWindow(QMainWindow):
 
     def _hide_to_tray(self):
         window_state.save(self, self.chat_app.sidebar_width())
+        net = getattr(getattr(self, "chat_app", None), "net", None)
+        if net is not None:
+            net.set_presence_paused(True)
         self.side_menu.hide()
         self.hide()
         if not self._tray_hint_shown:
@@ -372,6 +383,9 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _show_from_tray(self):
+        net = getattr(getattr(self, "chat_app", None), "net", None)
+        if net is not None:
+            net.set_presence_paused(False)
         if self.isMinimized():
             self.showNormal()
         else:
@@ -401,6 +415,11 @@ class MainWindow(QMainWindow):
         """Tombol silang / Alt+F4 dari user (event spontan) menyembunyikan jendela ke system tray
         dan aplikasi tetap berjalan (pesan tetap diterima, notifikasi tetap muncul). Penutupan dari
         kode (restart, Quit) dan penutupan saat tray tidak ada/dimatikan benar-benar keluar."""
+        if self._setup_mode:
+            self._shutdown()
+            super().closeEvent(event)
+            QApplication.quit()
+            return
         if event.spontaneous() and self._close_to_tray_enabled():
             event.ignore()
             self._hide_to_tray()
@@ -420,14 +439,17 @@ class MainWindow(QMainWindow):
         quick_reply.close_all_quick_replies()
         if self._tray is not None:
             self._tray.hide()          # ikon tidak tertinggal di tray sesudah proses berakhir
-        window_state.save(self, self.chat_app.sidebar_width())
-        if hasattr(self.chat_app, "net"):
-            self.chat_app.net.stop()
-        if hasattr(self.chat_app, "history"):
-            self.chat_app._purge_group_history()
-            self.chat_app.history.stop()    # tulis histori yang masih tertunda di penulis latar
-        if hasattr(self.settings_app, "_running"):
-            self.settings_app._running = False
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None:
+            window_state.save(self, chat_app.sidebar_width())
+            if hasattr(chat_app, "net"):
+                chat_app.net.stop()
+            if hasattr(chat_app, "history"):
+                chat_app._purge_group_history()
+                chat_app.history.stop()    # tulis histori yang masih tertunda di penulis latar
+        settings_app = getattr(self, "settings_app", None)
+        if settings_app is not None and hasattr(settings_app, "_running"):
+            settings_app._running = False
 
     def changeEvent(self, event):
         super().changeEvent(event)

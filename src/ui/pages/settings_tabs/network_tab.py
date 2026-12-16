@@ -3,7 +3,7 @@ import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
     QRadioButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -38,6 +38,21 @@ class NetworkTabMixin:
         self.lbl_running_ports.setWordWrap(True)
         info_lay.addWidget(self.lbl_running_ip)
         info_lay.addWidget(self.lbl_running_ports)
+        info_lay.addWidget(_switch_divider())
+
+        ip_row = QHBoxLayout()
+        ip_row.setSpacing(8)
+        lbl_pref = QLabel("Primary IP:")
+        lbl_pref.setFont(qfont("SemiBold", 9))
+        ip_row.addWidget(lbl_pref)
+        self.combo_primary_ip = QComboBox()
+        self.combo_primary_ip.setMinimumWidth(220)
+        self.combo_primary_ip.currentIndexChanged.connect(self._on_primary_ip_changed)
+        ip_row.addWidget(self.combo_primary_ip, stretch=1)
+        info_lay.addLayout(ip_row)
+        info_lay.addWidget(_hint_label(
+            "Choose which local IP address Ginkgo uses as its primary address (Automatic picks the default LAN adapter)."
+        ))
         sec_running.addWidget(info_card)
 
         sec_disc = _begin_section(root0, "Network discovery")
@@ -128,6 +143,53 @@ class NetworkTabMixin:
 
     def _refresh_network_tab(self):
         sync_switches([(self.sw_ip_reply, ip_reply_presence_enabled())])
+        self._refresh_primary_ip_combo()
+        self._refresh_network_info()
+
+    def _refresh_primary_ip_combo(self):
+        combo = getattr(self, "combo_primary_ip", None)
+        if combo is None:
+            return
+        from networking.shared import list_local_ipv4_interfaces
+        ifaces = list_local_ipv4_interfaces(check_static=False)
+        saved = configreader.get_preferred_ip()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Automatic (default)", "")
+        selected_idx = 0
+        for item in ifaces:
+            ip = item["ip"]
+            tags = []
+            if item.get("is_virtual"):
+                tags.append("Virtual")
+            if item.get("is_lan"):
+                tags.append("LAN")
+            if item.get("is_static"):
+                tags.append("Static")
+            tag_str = f" ({', '.join(tags)})" if tags else ""
+            name = item["iface"]
+            if item.get("is_virtual") and item.get("desc") and item["desc"] != name:
+                name = f"{name} · {item['desc']}"
+            label = f"{ip}  —  {name}{tag_str}"
+            combo.addItem(label, ip)
+            if saved and ip == saved:
+                selected_idx = combo.count() - 1
+        if saved and selected_idx == 0:
+            combo.addItem(f"{saved}  —  (offline / saved)", saved)
+            selected_idx = combo.count() - 1
+        combo.setCurrentIndex(selected_idx)
+        combo.blockSignals(False)
+
+    def _on_primary_ip_changed(self, _index: int):
+        combo = getattr(self, "combo_primary_ip", None)
+        if combo is None:
+            return
+        ip = combo.currentData() or ""
+        try:
+            configreader.set_preferred_ip(ip)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to save the primary IP setting:\n{e}")
+            return
         self._refresh_network_info()
 
     def _run_net_job(self, fn, on_done):

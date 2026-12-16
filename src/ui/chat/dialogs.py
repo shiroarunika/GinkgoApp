@@ -280,7 +280,7 @@ class PeerProfileDialog(_OverlayDialog):
 
     def __init__(self, host: QWidget, name: str, pixmap, show_notification: bool,
                  hide_toast: bool, notification_sound: bool, on_change, global_off: bool = False,
-                 close_text: str = "Close"):
+                 close_text: str = "Close", security_status: dict = None):
         super().__init__(host, "", card_width=340)
         # Judul bawaan basis tidak dipakai: foto harus paling atas.
         first = self._layout.takeAt(0)
@@ -316,6 +316,40 @@ class PeerProfileDialog(_OverlayDialog):
         if global_off:
             self._layout.addWidget(self._label(
                 "Notifications are turned off in Settings, so these options have no effect.", size=11))
+
+        if security_status is not None:
+            self._layout.addSpacing(4)
+            sec_box = QFrame()
+            sec_box.setStyleSheet("QFrame { background: transparent; border: none; }")
+            sec_lay = QVBoxLayout(sec_box)
+            sec_lay.setContentsMargins(0, 4, 0, 0)
+            sec_lay.setSpacing(4)
+            title_lbl = self._label("Verified Security", size=11, subtle=False, bold=True)
+            sec_lay.addWidget(title_lbl)
+
+            ed_txt = "Verified" if security_status.get("ed25519") else "Unverified"
+            if security_status.get("forward_secrecy"):
+                fs_txt = "Verified"
+            elif security_status.get("fs_bypass"):
+                fs_txt = "Allowed"
+            else:
+                fs_txt = "Unverified"
+            e2e_txt = "Verified" if security_status.get("e2e_ip_id") else "Unverified"
+
+            for item_name, item_val in (
+                ("Ed25519", ed_txt),
+                ("Forward Secrecy", fs_txt),
+                ("E2E IP + ID", e2e_txt),
+            ):
+                row_l = QHBoxLayout()
+                row_l.setContentsMargins(0, 0, 0, 0)
+                k_lbl = self._label(item_name, size=11, subtle=True)
+                v_lbl = self._label(item_val, size=11, subtle=False)
+                row_l.addWidget(k_lbl)
+                row_l.addStretch(1)
+                row_l.addWidget(v_lbl)
+                sec_lay.addLayout(row_l)
+            self._layout.addWidget(sec_box)
 
         close = QPushButton(close_text)
         close.setCursor(Qt.CursorShape.PointingHandCursor)

@@ -24,9 +24,12 @@ from .reactions import ReactionService
 from .presence import PresenceService
 from .cipher import SecureChannel
 from .shared import (INVITE_FP_SOURCE, NET_WATCH_INTERVAL, PEERS_FILE, set_channel,
-                     check_ports_available, get_broadcast_addr, get_local_ip, get_netmask,
-                     fingerprint_hex, identity_available, identity_error, is_usable_ip, make_invite_token,
-                     my_public_key_b64, parse_fingerprint, parse_invite_token, run_async)
+                     check_ports_available, exchange_epk_tcp, forward_secrecy_strict,
+                     get_broadcast_addr, get_local_ip, get_netmask,
+                     fingerprint_hex, identity_available, identity_error, is_any_local_lan_ip,
+                     is_usable_ip, make_invite_token,
+                     my_public_key_b64, parse_fingerprint, parse_invite_token, run_async,
+                     udp_broadcast_enabled)
 
 from config import reader as configreader
 from data import userdata as userdata
@@ -56,8 +59,9 @@ class LANMessenger:
         self._lan_mask = None             # (local_ip, netmask) terakhir; netmask dihitung sekali per IP
         self.registry = PeerRegistry(PEERS_FILE)
         self.registry.lan_provider = self._lan_info     # dasar penentuan peer VPN (peers.py: view)
+        self.registry._presence.all_lan_provider = is_any_local_lan_ip
         # Enkripsi per pasangan peer (X25519 + HKDF + ChaCha20-Poly1305), dipakai semua service
-        self.channel = SecureChannel(self.ctx.my_id, self.registry)
+        self.channel = SecureChannel(self.ctx.my_id, self.registry, strict_fs_fn=forward_secrecy_strict)
         set_channel(self.channel)
         self.files = FileTransferService(self.ctx, self.registry)
         self.discovery = DiscoveryService(self.ctx, self.registry, on_pp_stale=self.files.request_pp_if_stale)
@@ -70,6 +74,7 @@ class LANMessenger:
         self._net_state = None            # IP terakhir yang teramati; None = jaringan mati
         self._net_lock = threading.Lock()
         self._net_changed_at = 0.0        # waktu (epoch) jaringan KITA terakhir putus / kembali / ganti
+        self._background_paused = False
 
         # Listener pesan adalah pintu masuk semua paket kontrol; service lain
         # mendaftarkan tipe paket miliknya ke sana.
@@ -193,7 +198,7 @@ class LANMessenger:
         self.calls.hang_up(call_id)
 
     def announce(self):
-        """Umumkan hello (detik 0, 1, 3). Dipakai sesudah ganti nama/foto atau IP berubah."""
+        """Umumkan hello (detik 0 dan 2). Dipakai sesudah ganti nama/foto atau IP berubah."""
         self.discovery.announce()
 
     # ------------------------------------------------------------------
@@ -206,7 +211,7 @@ class LANMessenger:
     def _check_network_change(self) -> bool:
         """Bandingkan IP sekarang dengan yang terakhir teramati. Kalau jaringan baru KEMBALI
         (termasuk dengan IP yang sama) atau IP/broadcast berubah: perbarui IP, buat ulang socket
-        UDP, umumkan hello, dan sapu subnet. True kalau itu terjadi.
+        UDP, lalu umumkan hello. True kalau itu terjadi.
         Tanpa ini PC yang kabelnya baru disambung tetap memakai IP/socket lama: paketnya ditolak
         peer atau tidak pernah diterima, dan hanya restart app yang memperbaiki."""
         with self._net_lock:
@@ -231,17 +236,19 @@ class LANMessenger:
                     and broadcast == self.ctx.broadcast_addr):
                 return False
             self.ctx.update_network(ip, broadcast)
-        self.discovery.restart_sockets()
-        self.discovery.announce()
-        self.discovery.sweep()
+        self.channel.ephemeral.rotate()
+        if self.discovery.restart_sockets() and udp_broadcast_enabled():
+            self.discovery.announce()
         return True
 
     def _net_watch(self):
         """Thread latar: cek perubahan jaringan tiap NET_WATCH_INTERVAL detik (murah: UDP connect
-        tidak mengirim paket). Ini BUKAN siaran berkala; paket baru keluar hanya saat jaringan berubah."""
+        tidak mengirim paket) dan rotasi berkala Forward Secrecy tiap 1 jam (tanpa broadcast UDP berkala)."""
         while not self.ctx.wait(NET_WATCH_INTERVAL):
             try:
                 self._check_network_change()
+                if self.channel.ephemeral.maybe_rotate():
+                    userdata.log("[INFO] Forward Secrecy ephemeral key rotated (1h interval).")
             except Exception as e:
                 userdata.log_exception("Network monitor failed", e, "WARN")
 
@@ -250,22 +257,20 @@ class LANMessenger:
         return self._check_network_change()
 
     def refresh_discovery(self):
-        """Tombol Refresh: seperti app baru menyala. Hitung ulang IP, buat ulang socket UDP, umumkan
-        hello (detik 0, 1, 3), dan sapu subnet dengan hello unicast. Berjalan di thread latar."""
         run_async(self._refresh_discovery)
 
     def _refresh_discovery(self):
         try:
             with self._net_lock:
+                self._lan_mask = None
                 ip = self._current_ip()
                 if ip != self._net_state:
                     self._net_changed_at = time.time()
                 self._net_state = ip
                 if ip is not None:
                     self.ctx.update_network(ip, get_broadcast_addr(ip, get_netmask(ip)))
-            self.discovery.restart_sockets()
-            self.discovery.announce()
-            self.discovery.sweep()
+            if self.discovery.restart_sockets() and udp_broadcast_enabled():
+                self.discovery.announce()
         except Exception as e:
             userdata.log_exception("Discovery refresh failed", e, "WARN")
 
@@ -457,9 +462,64 @@ class LANMessenger:
         online, fingerprint, pending_fingerprint, pending_ip)."""
         return self.registry.list_identity_peers()
 
+    def get_peer_security_status(self, peer_id: str) -> dict:
+        """Return verification status badges and FS state for `peer_id`."""
+        info = self.registry.get_key_info(peer_id)
+        if not info:
+            return {
+                "ed25519": False,
+                "forward_secrecy": False,
+                "e2e_ip_id": False,
+                "fs_bypass": False,
+                "fs_unverified": False,
+                "fs_verify_failed": False,
+            }
+        ed_ok = info["state"] == "trusted"
+        has_fs = bool(info.get("has_fs"))
+        fs_bypass = bool(info.get("fs_bypass"))
+        fs_verify_failed = bool(info.get("fs_verify_failed"))
+        e2e_ok = bool(ed_ok and info.get("has_xpk") and info.get("ip_valid"))
+        strict = forward_secrecy_strict()
+        fs_unverified = bool(strict and not fs_bypass and (not ed_ok or not has_fs))
+        return {
+            "ed25519": ed_ok,
+            "forward_secrecy": bool(ed_ok and has_fs and not fs_bypass),
+            "e2e_ip_id": e2e_ok,
+            "fs_bypass": fs_bypass,
+            "fs_unverified": fs_unverified,
+            "fs_verify_failed": fs_verify_failed,
+        }
+
+    def verify_peer_secrecy(self, peer_id: str) -> bool:
+        """Retry Ed25519 + Forward Secrecy key exchange from scratch (clears fs_bypass)."""
+        self.registry.set_fs_bypass(peer_id, False)
+        ip = self.registry.reachable_ip(peer_id)
+        if ip:
+            try:
+                self.discovery.hello_to(ip, invited=False)
+            except Exception:
+                pass
+            if exchange_epk_tcp(ip, peer_id=peer_id, timeout=3.0):
+                _epk, _prev, _bypass, trusted = self.registry.get_fs_info(peer_id)
+                if trusted and _epk:
+                    self.registry.set_fs_verify_failed(peer_id, False)
+                    return True
+        self.registry.set_fs_verify_failed(peer_id, True)
+        return False
+
+    def allow_chat_without_fs(self, peer_id: str) -> bool:
+        """Disable Forward Secrecy requirement for this single peer."""
+        return self.registry.set_fs_bypass(peer_id, True)
+
+    def allow_fs_downgrade(self, peer_id: str) -> bool:
+        """Accept a peer whose epk disappeared while Forward Secrecy is required."""
+        return self.registry.allow_fs_downgrade(peer_id)
+
     def set_presence_paused(self, paused: bool):
-        """True saat jendela di-minimize: peer aktif tidak di-ping. False: lanjut + cek ulang."""
+        """True saat jendela di-minimize/tray: jeda aktivitas keluar periodik. False: lanjut + cek ulang."""
+        self._background_paused = bool(paused)
         self.presence.set_paused(paused)
+        self.groups.set_paused(paused)
 
     # ------------------------------------------------------------------
     # Peers
@@ -554,19 +614,24 @@ class LANMessenger:
         self.mark_engaged([peer_id])
         return self.files.request_file(peer_id, transfer_id)
 
-    def send_file(self, peer_id, filepath, is_pp=False, transfer_id=None, is_voicenote=False):
+    def send_file(self, peer_id, filepath, is_pp=False, transfer_id=None, is_voicenote=False,
+                  image_preview=""):
         if not is_pp:
             self.mark_engaged([peer_id])
-        return self.files.send_file(peer_id, filepath, is_pp, transfer_id, is_voicenote=is_voicenote)
+        return self.files.send_file(peer_id, filepath, is_pp, transfer_id,
+                                    is_voicenote=is_voicenote, image_preview=image_preview)
 
-    def send_group_file(self, group_id, members_ids, filepath, transfer_id=None, is_voicenote=False):
+    def send_group_file(self, group_id, members_ids, filepath, transfer_id=None, is_voicenote=False,
+                        image_preview=""):
         self.mark_engaged(members_ids)
         return self.files.send_group_file(group_id, members_ids, filepath, transfer_id,
-                                          is_voicenote=is_voicenote)
+                                          is_voicenote=is_voicenote, image_preview=image_preview)
 
-    def send_broadcast_file(self, target_ips, filepath, transfer_id=None, is_voicenote=False):
+    def send_broadcast_file(self, target_ips, filepath, transfer_id=None, is_voicenote=False,
+                            image_preview=""):
         self._engage_ips(target_ips)
-        return self.files.send_broadcast_file(target_ips, filepath, transfer_id, is_voicenote=is_voicenote)
+        return self.files.send_broadcast_file(target_ips, filepath, transfer_id,
+                                             is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_folder(self, peer_id, folder, transfer_id=None):
         self.mark_engaged([peer_id])

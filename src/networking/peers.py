@@ -12,6 +12,8 @@ from .peer_trust import (GROUP_FP_TTL, MAX_EXPECTED_FP, AdmitResult, PeerTrustMa
 from .shared import (KEY_CONFLICT_RENOTIFY, MAX_PEERS, NEW_PEERS_GLOBAL, NEW_PEERS_PER_IP,
                      NEW_PEERS_PER_IP_WINDOW, PEERS_FILE)
 
+EPK_PROBE_COOLDOWN = 60.0
+
 STATUS_ONLINE = "online"
 STATUS_OFFLINE = "offline"
 STATUS_UNKNOWN = "unknown"
@@ -28,6 +30,7 @@ class PeerRegistry:
     def __init__(self, peers_file: str = PEERS_FILE):
         self.peers = {}
         self.lock = threading.Lock()
+        self.on_peer_admitted = None
         self._store = PeerStore(peers_file, self.peers, self.lock)
         self._trust = PeerTrustManager(self.peers, self.lock)
         self._presence = PeerPresenceManager(self.peers, self.lock)
@@ -171,10 +174,11 @@ class PeerRegistry:
         found.sort(key=lambda t: (t[0], t[1]), reverse=True)
         return [(pid, xpk) for _online, _seen, pid, xpk in found]
 
-    def admit(self, peer_id: str, username: str, ip: str, pp_ver=None,
+    def admit(self, peer_id: str, username: str | None, ip: str, pp_ver=None,
               pk=None, ts=None, require_signed: bool = False, xpk=None,
               roaming: bool = False, ip_mismatch: bool = False,
-              invited: bool = False) -> AdmitResult:
+              invited: bool = False, epk=None, fs_strict: bool = False,
+              ignore_key_change: bool = False) -> AdmitResult:
         """Gerbang TOFU + mark_seen dalam SATU operasi atomik di bawah lock."""
         with self.lock:
             existing = self.peers.get(peer_id)
@@ -190,7 +194,11 @@ class PeerRegistry:
                 extra = None if (existing and existing.get("key_state")) else {"key_state": "unverified"}
             else:
                 if stored is not None and stored != pk:
-                    return conflict_locked(existing, pk, xpk, renotify_cooldown=KEY_CONFLICT_RENOTIFY)
+                    if not ignore_key_change:
+                        return conflict_locked(existing, pk, xpk, renotify_cooldown=KEY_CONFLICT_RENOTIFY)
+                    # Low security preset: accept new Ed25519 key silently without warning.
+                    for field in ("_pending_pk", "_pending_xpk", "_pending_pk_notified"):
+                        existing.pop(field, None)
                 if ip_mismatch:
                     return _rejected("ip_mismatch")
                 if stored is None and not self._trust.fp_expectation_ok_locked(peer_id, pk):
@@ -208,6 +216,25 @@ class PeerRegistry:
                 extra = {"pubkey": pk, "key_state": "trusted"}
                 if xpk is not None:
                     extra["xpk"] = xpk
+                if epk is not None:
+                    extra["epk_status"] = "epk"
+                else:
+                    prev_status = (existing or {}).get("epk_status") or "unknown"
+                    if prev_status == "epk":
+                        if fs_strict and not (existing or {}).get("fs_bypass"):
+                            now = time.monotonic()
+                            prev_dg = existing.get("_pending_fs_downgrade")
+                            existing["_pending_fs_downgrade"] = True
+                            notify = False
+                            if not prev_dg:
+                                existing["_pending_fs_downgrade_notified"] = now
+                                notify = True
+                            elif now - existing.get("_pending_fs_downgrade_notified", now) >= KEY_CONFLICT_RENOTIFY:
+                                existing["_pending_fs_downgrade_notified"] = now
+                                notify = True
+                            return _rejected("fs_downgrade", notify=notify)
+                    else:
+                        extra["epk_status"] = "legacy"
 
             gone = self._presence._auto_removed.get(peer_id) if existing is None else None
             if gone is not None and gone[0] == pk:
@@ -218,6 +245,9 @@ class PeerRegistry:
                     new_per_ip=NEW_PEERS_PER_IP, window=NEW_PEERS_PER_IP_WINDOW):
                 return _rejected("limited")
 
+            if username is None:
+                # Pertahankan nama dari discovery UDP saat menerima TCP EPK.
+                username = (existing or {}).get("username") or peer_id[:8]
             info, is_new, was_offline, changed = self._presence.mark_seen_locked(
                 peer_id, username, ip, pp_ver, extra, invited=invited)
             if is_new:
@@ -231,9 +261,28 @@ class PeerRegistry:
             info.pop("_pending_ip", None)
             info.pop("_pending_ip_notified", None)
             info.pop("_pending_invite_ip", None)
+            if pk is not None and epk is not None:
+                cur_epk = info.get("_epk")
+                if cur_epk and cur_epk != epk:
+                    info["_prev_epk"] = cur_epk
+                info["_epk"] = epk
+                info.pop("_fs_verify_failed", None)
+                info.pop("_pending_fs_downgrade", None)
+                info.pop("_pending_fs_downgrade_notified", None)
+                info.pop("_epk_probe_failed_at", None)
             if pk is not None and ts is not None:
                 info["_last_ts"] = ts
             return AdmitResult("ok", False, info, is_new, was_offline, changed)
+
+    def publish_admission(self, peer_id: str, result: AdmitResult):
+        """Simpan perubahan discovery dan laporkan ke UI setelah lock admit dilepas."""
+        if not result.changed:
+            return
+        # Pin TOFU pada kontak pertama harus langsung ditulis.
+        self.save(immediate=result.is_new)
+        callback = self.on_peer_admitted
+        if callback:
+            callback(peer_id, result)
 
     def depart(self, peer_id: str, pk: str, ts: int) -> bool:
         """Peer menyiarkan 'bye'. True kalau status berubah ke offline."""
@@ -266,6 +315,104 @@ class PeerRegistry:
                 return False
             info[key] = value
             return True
+
+    def get_epk_status(self, peer_id: str) -> str:
+        with self.lock:
+            info = self.peers.get(peer_id)
+            return (info.get("epk_status") or "unknown") if info is not None else "unknown"
+
+    def can_probe_epk(self, peer_id: str, cooldown: float = EPK_PROBE_COOLDOWN) -> bool:
+        """True only if peer may be probed via TCP for epk (never for legacy, 60s negative-cached)."""
+        now = time.monotonic()
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is None or info.get("blocked"):
+                return False
+            if (info.get("epk_status") or "unknown") == "legacy":
+                return False
+            if info.get("_epk") or info.get("fs_bypass"):
+                return False
+            failed_at = info.get("_epk_probe_failed_at")
+            if failed_at is not None and (now - failed_at) < cooldown:
+                return False
+            return True
+
+    def mark_epk_probe_failed(self, peer_id: str):
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is not None:
+                info["_epk_probe_failed_at"] = time.monotonic()
+
+    def allow_fs_downgrade(self, peer_id: str) -> bool:
+        """Accept a peer that downgraded from epk -> non-FS (sets fs_bypass=True)."""
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is None:
+                return False
+            info["fs_bypass"] = True
+            info.pop("_pending_fs_downgrade", None)
+            info.pop("_pending_fs_downgrade_notified", None)
+            info.pop("_fs_verify_failed", None)
+        self.save(immediate=True)
+        return True
+
+    def get_fs_info(self, peer_id: str) -> tuple:
+        """Return (epk_b64, prev_epk_b64, fs_bypass, trusted)."""
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is None:
+                return (None, None, False, False)
+            return (
+                info.get("_epk"),
+                info.get("_prev_epk"),
+                bool(info.get("fs_bypass")),
+                info.get("key_state") == "trusted",
+            )
+
+    def set_fs_bypass(self, peer_id: str, enabled: bool) -> bool:
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is None:
+                return False
+            if enabled:
+                info["fs_bypass"] = True
+                info.pop("_fs_verify_failed", None)
+            else:
+                info.pop("fs_bypass", None)
+        self.save(immediate=True)
+        return True
+
+    def set_fs_verify_failed(self, peer_id: str, failed: bool) -> bool:
+        with self.lock:
+            info = self.peers.get(peer_id)
+            if info is None:
+                return False
+            if failed:
+                info["_fs_verify_failed"] = True
+            else:
+                info.pop("_fs_verify_failed", None)
+            return True
+
+    def apply_epk_bundle(self, bundle: dict, ip: str, require_signed: bool = False, allow_roaming: bool = True) -> bool:
+        """Admit a peer from a verified TCP epk_bundle and update its RAM-only _epk."""
+        if not isinstance(bundle, dict):
+            return False
+        peer_id = bundle.get("id")
+        pk = bundle.get("pk")
+        xpk = bundle.get("xpk")
+        epk = bundle.get("epk")
+        ts = bundle.get("ts")
+        if not peer_id or not pk or not epk:
+            return False
+        res = self.admit(
+            peer_id, None, ip, pk=pk, ts=ts,
+            require_signed=require_signed, xpk=xpk,
+            roaming=allow_roaming, epk=epk,
+        )
+        if res.verdict != "ok":
+            return False
+        self.publish_admission(peer_id, res)
+        return True
 
     # ------------------------------------------------------------------
     # Kunci & blokir (dipanggil UI lewat LANMessenger)

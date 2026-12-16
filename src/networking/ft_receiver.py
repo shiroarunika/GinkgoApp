@@ -7,14 +7,15 @@ import uuid
 
 from data import userdata as userdata
 
-from .cipher import PREFIX_LEN
+from .cipher import FS_FILE_PREFIX_LEN, FS_MAGIC, PREFIX_LEN, UnknownEpkError
 from .folder import safe_relpath
 from .ft_helpers import (LISTEN_MAX_ACCEPT_ERRORS, LISTEN_RETRY_MAX, LISTEN_RETRY_MIN,
                          MAX_CONCURRENT_RECEIVES, MAX_DATA_FRAME, MAX_HEADER_FRAME,
                          Throttle, claim_unique_path, recv_frame,
                          remove_stale_profile_files)
 from .sanitize import MAX_ID_LEN, clean_str, looks_like_image, looks_like_voicenote, safe_filename
-from .shared import FILE_PORT, _recv_exact, get_channel, prepare_listen_socket, run_async
+from .shared import (EPK_RESP_MAGIC, FILE_PORT, _recv_exact, get_channel, make_epk_bundle,
+                     prepare_listen_socket, run_async)
 
 
 class FileReceiver:
@@ -105,9 +106,22 @@ class FileReceiver:
 
     def _decrypt_header(self, conn: socket.socket, ip: str):
         prefix = _recv_exact(conn, PREFIX_LEN)
+        if prefix[:4] == FS_MAGIC:
+            prefix += _recv_exact(conn, FS_FILE_PREFIX_LEN - PREFIX_LEN)
         header_ct = recv_frame(conn, MAX_HEADER_FRAME)
         try:
             candidates = get_channel().file_openers_for_ip(ip, prefix)
+        except UnknownEpkError as e:
+            userdata.log(f"[INFO] File EPK desync from {ip}: {e}; sending fresh EPK.")
+            try:
+                ch = get_channel()
+                epk_b64 = ch.ephemeral.current_public_b64()
+                if epk_b64:
+                    body = EPK_RESP_MAGIC + make_epk_bundle(ch._my_id, epk_b64)
+                    conn.sendall(len(body).to_bytes(4, "big") + body)
+            except Exception:
+                pass
+            return None, None, None
         except Exception as e:
             userdata.log(f"[WARN] File data connection from {ip} rejected: {e}")
             return None, None, None
@@ -160,11 +174,12 @@ class FileReceiver:
             throttle = Throttle()
             if not is_pp:
                 base_event = dict(
-                    transfer_id=transfer_id, direction="receive", name=safe_filename(filename),
+                    transfer_id=transfer_id, direction="receive", name=entry.get("name") or safe_filename(filename),
                     peer_id=sender_id, is_group=is_group, group_id=group_id,
                     path=save_path, total=filesize,
                 )
-                self._emit_progress(state="transferring", done=0, **base_event)
+                self._emit_progress(state="transferring", done=0,
+                                    image_preview=entry.get("image_preview", ""), **base_event)
 
             conn.settimeout(60.0)
             received = 0

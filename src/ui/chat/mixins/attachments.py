@@ -11,6 +11,7 @@ from networking.folder import MAX_FOLDER_DEPTH, MAX_FOLDER_FILES, scan_folder
 
 from ..helpers import classify_target, is_image_file
 from ..constants import MULTI_TARGET_KINDS
+from ..thumbnails import make_image_preview
 
 FOLDER_MODE_SECONDS = 15  # tombol folder kembali jadi tombol emoji kalau tidak dipakai
 MAX_STAGED_IMAGES = 8     # gambar yang boleh menunggu di pratinjau untuk satu pesan
@@ -183,46 +184,59 @@ class AttachmentMixin:
     def _send_images_now(self, target_id: str, paths, caption: str = "", reply=None):
         """Kirim gambar ke target. Caption (pesan teks biasa) baru dikirim SETELAH semua gambar
         selesai terkirim, supaya penerima melihat gambar dulu lalu caption-nya."""
-        paths = [p for p in paths if os.path.isfile(p)]
-        if not paths:
+        kind = classify_target(target_id)
+        private = kind == "private"
+        items = []
+        for path in paths:
+            if not os.path.isfile(path):
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            xid = uuid.uuid4().hex
+            self._append_message(
+                target_id, self.username, "image", path, is_me=True, msg_id=xid, track_status=private,
+                extra={"file_name": os.path.basename(path), "file_size": size, "file_state": "queued",
+                       "file_done": 0, "transfer_id": xid},
+            )
+            self._file_transfers[xid] = {"target_id": target_id, "track_status": private}
+            items.append((xid, path, make_image_preview(path)))
+        if not items:
             if caption and self.active_peer_id == target_id and not self.text_input.toPlainText():
                 self.text_input.setPlainText(caption)
             return
-        kind = classify_target(target_id)
 
         if kind in MULTI_TARGET_KINDS:
             members = self._members_for(kind, target_id)
-            batch = _CaptionBatch(target_id, caption, reply) if caption else None
-            for path in paths:
-                xid = uuid.uuid4().hex
-                started = False
+            if caption:
+                batch = _CaptionBatch(target_id, caption, reply)
+                batch.waiting.update(xid for xid, _path, _preview in items)
+                self._caption_batches.update(dict.fromkeys(batch.waiting, batch))
+            for xid, path, preview in items:
                 if kind == "group":
-                    self.net.send_group_file(target_id, members, path, transfer_id=xid)
-                    started = True
-                elif members:
-                    self.net.send_broadcast_file(members, path, transfer_id=xid)
-                    started = True
-                self._append_message(target_id, self.username, "image", path, is_me=True)
-                if batch is not None and started:
-                    batch.waiting.add(xid)
-                    self._caption_batches[xid] = batch
-            if batch is not None and not batch.waiting:      # tidak ada pengiriman yang berjalan
-                self._finish_caption(target_id, caption, reply, True)
+                    self.net.send_group_file(target_id, members, path, transfer_id=xid, image_preview=preview)
+                else:
+                    self.net.send_broadcast_file(members, path, transfer_id=xid, image_preview=preview)
             return
 
-        # Private: satu thread, gambar satu per satu (urutan bubble tetap), lalu caption.
+        # Private: satu thread, gambar satu per satu, lalu caption.
         job_id = uuid.uuid4().hex
         if caption:
             self._caption_jobs[job_id] = (caption, reply)
 
-        def worker(tid=target_id, items=list(paths), job=job_id, has_caption=bool(caption)):
+        def worker():
             any_ok = False
-            for path in items:
-                ok = self.net.send_file(tid, path)
+            for xid, path, preview in items:
+                try:
+                    ok = self.net.send_file(target_id, path, transfer_id=xid, image_preview=preview)
+                except Exception as e:
+                    userdata.log_exception(f"Could not send image {os.path.basename(path)!r}", e, "WARN")
+                    ok = False
                 any_ok = any_ok or ok
-                self.signals.file_send_done.emit(tid, path, ok, "")
-            if has_caption:
-                self.signals.caption_ready.emit(tid, job, any_ok)
+                self.signals.file_send_done.emit(target_id, path, ok, xid)
+            if caption:
+                self.signals.caption_ready.emit(target_id, job_id, any_ok)
 
         threading.Thread(target=worker, daemon=True).start()
 

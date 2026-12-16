@@ -291,8 +291,8 @@ class Lan:
                     conn, addr = sock.accept()
                 except OSError:
                     return
-                threading.Thread(target=self.nodes[node_id]._receiver.receive_file, args=(conn, addr),
-                                 daemon=True).start()
+                threading.Thread(target=self.nodes[node_id]._receiver.receive_file,
+                                 args=(conn, (self.SENDER_IP, addr[1])), daemon=True).start()
         threading.Thread(target=loop, daemon=True).start()
 
     def close(self):

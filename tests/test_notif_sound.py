@@ -420,7 +420,7 @@ def test_preload_loads_once_and_none_clears_it(qapp, tmp_path):
     player = NotificationSoundPlayer()
     wav = make_wav(tmp_path / "p.wav", 1)
     player.preload(wav)
-    assert player._loaded == wav and player._player.source().toLocalFile() == wav
+    assert player._loaded == wav and os.path.normpath(player._player.source().toLocalFile()) == os.path.normpath(wav)
     player.preload(None)
     assert player._loaded == "" and player._player.source().isEmpty()
 

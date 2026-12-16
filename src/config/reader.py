@@ -372,8 +372,10 @@ if config.has_option('rootacc', 'uuid'):
     config.remove_option('rootacc', 'uuid')
     save_config()
 
+_defer_secrets = os.environ.get("GINKGO_SETUP_MODE") == "1"
+
 my_uuid = _get_secret('uuid')
-if not my_uuid:
+if not my_uuid and not _defer_secrets:
     my_uuid = _migrated_uuid or _uuid_module.uuid4().hex
     _set_secret('uuid', my_uuid)
 
@@ -423,7 +425,46 @@ def _load_or_create_identity_key() -> str:
     _set_secret('ed25519_private_key', value)
     return value
 
-ed25519_private_key = _load_or_create_identity_key()
+ed25519_private_key = _get_secret('ed25519_private_key') if _defer_secrets else _load_or_create_identity_key()
+
+
+def _load_or_create_x25519_key() -> str:
+    """Independent static X25519 private key (32 bytes base64 in secrets.dat), NOT derived from Ed25519."""
+    stored = _get_secret('x25519_private_key')
+    if stored:
+        return stored
+    if not _fernet_available:
+        return ""
+    try:
+        import base64 as _base64
+        from cryptography.hazmat.primitives import serialization as _serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey as _X25519PrivateKey
+        raw = _X25519PrivateKey.generate().private_bytes(
+            _serialization.Encoding.Raw,
+            _serialization.PrivateFormat.Raw,
+            _serialization.NoEncryption(),
+        )
+    except Exception as e:
+        userdata.log(f"[WARN] Failed to create the X25519 static key: {type(e).__name__}: {e}")
+        return ""
+    value = _base64.b64encode(raw).decode("ascii")
+    _set_secret('x25519_private_key', value)
+    return value
+
+
+x25519_private_key = _get_secret('x25519_private_key') if _defer_secrets else _load_or_create_x25519_key()
+
+
+def ensure_identity_secrets():
+    """Create and persist uuid, Ed25519, and X25519 keys into secrets.dat if deferred during first-run setup."""
+    global my_uuid, ed25519_private_key, x25519_private_key
+    if not my_uuid:
+        my_uuid = _migrated_uuid or _uuid_module.uuid4().hex
+        _set_secret('uuid', my_uuid)
+    if not ed25519_private_key:
+        ed25519_private_key = _load_or_create_identity_key()
+    if not x25519_private_key:
+        x25519_private_key = _load_or_create_x25519_key()
 
 # Port
 discovery_portu1 = config['network']['discovery_port']
@@ -757,6 +798,21 @@ def set_udp_broadcast_enabled(enabled: bool):
     save_config()
 
 
+# --- FORWARD SECRECY (Security: strict mode on/off; default False) ---
+def get_forward_secrecy_enabled() -> bool:
+    try:
+        return config.getboolean('security', 'forward_secrecy', fallback=False)
+    except Exception:
+        return False
+
+
+def set_forward_secrecy_enabled(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'forward_secrecy', 'true' if enabled else 'false')
+    save_config()
+
+
 # --- REMOVE STALE PEERS AFTER 30 DAYS (Privacy: default False) ---
 def get_remove_stale_peers_30d() -> bool:
     try:
@@ -850,3 +906,71 @@ def set_quick_reply_mode(mode: str):
 
 
 quick_reply_mode = get_quick_reply_mode()
+
+
+# --- SETUP / SECURITY / NETWORK EXTENSIONS ---
+def get_allow_broadcast_discovery() -> bool:
+    """True = reply to UDP broadcast discovery from other peers; False = hidden from broadcast search."""
+    try:
+        return config.getboolean('security', 'allow_broadcast_discovery', fallback=True)
+    except Exception:
+        return True
+
+
+def set_allow_broadcast_discovery(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'allow_broadcast_discovery', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_ignore_key_change() -> bool:
+    """True (Low security preset) = auto-accept Ed25519 key changes without security warning."""
+    try:
+        return config.getboolean('security', 'ignore_key_change', fallback=False)
+    except Exception:
+        return False
+
+
+def set_ignore_key_change(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'ignore_key_change', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_preferred_ip() -> str:
+    """Preferred primary local IPv4 address (empty = automatic)."""
+    try:
+        return config.get('network', 'preferred_ip', fallback='').strip()
+    except Exception:
+        return ''
+
+
+def set_preferred_ip(ip: str):
+    if not config.has_section('network'):
+        config.add_section('network')
+    config.set('network', 'preferred_ip', (ip or '').strip())
+    save_config()
+
+
+def set_username(name: str):
+    global username
+    clean = (name or '').strip()
+    if not clean:
+        return
+    if not config.has_section('rootacc'):
+        config.add_section('rootacc')
+    config.set('rootacc', 'username', clean)
+    username = clean
+    save_config()
+
+
+def set_theme(theme_name: str):
+    global current_theme
+    val = 'white' if (theme_name or '').strip().lower() == 'white' else 'dark'
+    if not config.has_section('theme'):
+        config.add_section('theme')
+    config.set('theme', 'current_theme', val)
+    current_theme = val
+    save_config()

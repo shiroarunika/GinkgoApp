@@ -78,7 +78,7 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         )
         self.bubble_by_msg_id = {}       # msg_id -> QWidget bubble (untuk scroll-to saat klik quote)
         self._file_transfers = {}        # transfer_id -> {"target_id", "track_status"} untuk transfer file yang masih berjalan
-        self._recv_file_paths = {}       # path file diterima -> transfer_id (mencegah bubble ganda)
+        self._recv_file_paths = {}       # (sender_id, path akhir) -> jumlah callback selesai yang ditunggu
 
         # --- Reply/Quote state ---
         self.reply_target = None         # dict {"msg_id","sender","preview"} - pesan yang sedang dibalas, atau None

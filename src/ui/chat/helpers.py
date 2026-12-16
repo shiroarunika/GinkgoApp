@@ -8,6 +8,7 @@ import re
 from html import escape as _html_escape
 
 from data import userdata as userdata
+from networking.sanitize import IMAGE_EXTENSIONS
 from utils import icons as icons
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap, QPainter, QPainterPath
@@ -18,7 +19,6 @@ from PySide6.QtWidgets import QLabel, QMessageBox
 # (akan jadi impor melingkar).
 AVATAR_SIZE = 36
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 # File yang bisa dijalankan sebagai program: minta konfirmasi dulu sebelum dibuka.
 RISKY_EXTENSIONS = (".exe", ".bat", ".cmd", ".com", ".scr", ".msi", ".ps1", ".vbs", ".vbe",
                     ".js", ".jse", ".wsf", ".jar", ".lnk", ".hta", ".reg", ".dll")

@@ -274,6 +274,9 @@ class _OverlayDialog(QWidget):
     # ------------------------------------------------------------------
     def _center_card(self):
         self._card.adjustSize()
+        if self._layout.hasHeightForWidth():
+            w = self._card.width()
+            self._card.resize(w, self._layout.heightForWidth(w))
         x = (self.width() - self._card.width()) // 2
         y = max(8, (self.height() - self._card.height()) // 2)
         self._card.move(x, y)

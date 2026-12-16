@@ -424,8 +424,12 @@ def test_group_message_from_non_member_is_not_acked(env):
 def test_group_invite_requires_inviter_membership_and_us_in_the_list(env):
     inv = {"id": "ALICE", "group_id": "GROUP-1", "group_name": "Tim", "members_ids": ["ALICE", "ME"]}
     env.svc._on_group_invite(dict(inv), ADDR)
-    assert env.group_invites == [{"group_id": "GROUP-1", "group_name": "Tim",
-                                  "members_ids": ["ALICE", "ME"], "sender_id": "ALICE"}]
+    assert len(env.group_invites) == 1
+    got = env.group_invites[0]
+    assert {k: got[k] for k in ("group_id", "group_name", "members_ids", "sender_id")} == {
+        "group_id": "GROUP-1", "group_name": "Tim", "members_ids": ["ALICE", "ME"], "sender_id": "ALICE",
+    }
+    assert got["group_type"] == "temporary" and got["admin_id"] == ""
     env.group_invites.clear()
     env.svc._on_group_invite({**inv, "members_ids": ["BOB", "ME"]}, ADDR)           # pengundang bukan anggota
     env.svc._on_group_invite({**inv, "members_ids": ["ALICE", "BOB"]}, ADDR)         # bukan untuk kita

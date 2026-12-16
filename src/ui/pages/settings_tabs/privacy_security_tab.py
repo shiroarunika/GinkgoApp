@@ -52,13 +52,16 @@ class PrivacySecurityTabMixin:
         scroll, root = make_scroll_pane()
         root.addWidget(page_title("Security"))
 
-        (self.sw_roaming, self.sw_signed, self.sw_auto_accept, self.sw_udp_broadcast) = _switch_group(
+        (self.sw_roaming, self.sw_signed, self.sw_auto_accept,
+         self.sw_udp_broadcast, self.sw_allow_broadcast_search, self.sw_forward_secrecy) = _switch_group(
             root,
             [
                 "Allow peer IP roaming",
-                "Require signed discovery",
+                "Require Ed25519 signature",
                 "Auto-accept safe files",
                 "UDP broadcast",
+                "Allow search my peer from broadcast",
+                "Forward Secrecy",
             ],
             spacing=2,
             vpad=6,
@@ -67,8 +70,11 @@ class PrivacySecurityTabMixin:
         self.sw_signed.toggled.connect(self._set_require_signed)
         self.sw_auto_accept.toggled.connect(self._set_auto_accept)
         self.sw_udp_broadcast.toggled.connect(self._set_udp_broadcast)
+        self.sw_allow_broadcast_search.toggled.connect(self._set_allow_broadcast_search)
+        self.sw_forward_secrecy.toggled.connect(self._set_forward_secrecy)
         root.addWidget(_hint_label(
-            "When UDP broadcast is off, Ginkgo stops sending broadcast announcements and relies on direct unicast / invite tokens."
+            "When UDP broadcast is off, Ginkgo stops sending broadcast announcements and relies on direct unicast / invite tokens. "
+            "Forward Secrecy is always used when both peers support it; turning this on strictly blocks peers without Forward Secrecy unless allowed per peer."
         ))
 
         root.addStretch(1)
@@ -89,6 +95,8 @@ class PrivacySecurityTabMixin:
             (self.sw_signed, require_signed_discovery()),
             (self.sw_auto_accept, auto_accept_safe_files_enabled()),
             (self.sw_udp_broadcast, configreader.get_udp_broadcast_enabled()),
+            (self.sw_allow_broadcast_search, configreader.get_allow_broadcast_discovery()),
+            (self.sw_forward_secrecy, configreader.get_forward_secrecy_enabled()),
         ])
 
     def _toggle_typing_indicator(self, enabled: bool):
@@ -134,6 +142,20 @@ class PrivacySecurityTabMixin:
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the UDP broadcast setting:\n{e}")
+
+    def _set_allow_broadcast_search(self, enabled: bool):
+        try:
+            configreader.set_allow_broadcast_discovery(enabled)
+        except Exception as e:
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the broadcast discovery setting:\n{e}")
+
+    def _set_forward_secrecy(self, enabled: bool):
+        try:
+            configreader.set_forward_secrecy_enabled(enabled)
+        except Exception as e:
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the Forward Secrecy setting:\n{e}")
 
     def _save_flag(self, section: str, key: str, enabled: bool):
         cfg = configreader.config

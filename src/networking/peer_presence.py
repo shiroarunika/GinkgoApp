@@ -55,6 +55,7 @@ class PeerPresenceManager:
         self._auto_removed = {}
         self._invited_pending = {}
         self.lan_provider = None
+        self.all_lan_provider = None
 
     def lan_info(self):
         """Ambil (local_ip, netmask) saat ini dari lan_provider."""
@@ -68,14 +69,26 @@ class PeerPresenceManager:
             userdata.log_ignored("lan_provider", e)
             return "", ""
 
+    def _is_on_lan(self, ip, local_ip: str, netmask: str) -> bool:
+        if is_lan_ip(ip, local_ip, netmask):
+            return True
+        provider = self.all_lan_provider
+        if provider is not None and ip:
+            try:
+                return bool(provider(ip))
+            except Exception:
+                return False
+        return False
+
     def observe_ip_locked(self, info: dict) -> bool:
         """Perbarui klasifikasi VPN peer. Pemanggil memegang lock."""
         local_ip, netmask = self.lan_info()
         ip, invite_ip = info.get("ip"), info.get("invite_ip")
-        if invite_ip and ip and ip != invite_ip and is_lan_ip(ip, local_ip, netmask):
+        if self._is_on_lan(ip, local_ip, netmask):
             info.pop("invite_ip", None)
-            invite_ip = None
-        vpn = bool(invite_ip) or is_vpn_ip(ip, local_ip, netmask)
+            vpn = False
+        else:
+            vpn = bool(invite_ip) or is_vpn_ip(ip, local_ip, netmask)
         changed = bool(info.get("vpn")) != vpn
         info["vpn"] = vpn
         return changed
@@ -101,7 +114,9 @@ class PeerPresenceManager:
             out = {}
             for pid, info in self._peers.items():
                 item = dict(info)
-                if info.get("status") == STATUS_ONLINE:
+                if self._is_on_lan(info.get("ip"), local_ip, netmask):
+                    item["is_vpn"] = False
+                elif info.get("status") == STATUS_ONLINE:
                     item["is_vpn"] = bool(info.get("invite_ip")) or is_vpn_ip(info.get("ip"), local_ip, netmask)
                 else:
                     item["is_vpn"] = bool(info.get("vpn"))

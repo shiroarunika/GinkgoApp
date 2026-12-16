@@ -56,6 +56,7 @@ class NetEventsMixin:
         s.typing_changed.connect(self._handle_typing)
         s.group_check_done.connect(self._handle_group_check_done)
         s.security_event.connect(self._handle_security_event)
+        s.secrecy_verify_done.connect(self._on_secrecy_verify_done)
         s.file_send_done.connect(self._handle_file_send_done)
         s.caption_ready.connect(self._on_caption_ready)
         s.file_progress.connect(self._handle_file_progress)
@@ -168,15 +169,25 @@ class NetEventsMixin:
         self._notify_new_message(sender_id, sender_name, text, urgent=bool(urgent))
 
     def _handle_file_received(self, sender_id, filepath):
-        sender_name = self._peer_name(sender_id)
+        self._append_received_file(sender_id, sender_id, filepath)
+
+    def _append_received_file(self, sender_id, target_id, filepath, force_sender_id=None):
+        # Biasanya laporan progres "done" sudah memperbarui bubble pada path akhir ini.
+        key = (sender_id, filepath)
+        completions = self._recv_file_paths.pop(key, 0)
+        if completions:
+            if completions > 1:
+                self._recv_file_paths[key] = completions - 1
+            return
         if os.path.isdir(filepath):
-            pass   # folder: bubble-nya dibuat oleh laporan progres/tawaran
-        elif is_image_file(filepath):
-            self._append_message(sender_id, sender_name, "image", filepath, is_me=False)
-        elif filepath not in self._recv_file_paths:
-            # File biasa biasanya sudah punya bubble dari laporan progres; ini hanya cadangan.
-            self._append_message(sender_id, sender_name, "file", filepath, is_me=False,
-                                 extra=self._done_file_extra(filepath))
+            return
+        sender_name = self._peer_name(sender_id)
+        if is_image_file(filepath):
+            self._append_message(target_id, sender_name, "image", filepath, is_me=False,
+                                 force_sender_id=force_sender_id)
+        else:
+            self._append_message(target_id, sender_name, "file", filepath, is_me=False,
+                                 force_sender_id=force_sender_id, extra=self._done_file_extra(filepath))
 
     def _handle_pp_received(self, sender_id, filepath):
         self.profile.set_peer_photo(sender_id, filepath)
@@ -490,14 +501,7 @@ class NetEventsMixin:
     def _handle_group_file(self, sender_id, group_id, filepath):
         if self._group_member(group_id, sender_id) is not None:
             self._mark_group_member_present(group_id, sender_id)
-            sender_name = self._peer_name(sender_id)
-            if os.path.isdir(filepath):
-                pass   # folder: bubble-nya dibuat oleh laporan progres/tawaran
-            elif is_image_file(filepath):
-                self._append_message(group_id, sender_name, "image", filepath, is_me=False, force_sender_id=sender_id)
-            elif filepath not in self._recv_file_paths:
-                self._append_message(group_id, sender_name, "file", filepath, is_me=False,
-                                     force_sender_id=sender_id, extra=self._done_file_extra(filepath))
+            self._append_received_file(sender_id, group_id, filepath, force_sender_id=sender_id)
 
     def _handle_group_leave(self, packet):
         gid = packet.get("group_id")
@@ -539,7 +543,7 @@ class NetEventsMixin:
         """Kunci identitas peer yang sudah dikenal berubah (kind == "key_changed").
         Paket dengan kunci BARU dibuang sampai user memutuskan; peer yang masih
         memakai kunci lama tidak terganggu. Jenis kejadian lain hanya jadi toast."""
-        if kind not in ("key_changed", "ip_changed"):
+        if kind not in ("key_changed", "ip_changed", "fs_downgrade"):
             # Jenis lain (mis. "sender_mismatch": paket grup mengaku dari peer lain) bisa
             # datang berulang dan bisa dipicu pihak luar, jadi tidak membuka dialog modal.
             userdata.log(f"[SECURITY] {kind}: peer={peer_id!r}")
@@ -573,6 +577,8 @@ class NetEventsMixin:
                 queued_kind, queued_peer = queue.pop(0)
                 if queued_kind == "ip_changed":
                     self._ask_about_new_ip(queued_peer)
+                elif queued_kind == "fs_downgrade":
+                    self._ask_about_fs_downgrade(queued_peer)
                 else:
                     self._ask_about_new_key(queued_peer)
         finally:
@@ -587,19 +593,66 @@ class NetEventsMixin:
         if not info or info["blocked"]:
             return []
         return [(kind, peer_id) for kind, field in (("key_changed", "pending_fingerprint"),
-                                                    ("ip_changed", "pending_ip")) if info[field]]
+                                                    ("ip_changed", "pending_ip"),
+                                                    ("fs_downgrade", "pending_fs_downgrade")) if info.get(field)]
 
     def _refresh_verify_button(self):
-        """Tombol Verify di header hanya tampil selama ada kunci/IP baru yang belum diputuskan."""
+        """Tombol Verify / Allow chat di header tampil saat ada kunci/IP baru atau Forward Secrecy belum terverifikasi."""
         button = getattr(self, "btn_verify_peer", None)
-        if button is not None:
-            button.setVisible(bool(self._pending_security_entries(self.active_peer_id)))
+        if button is None:
+            return
+        pid = self.active_peer_id
+        if self._pending_security_entries(pid):
+            button.setText("Verify")
+            button.setToolTip("This peer's ID key or IP changed. Click to review.")
+            button.setVisible(True)
+            return
+        if pid and classify_target(pid) == "private" and hasattr(self.net, "get_peer_security_status"):
+            sec = self.net.get_peer_security_status(pid)
+            if sec.get("fs_unverified"):
+                if sec.get("fs_verify_failed"):
+                    button.setText("Allow chat")
+                    button.setToolTip("Forward Secrecy verification failed. Click to allow chatting without Forward Secrecy for this peer.")
+                else:
+                    button.setText("Verify")
+                    button.setToolTip("Retry Ed25519 and Forward Secrecy verification for this peer.")
+                button.setVisible(True)
+                return
+        button.setVisible(False)
 
     def _on_verify_peer_clicked(self):
-        """Buka ulang popup konfirmasi untuk peer yang chat-nya sedang terbuka."""
-        entries = self._pending_security_entries(self.active_peer_id)
+        """Tangani tombol Verify / Allow chat di header chat."""
+        pid = self.active_peer_id
+        entries = self._pending_security_entries(pid)
         if entries:
             self._queue_security_dialogs(*entries)
+            self._refresh_verify_button()
+            return
+        if not pid or classify_target(pid) != "private" or not hasattr(self.net, "get_peer_security_status"):
+            return
+        sec = self.net.get_peer_security_status(pid)
+        if not sec.get("fs_unverified"):
+            self._refresh_verify_button()
+            return
+        if sec.get("fs_verify_failed"):
+            self.net.allow_chat_without_fs(pid)
+            self._refresh_peer_list()
+            self._update_private_header_status(pid)
+            self._refresh_verify_button()
+            return
+        button = getattr(self, "btn_verify_peer", None)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("Verifying…")
+        from networking.shared import run_async
+        run_async(lambda p=pid: self.signals.secrecy_verify_done.emit(p, bool(self.net.verify_peer_secrecy(p))))
+
+    def _on_secrecy_verify_done(self, peer_id: str, ok: bool):
+        button = getattr(self, "btn_verify_peer", None)
+        if button is not None:
+            button.setEnabled(True)
+        self._refresh_peer_list()
+        self._update_private_header_status(peer_id)
         self._refresh_verify_button()
 
     def _ask_about_new_key(self, peer_id: str):
@@ -662,6 +715,30 @@ class NetEventsMixin:
                     "The pending IP changed or disappeared after the dialog was opened, "
                     "so nothing was accepted. You will be notified again if it is still pending.",
                     [("OK", True, False)]).exec()
+        elif answer == "block":
+            self.net.block_peer(peer_id)
+        self._refresh_peer_list()
+        self._update_private_header_status(peer_id)
+
+    def _ask_about_fs_downgrade(self, peer_id: str):
+        """Dialog 'Forward Secrecy downgraded': Allow without FS / Block / Later."""
+        info = self.net.get_key_info(peer_id)
+        if not info or info["blocked"] or not info.get("pending_fs_downgrade"):
+            return
+        name = info["username"] or peer_id
+        answer = SecurityDialog(
+            self.window(), "Forward Secrecy downgraded",
+            f"\"{name}\" previously used Forward Secrecy (epk), but is now announcing itself without "
+            "an ephemeral key while \"Forward Secrecy\" is ON.\n\n"
+            "This can happen if the peer downgraded to an older version, or it could be a downgrade attack. "
+            "Packets from it are discarded until you decide.",
+            old=("Previous status", "Forward Secrecy (epk)"),
+            new=("Current announcement", "No ephemeral key (non-FS)"),
+            warning="Allowing without FS disables Forward Secrecy for this peer until you click Verify Secrecy.",
+            trust_text="Allow without FS",
+        ).exec()
+        if answer == "trust":
+            self.net.allow_fs_downgrade(peer_id)
         elif answer == "block":
             self.net.block_peer(peer_id)
         self._refresh_peer_list()

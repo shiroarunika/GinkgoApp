@@ -215,10 +215,12 @@ class SidebarMixin:
             except OSError as e:
                 self._show_error("Cannot save setting", f"The setting could not be saved:\n{e}")
 
+        sec_status = self.net.get_peer_security_status(pid) if hasattr(self.net, "get_peer_security_status") else None
         PeerProfileDialog(
             self.window(), name, self.profile.get_pixmap(pid, self.PEER_PROFILE_PHOTO_SIZE),
             prefs["notify"], prefs["hide_toast"], prefs["sound"], on_change=save,
             global_off=not configreader.notification_enabled,
+            security_status=sec_status,
         ).exec()
 
     # ------------------------------------------------------------------
