@@ -8,7 +8,7 @@ import os
 import re
 import time
 
-from PySide6.QtCore import QPoint, QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
@@ -188,7 +188,9 @@ class ChatBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet("background: transparent;")
         row_layout = QHBoxLayout(self)
-        row_layout.setContentsMargins(0, 2, 0, 2)
+        self._row_layout = row_layout
+        self._show_name = bool(show_name)
+        row_layout.setContentsMargins(0, 4 if show_name else 2, 0, 3)
         row_layout.setSpacing(6)
 
         # Klik kanan di bagian bubble manapun: widget anak yang tidak menangani sendiri
@@ -197,40 +199,45 @@ class ChatBubble(QWidget):
         self.customContextMenuRequested.connect(self._on_context_requested)
 
         avatar_slot = QLabel()
-        avatar_slot.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
-        if show_name and avatar_pixmap is not None:
-            avatar_slot.setPixmap(avatar_pixmap)
-        # kalau show_name False, avatar_slot kosong tapi tetap makan ruang
+        if show_name:
+            avatar_slot.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
+            if avatar_pixmap is not None:
+                avatar_slot.setPixmap(avatar_pixmap)
+        else:
+            # Tanpa avatar: cukup jaga lebar horizontal saja agar tidak menambah ruang kosong vertikal.
+            avatar_slot.setFixedSize(AVATAR_SIZE, 1)
 
         bubble_col = QVBoxLayout()
+        bubble_col.setContentsMargins(0, 0, 0, 0)
         bubble_col.setSpacing(2)
 
-        if show_name and not is_me and classify_target(active_target_id) != "private":
-            name_lbl = plain_label(sender)
-            name_lbl.setFont(qfont("Regular", 8))
-            name_lbl.setStyleSheet(f"color: {theme.text.secondary};")
-            bubble_col.addWidget(name_lbl)
-
         bg_color, text_color = theme.bubble_colors(is_me)
+        bubble_align = Qt.AlignmentFlag.AlignRight if is_me else Qt.AlignmentFlag.AlignLeft
+
+        if show_name and sender:
+            name_lbl = plain_label(sender)
+            name_lbl.setFont(qfont("SemiBold", 8))
+            name_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
+            bubble_col.addWidget(name_lbl, alignment=bubble_align)
 
         if reply_to:  # pesan ini adalah balasan
             quote_block = self._build_quote_block(reply_to)
             self._menu_areas.append(quote_block)
-            bubble_col.addWidget(quote_block)
+            bubble_col.addWidget(quote_block, alignment=bubble_align)
 
         bubble_frame = QFrame()
         bubble_frame.setObjectName("bubbleFrame")
         bubble_frame.setStyleSheet(
-            f"QFrame#bubbleFrame {{ background-color: {bg_color}; border: none; border-radius: 12px; }}"
+            f"QFrame#bubbleFrame {{ background-color: {bg_color}; border: none; border-radius: 10px; }}"
         )
         bubble_frame.setMaximumWidth(self._max_width)
-        bubble_frame.setMinimumWidth(60)
+        bubble_frame.setMinimumWidth(36)
         self._menu_areas.append(bubble_frame)
-        bubble_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        bubble_frame.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
         bubble_inner = QVBoxLayout(bubble_frame)
-        bubble_inner.setContentsMargins(10, 8, 10, 8)
-        bubble_inner.setSpacing(4)
+        bubble_inner.setContentsMargins(10, 5, 10, 5)
+        bubble_inner.setSpacing(2)
 
         if msg_type == "poll" and self._poll_view:
             self._poll_layout = bubble_inner
@@ -245,8 +252,23 @@ class ChatBubble(QWidget):
         else:
             self._fill_text(bubble_inner, content, text_color)
 
-        bubble_inner.addLayout(self._build_footer(timestamp, status, is_me))
-        bubble_col.addWidget(bubble_frame)
+        # Baris bubble + metadata samping (waktu + status di kiri untuk chat sendiri, di kanan untuk chat lawan)
+        meta_widget = self._build_side_meta(timestamp, status, is_me)
+        bubble_row = QHBoxLayout()
+        bubble_row.setContentsMargins(0, 0, 0, 0)
+        bubble_row.setSpacing(6)
+        if is_me:
+            bubble_row.addStretch(1)
+            if meta_widget is not None:
+                bubble_row.addWidget(meta_widget, alignment=Qt.AlignmentFlag.AlignBottom)
+            bubble_row.addWidget(bubble_frame)
+        else:
+            bubble_row.addWidget(bubble_frame)
+            if meta_widget is not None:
+                bubble_row.addWidget(meta_widget, alignment=Qt.AlignmentFlag.AlignBottom)
+            bubble_row.addStretch(1)
+
+        bubble_col.addLayout(bubble_row)
         if msg.get("msg_id") and msg_type in ("text", "poll"):   # hanya pesan ber-ID sama di semua PC
             self._build_reaction_strip(bubble_frame, bubble_col)
 
@@ -256,39 +278,48 @@ class ChatBubble(QWidget):
         if is_me:
             row_layout.addStretch(1)
             if self._react_btn is not None:
-                row_layout.addWidget(self._react_btn)
-            row_layout.addWidget(self._reply_btn)
+                row_layout.addWidget(self._react_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+            row_layout.addWidget(self._reply_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
             row_layout.addLayout(bubble_col)
-            row_layout.addWidget(avatar_slot)
+            row_layout.addWidget(avatar_slot, alignment=Qt.AlignmentFlag.AlignTop)
         else:
-            row_layout.addWidget(avatar_slot)
+            row_layout.addWidget(avatar_slot, alignment=Qt.AlignmentFlag.AlignTop)
             row_layout.addLayout(bubble_col)
-            row_layout.addWidget(self._reply_btn)
+            row_layout.addWidget(self._reply_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
             if self._react_btn is not None:
-                row_layout.addWidget(self._react_btn)
+                row_layout.addWidget(self._react_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
             row_layout.addStretch(1)
 
     # ------------------------------------------------------------------
     def _build_quote_block(self, reply_to: dict) -> QFrame:
         quote_frame = QFrame()
+        quote_frame.setObjectName("quoteCard")
         quote_frame.setStyleSheet(f"""
-            QFrame {{
+            QFrame#quoteCard {{
                 background-color: {theme.bubble.quote_background};
-                border-left: 3px solid {theme.bubble.quote_bar};
-                border-radius: 4px;
+                border: 1px solid {theme.border.divider};
+                border-radius: 10px;
+            }}
+            QFrame#quoteCard:hover {{
+                background-color: {theme.settings_button.hover};
             }}
         """)
-        quote_layout = QVBoxLayout(quote_frame)
-        quote_layout.setContentsMargins(6, 3, 6, 3)
-        quote_layout.setSpacing(0)
+        quote_frame.setMaximumWidth(self._max_width)
+        quote_frame.setMinimumWidth(90)
 
-        quote_sender_lbl = plain_label(reply_to.get("sender", ""))
-        quote_sender_lbl.setFont(qfont("SemiBold", 7))
-        quote_sender_lbl.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
-        quote_layout.addWidget(quote_sender_lbl)
+        quote_layout = QVBoxLayout(quote_frame)
+        quote_layout.setContentsMargins(12, 7, 12, 7)
+        quote_layout.setSpacing(2)
+
+        sender_name = (reply_to.get("sender") or "").strip()
+        if sender_name:
+            quote_sender_lbl = plain_label(f"↩  {sender_name}")
+            quote_sender_lbl.setFont(qfont("SemiBold", 9))
+            quote_sender_lbl.setStyleSheet(f"color: {theme.accent.link}; background: transparent;")
+            quote_layout.addWidget(quote_sender_lbl)
 
         quote_text_lbl = plain_label(reply_to.get("preview", ""))
-        quote_text_lbl.setFont(qfont("Regular", 7))
+        quote_text_lbl.setFont(qfont("Regular", 9))
         quote_text_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
         quote_text_lbl.setWordWrap(True)
         quote_layout.addWidget(quote_text_lbl)
@@ -890,21 +921,30 @@ class ChatBubble(QWidget):
         at = msg.get("file_requested_at")
         return isinstance(at, (int, float)) and 0 <= time.time() - at < REQUEST_COOLDOWN
 
-    def _build_footer(self, timestamp: str, status, is_me: bool) -> QHBoxLayout:
-        footer = QHBoxLayout()
-        footer.setSpacing(6)
-        time_lbl = plain_label(timestamp)
-        time_lbl.setFont(qfont("Regular", 7))
-        time_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
-        footer.addWidget(time_lbl)
+    def _build_side_meta(self, timestamp: str, status, is_me: bool):
+        """Waktu + Status di samping bubble (di kiri untuk pesan sendiri, di kanan untuk pesan lawan)."""
+        has_status = bool(is_me and status)
+        if not timestamp and not has_status:
+            return None
+        box = QWidget()
+        box.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 2)
+        lay.setSpacing(1)
+        align = Qt.AlignmentFlag.AlignRight if is_me else Qt.AlignmentFlag.AlignLeft
 
-        if is_me and status:
-            status_lbl = StatusIndicator(status)     # teks + ikon di kanannya
-            footer.addWidget(status_lbl)
+        if has_status:
+            status_lbl = StatusIndicator(status)
+            lay.addWidget(status_lbl, alignment=align)
             self.status_label = status_lbl
 
-        footer.addStretch(1)
-        return footer
+        if timestamp:
+            time_lbl = plain_label(timestamp)
+            time_lbl.setFont(qfont("Regular", 7))
+            time_lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent;")
+            lay.addWidget(time_lbl, alignment=align)
+
+        return box
 
     def _build_reply_button(self, msg: dict) -> QPushButton:
         reply_btn = QPushButton("↩")
@@ -932,18 +972,22 @@ class ChatBubble(QWidget):
     # ---- reaksi emoji
     def _build_reaction_strip(self, frame, column):
         self._frame = frame
+        self._frame.installEventFilter(self)
+        # Spacer pas setinggi chip reaksi di bawah bubble (chip diletakkan tepat di bawah bubble,
+        # tidak menimpa teks dan jarak ke bubble berikutnya tetap ringkas).
         self._strip = QWidget()
         self._strip.setStyleSheet("background: transparent;")
-        self._strip.setFixedHeight(22)
-        self._chips = QLabel(self._strip)
+        self._strip.setFixedHeight(19)
+        self._strip.hide()
+        column.addWidget(self._strip)
+
+        self._chips = QLabel(self)
         self._chips.setStyleSheet(
             f"background: {theme.popup.background}; color: {theme.text.primary};"
             f" border: 1px solid {theme.border.divider}; border-radius: 10px; padding: 0 6px;")
         self._chips.setFixedHeight(20)
-        self._chips.move(REACT_OFFSET, 1)
         self._chips.hide()
-        self._strip.hide()
-        column.addWidget(self._strip)
+        self._chips.raise_()
         # Tombol reaksi ditempatkan di samping bubble (sebelah tombol reply), muncul saat hover.
         self._react_btn = QPushButton()
         self._react_btn.setFixedSize(24, 24)
@@ -972,6 +1016,38 @@ class ChatBubble(QWidget):
         below = self._react_btn.mapToGlobal(QPoint(0, self._react_btn.height()))
         self.react_clicked.emit(self.msg, below)
 
+    def _position_reaction_chip(self):
+        if not hasattr(self, "_chips") or not hasattr(self, "_frame") or not self._chips.isVisible():
+            return
+        pos = self._frame.mapTo(self, QPoint(0, self._frame.height()))
+        frame_w = self._frame.width()
+        chip_w = self._chips.width()
+        if self.msg.get("is_me", False):
+            # Pesan sendiri (waktu di kiri bubble): chip menempel di sisi kanan bawah bubble
+            x = pos.x() + max(0, frame_w - chip_w - 8)
+        else:
+            # Pesan lawan (waktu di kanan bubble): chip menempel di sisi kiri bawah bubble
+            x = pos.x() + min(8, max(0, frame_w - chip_w))
+        max_x = max(0, self.width() - chip_w)
+        x = max(0, min(x, max_x))
+        # Turun 10px dari posisi sebelumnya (tepat di bawah tepi bubble, tidak mepet teks)
+        y = max(0, pos.y())
+        self._chips.move(x, y)
+        self._chips.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_frame", None) and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._position_reaction_chip()
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_reaction_chip()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._position_reaction_chip()
+
     def set_reactions(self, view: dict):
         """view = {emoji: [nama]}. Hanya strip reaksi yang berubah, chat tidak dibangun ulang."""
         if self._react_btn is None:
@@ -982,11 +1058,19 @@ class ChatBubble(QWidget):
             self._chips.setText("".join(top) + (f" {total}" if total > 1 else ""))
             self._chips.setToolTip("\n".join(f"{e}  {', '.join(names)}" for e, names in view.items()))
             self._chips.adjustSize()
-            self._strip.setMinimumWidth(REACT_OFFSET + self._chips.width())
+            self._strip.setMinimumWidth(8 + self._chips.width())
         else:
             self._strip.setMinimumWidth(0)
         self._chips.setVisible(bool(total))
         self._strip.setVisible(bool(total))
+        if hasattr(self, "_row_layout"):
+            if total:
+                self._row_layout.setContentsMargins(0, 4 if self._show_name else 2, 0, 0)
+            else:
+                self._row_layout.setContentsMargins(0, 4 if self._show_name else 2, 0, 3)
+        if total:
+            self._position_reaction_chip()
+            QTimer.singleShot(0, self._position_reaction_chip)
 
     def enterEvent(self, event):
         self._reply_btn.show()

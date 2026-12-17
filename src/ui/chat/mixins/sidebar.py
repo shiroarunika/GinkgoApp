@@ -698,6 +698,30 @@ class SidebarMixin:
         finally:
             if container is not None:
                 container.setUpdatesEnabled(True)
+                container.update()
+
+    def _sync_peer_dot(self, peer_id: str, status: str):
+        """Pastikan indikator titik online/offline di sidebar langsung sinkron dengan status terbaru."""
+        status = status or "unknown"
+        rows = self.__dict__.get("_sidebar_rows") or {}
+        entry = rows.get(peer_id)
+        if entry is None:
+            return
+        sig, widget = entry
+        if len(sig) >= 4 and sig[0] == "peer" and sig[3] != status:
+            self._refresh_peer_list(immediate=True)
+            return
+        dot = getattr(widget, "_status_dot", None)
+        if dot is not None:
+            new_color = self._status_color(status)
+            if getattr(widget, "_dot_color", None) != new_color:
+                widget._dot_color = new_color
+                is_active = bool(widget.property("active"))
+                border_bg = theme.sidebar.row_active if is_active else theme.sidebar.row_background
+                dot.setStyleSheet(
+                    f"background-color: {new_color}; border-radius: 5px; border: 2px solid {border_bg};"
+                )
+                dot.update()
 
     def _sync_active_sidebar_row(self):
         active_id = getattr(self, "active_peer_id", None)

@@ -60,9 +60,12 @@ class PeerListBox(QFrame):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
-            " QWidget#peerListBody { background: transparent; }" + scrollbar_stylesheet())
+            " QWidget#peerListBody { background: transparent; }"
+            " QWidget#peerListRow { background: transparent; }" + scrollbar_stylesheet())
+        self.scroll.viewport().setStyleSheet("background: transparent;")
         self._body = QWidget()
         self._body.setObjectName("peerListBody")
+        self._body.setStyleSheet("background: transparent;")
         self._layout = QVBoxLayout(self._body)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(self.ROW_SPACING)
@@ -87,6 +90,8 @@ class PeerListBox(QFrame):
             lbl.setStyleSheet(f"color: {theme.text.muted}; background: transparent; padding: 6px 2px;")
             self._layout.addWidget(lbl)
         for row in rows:
+            if not row.objectName():
+                row.setObjectName("peerListRow")
             row.setFixedHeight(self.ROW_HEIGHT)
             self._layout.addWidget(row)
         self._count_lbl.setText(f"({self._count})" if self._count else "")

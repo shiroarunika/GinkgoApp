@@ -2,13 +2,13 @@ import os
 import sys
 
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QLabel, QPushButton,
+    QApplication, QFrame, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QStackedWidget,
     QGraphicsScene, QGraphicsPixmapItem, QGraphicsBlurEffect, QMessageBox,
     QMenu, QSystemTrayIcon,
 )
 from PySide6.QtCore import Qt, QEvent, QRectF, QSize
-from PySide6.QtGui import QPixmap, QIcon, QImage, QPainter, QPainterPath, QColor, QPen, QAction
+from PySide6.QtGui import QCursor, QPixmap, QIcon, QImage, QPainter, QPainterPath, QColor, QPen, QAction
 
 from config import reader as configreader
 from utils import icons as icons
@@ -24,79 +24,16 @@ from ui.pages.discovery import DiscoveryUI
 
 WINDOW_WIDTH = 700
 WINDOW_HEIGHT = 600
-TOPBAR_HEIGHT = 32
-SIDEMENU_WIDTH = 300
-MENU_MARGIN_LEFT = 5
-MENU_MARGIN_TOP = 35
-MENU_RADIUS = 8
-MENU_ICON_SIZE = 17
-MENU_BLUR_RADIUS = 14
-MENU_TINT_ALPHA = 170
+TITLEBAR_HEIGHT = 34
+NAV_RAIL_WIDTH = 56
+NAV_BTN_SIZE = 42
+NAV_ICON_SIZE = 20
+RESIZE_MARGIN = 5
 
 
-class SideMenu(QWidget):
-    def __init__(self, parent, on_select_page):
-        super().__init__(parent)
-        self.on_select_page = on_select_page
-        self._blur_bg = QPixmap()
+class SideMenu:
+    """Helper blur yang masih dipakai oleh blocked_overlay.py."""
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(2)
-
-        self.btn_lan_chat = self._make_menu_button("Lan Chat", "chat", "💬  ")
-        self.btn_lan_chat.clicked.connect(lambda: self._select("lan_chat"))
-        layout.addWidget(self.btn_lan_chat)
-
-        self.btn_theme = self._make_menu_button("Theme", "theme", "🎨  ")
-        self.btn_theme.clicked.connect(lambda: self._select("theme"))
-        layout.addWidget(self.btn_theme)
-
-        self.btn_discovery = self._make_menu_button("Discovery", "security", "🔗  ")
-        self.btn_discovery.clicked.connect(lambda: self._select("discovery"))
-        layout.addWidget(self.btn_discovery)
-
-        self.btn_settings = self._make_menu_button("Settings", "settings", "⚙️  ")
-        self.btn_settings.clicked.connect(lambda: self._select("settings"))
-        layout.addWidget(self.btn_settings)
-
-        # Tinggi mengikuti isi, bukan setinggi jendela lagi
-        self.setFixedSize(SIDEMENU_WIDTH, layout.sizeHint().height())
-        self.hide()
-
-    def _make_menu_button(self, text: str, icon_name: str, fallback_prefix: str) -> QPushButton:
-        # Ikon dari supportfile/<icon_name>.* (menyesuaikan ukuran sendiri); kalau tidak ada, emoji.
-        ic = icons.icon(icon_name, MENU_ICON_SIZE, tint=theme.text.primary)
-        btn = QPushButton(("  " + text) if ic else (fallback_prefix + text))
-        if ic:
-            btn.setIcon(ic)
-            btn.setIconSize(QSize(MENU_ICON_SIZE, MENU_ICON_SIZE))
-        btn.setFixedHeight(34)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent;
-                color: {theme.text.primary};
-                border: none;
-                border-radius: 6px;
-                text-align: left;
-                padding-left: 10px;
-                font-size: 10pt;
-            }}
-            QPushButton:hover {{
-                background-color: {theme.popup.item_hover};
-            }}
-            QPushButton:pressed {{
-                background-color: {theme.popup.item_press};
-            }}
-        """)
-        return btn
-
-    def _select(self, page_key: str):
-        self.on_select_page(page_key)
-        self.hide()
-
-    # --- Latar blur ---------------------------------------------------
     @staticmethod
     def _blur_pixmap(pixmap: QPixmap, radius: float) -> QImage:
         scene = QGraphicsScene()
@@ -115,45 +52,204 @@ class SideMenu(QWidget):
         painter.end()
         return img
 
-    def popup_at(self, x: int, y: int):
-        """Ambil tampilan jendela di belakang popup, blur, lalu tampilkan."""
-        parent = self.parentWidget()
-        self.hide()  # supaya popup sendiri tidak ikut terambil
 
-        source = parent.grab()
-        dpr = source.devicePixelRatio()
-        source.setDevicePixelRatio(1.0)  # kerja dalam piksel fisik agar tidak bergeser di layar HiDPI
+class _TitleBar(QFrame):
+    """Custom title bar dengan ikon aplikasi, tombol pill 'Menu' untuk hide/show sidebar, dan kontrol jendela."""
 
-        blurred = self._blur_pixmap(source, MENU_BLUR_RADIUS * dpr)
-        crop = blurred.copy(int(x * dpr), int(y * dpr),
-                            int(self.width() * dpr), int(self.height() * dpr))
-        self._blur_bg = QPixmap.fromImage(crop)
-        self._blur_bg.setDevicePixelRatio(dpr)
+    def __init__(self, window: QMainWindow, on_toggle_rail):
+        super().__init__(window)
+        self._win = window
+        self.setObjectName("customTitleBar")
+        self.setFixedHeight(TITLEBAR_HEIGHT)
+        self.setStyleSheet(
+            f"QFrame#customTitleBar {{ background-color: {theme.topbar.background};"
+            f" border-bottom: 1px solid {theme.border.default}; }}"
+            f"QLabel {{ background: transparent; color: {theme.text.primary}; }}"
+        )
 
-        self.move(x, y)
-        self.show()
-        self.raise_()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 0, 0)
+        lay.setSpacing(8)
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        logo_path = resource_path("assets/icons/icon_logo.png")
+        if os.path.exists(logo_path):
+            logo_lbl = QLabel()
+            logo_lbl.setPixmap(QPixmap(logo_path).scaled(
+                18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            ))
+            lay.addWidget(logo_lbl)
 
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                            MENU_RADIUS, MENU_RADIUS)
+        title_lbl = QLabel("Ginkgo App")
+        title_lbl.setFont(qfont("SemiBold", 9))
+        lay.addWidget(title_lbl)
 
-        p.setClipPath(path)
-        if not self._blur_bg.isNull():
-            p.drawPixmap(0, 0, self._blur_bg)
+        # Tombol pill "Menu" di title bar untuk toggle (hide/show) sidebar kiri
+        self.btn_menu = QPushButton("Menu")
+        self.btn_menu.setCheckable(True)
+        self.btn_menu.setChecked(True)
+        self.btn_menu.setFixedHeight(24)
+        self.btn_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_menu.setFont(qfont("SemiBold", 8))
+        self.btn_menu.setToolTip("Show / hide navigation sidebar")
+        self.btn_menu.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.dialog_button.background}; color: {theme.text.primary};"
+            f" border: 1px solid {theme.dialog.input_border}; border-radius: 12px; padding: 0 14px; }}"
+            f"QPushButton:hover {{ background-color: {theme.topbar.hover}; }}"
+            f"QPushButton:checked {{ background-color: {theme.dialog_button.primary_background};"
+            f" color: {theme.dialog_button.primary_text}; border-color: {theme.dialog_button.primary_background}; }}"
+            f"QPushButton:checked:hover {{ background-color: {theme.dialog_button.primary_hover}; }}"
+        )
+        self.btn_menu.clicked.connect(on_toggle_rail)
+        lay.addWidget(self.btn_menu)
 
-        tint = QColor(theme.popup.background)
-        tint.setAlpha(MENU_TINT_ALPHA)
-        p.fillPath(path, tint)
+        lay.addStretch(1)
 
-        p.setClipping(False)
-        p.setPen(QPen(QColor(theme.border.default), 1))
-        p.drawPath(path)
-        p.end()
+        ctrl_style = (
+            f"QPushButton {{ background: transparent; color: {theme.text.primary}; border: none; font-size: 11pt; }}"
+            f"QPushButton:hover {{ background-color: {theme.topbar.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.topbar.pressed}; }}"
+        )
+        close_style = (
+            f"QPushButton {{ background: transparent; color: {theme.text.primary}; border: none; font-size: 11pt; }}"
+            "QPushButton:hover { background-color: #e81123; color: #ffffff; }"
+            "QPushButton:pressed { background-color: #c50f1f; color: #ffffff; }"
+        )
+
+        self._ic_restore = icons.icon("restore", 12, tint=theme.text.primary)
+        self._ic_max = self._ic_restore
+        self._ic_close = icons.icon("close", 11, tint=theme.text.primary)
+
+        self.btn_min = QPushButton("─")
+        self.btn_max = QPushButton("" if self._ic_max else "□")
+        self.btn_close = QPushButton("" if self._ic_close else "✕")
+        if self._ic_max:
+            self.btn_max.setIcon(self._ic_max)
+            self.btn_max.setIconSize(QSize(12, 12))
+        if self._ic_close:
+            self.btn_close.setIcon(self._ic_close)
+            self.btn_close.setIconSize(QSize(11, 11))
+        self.btn_min.setToolTip("Minimize")
+        self.btn_max.setToolTip("Maximize")
+        self.btn_close.setToolTip("Close")
+        for btn, st in ((self.btn_min, ctrl_style), (self.btn_max, ctrl_style), (self.btn_close, close_style)):
+            btn.setFixedSize(44, TITLEBAR_HEIGHT)
+            btn.setStyleSheet(st)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            lay.addWidget(btn)
+
+        self.btn_min.clicked.connect(self._win.showMinimized)
+        self.btn_max.clicked.connect(self._toggle_max)
+        self.btn_close.clicked.connect(self._win.close)
+
+    def _toggle_max(self):
+        if self._win.isMaximized():
+            self._win.showNormal()
+        else:
+            self._win.showMaximized()
+        self.sync_max_icon()
+
+    def sync_max_icon(self):
+        is_max = self._win.isMaximized()
+        self.btn_max.setToolTip("Restore" if is_max else "Maximize")
+        if is_max:
+            if self._ic_restore:
+                self.btn_max.setText("")
+                self.btn_max.setIcon(self._ic_restore)
+                self.btn_max.setIconSize(QSize(12, 12))
+            else:
+                self.btn_max.setIcon(QIcon())
+                self.btn_max.setText("❐")
+        else:
+            if self._ic_max:
+                self.btn_max.setText("")
+                self.btn_max.setIcon(self._ic_max)
+                self.btn_max.setIconSize(QSize(12, 12))
+            else:
+                self.btn_max.setIcon(QIcon())
+                self.btn_max.setText("□")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            wh = self._win.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._toggle_max()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class NavRail(QFrame):
+    """Sidebar navigasi di sisi kiri dengan tombol kotak ikon saja (tanpa teks tambahan)."""
+
+    def __init__(self, on_select_page, parent=None):
+        super().__init__(parent)
+        self._on_select = on_select_page
+        self._buttons: dict[str, QPushButton] = {}
+        self.setObjectName("navRail")
+        self.setFixedWidth(NAV_RAIL_WIDTH)
+        self.setStyleSheet(
+            f"QFrame#navRail {{ background-color: {theme.topbar.background};"
+            f" border-right: 1px solid {theme.border.default}; }}"
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(7, 10, 7, 10)
+        lay.setSpacing(8)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        top_items = [
+            ("lan_chat", "chat", "💬", "Lan Chat"),
+            ("discovery", "security", "🔗", "Discovery"),
+            ("theme", "theme", "🎨", "Theme"),
+        ]
+        for key, icon_name, fallback, tip in top_items:
+            btn = self._make_btn(key, icon_name, fallback, tip)
+            lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        lay.addStretch(1)
+
+        btn_settings = self._make_btn("settings", "settings", "⚙", "Settings")
+        lay.addWidget(btn_settings, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.set_active("lan_chat")
+
+    def _make_btn(self, key: str, icon_name: str, fallback: str, tooltip: str) -> QPushButton:
+        ic_normal = icons.icon(icon_name, NAV_ICON_SIZE, tint=theme.text.primary)
+        ic_active = icons.icon(icon_name, NAV_ICON_SIZE, tint=theme.dialog_button.primary_text)
+        btn = QPushButton("" if ic_normal else fallback)
+        if ic_normal:
+            btn.setIcon(ic_normal)
+            btn.setIconSize(QSize(NAV_ICON_SIZE, NAV_ICON_SIZE))
+        btn.setFixedSize(NAV_BTN_SIZE, NAV_BTN_SIZE)
+        btn.setCheckable(True)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: transparent; color: {theme.text.primary};"
+            f" border: none; border-radius: 10px; font-size: 13pt; }}"
+            f"QPushButton:hover {{ background-color: {theme.topbar.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.topbar.pressed}; }}"
+            f"QPushButton:checked {{ background-color: {theme.dialog_button.primary_background};"
+            f" color: {theme.dialog_button.primary_text}; border: none; }}"
+            f"QPushButton:checked:hover {{ background-color: {theme.dialog_button.primary_hover}; }}"
+        )
+        btn.clicked.connect(lambda _c=False, k=key: self._on_select(k))
+        self._buttons[key] = (btn, ic_normal, ic_active)
+        return btn
+
+    def set_active(self, key: str):
+        for k, (btn, ic_normal, ic_active) in self._buttons.items():
+            active = (k == key)
+            btn.setChecked(active)
+            ic = ic_active if active else ic_normal
+            if ic:
+                btn.setIcon(ic)
 
 
 class MainWindow(QMainWindow):
@@ -173,6 +269,9 @@ class MainWindow(QMainWindow):
         self._tray = None
         self._tray_hint_shown = False
         self.side_menu = None
+        self.title_bar = None
+        self.nav_rail = None
+        self._win32_frame_installed = False
 
         if self._setup_mode:
             from ui.pages.setup_wizard import SetupWizard
@@ -181,19 +280,33 @@ class MainWindow(QMainWindow):
             QApplication.instance().aboutToQuit.connect(self._shutdown)
             return
 
+        # Frameless custom title bar agar tombol pill "Menu" menyatu di Title Bar
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.FramelessWindowHint)
+        self.setMouseTracking(True)
+
         central = QWidget()
+        central.setMouseTracking(True)
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # --- Topbar ---
-        self.topbar = self._build_topbar()
-        root_layout.addWidget(self.topbar)
+        # --- Custom Title Bar (dengan tombol pill "Menu") ---
+        self.title_bar = _TitleBar(self, self._toggle_nav_rail)
+        self.btn_menu = self.title_bar.btn_menu
+        root_layout.addWidget(self.title_bar)
 
-        # --- Stacked pages: LanChatUI & SettingUI ---
+        # --- Body: Sidebar kotak ikon di kiri + Stacked pages di kanan ---
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.nav_rail = NavRail(self._on_select_page, central)
+        body.addWidget(self.nav_rail)
+
         self.stack = QStackedWidget()
-        root_layout.addWidget(self.stack, stretch=1)
+        body.addWidget(self.stack, stretch=1)
+        root_layout.addLayout(body, stretch=1)
 
         self.chat_app = LanChatUI(username=self.username)
         self.settings_app = SettingUI(
@@ -216,14 +329,10 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.chat_app)
         self.chat_app.apply_sidebar_width(self._saved_state.get("sidebar"))
 
-        # Tombol back (←) di halaman Settings kembali ke Lan Chat
-        self.settings_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
-        self.theme_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
-        self.discovery_app.btn_back.clicked.connect(lambda: self.stack.setCurrentWidget(self.chat_app))
-
-                # --- Side menu (popup) ---
-        self.side_menu = SideMenu(central, self._on_select_page)
-        self.side_menu.raise_()
+        # Tombol back (←) di halaman Settings/Theme/Discovery kembali ke Lan Chat
+        self.settings_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
+        self.theme_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
+        self.discovery_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
 
         QApplication.instance().installEventFilter(self)
         QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
@@ -235,48 +344,25 @@ class MainWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self._shutdown)
 
     # ------------------------------------------------------------------
-    def _build_topbar(self) -> QWidget:
-        bar = QWidget()
-        bar.setFixedHeight(TOPBAR_HEIGHT)
-        bar.setStyleSheet(theme.stylesheet_for("topbar"))
+    def _toggle_nav_rail(self):
+        if self.nav_rail is None:
+            return
+        visible = not self.nav_rail.isVisible()
+        self.nav_rail.setVisible(visible)
+        if self.title_bar is not None:
+            self.title_bar.btn_menu.setChecked(visible)
 
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        self.btn_menu = QPushButton(" MENU")
-        self.btn_menu.setFixedSize(80, TOPBAR_HEIGHT - 6)
-        self.btn_menu.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_menu.clicked.connect(self._toggle_side_menu)
-        layout.addWidget(self.btn_menu)
-
-        divider = QLabel("|")
-        divider.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
-        layout.addWidget(divider)
-
-        logo_path = resource_path("assets/icons/icon_logo.png")
-        logo_label = QLabel()
-        if os.path.exists(logo_path):
-            pixmap = QPixmap(logo_path).scaled(
-                20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            logo_label.setPixmap(pixmap)
-        layout.addWidget(logo_label)
-
-        title_label = QLabel(" GinkgoApp Beta 0.1.48")
-        title_label.setFont(qfont("Bold", 8))
-        layout.addWidget(title_label)
-
-        layout.addStretch(1)
-
-        return bar
-
-    # ------------------------------------------------------------------
-    def _toggle_side_menu(self):
-        if self.side_menu.isVisible():
-            self.side_menu.hide()
-        else:
-            self.side_menu.popup_at(MENU_MARGIN_LEFT, MENU_MARGIN_TOP)
+    def _edge_at(self, pos) -> Qt.Edge:
+        edges = Qt.Edge(0)
+        if pos.x() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - RESIZE_MARGIN:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - RESIZE_MARGIN:
+            edges |= Qt.Edge.BottomEdge
+        return edges
 
     def _flush_before_export(self):
         """Tulis histori yang masih tertunda di penulis latar, supaya ekspor memuat pesan terbaru."""
@@ -293,16 +379,22 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.discovery_app)
         elif page_key == "settings":
             self.stack.setCurrentWidget(self.settings_app)
+        if self.nav_rail is not None:
+            self.nav_rail.set_active(page_key)
 
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event):
-        """Tutup popup kalau user klik di luar popup dan di luar tombol MENU."""
-        if event.type() == QEvent.Type.MouseButtonPress and self.side_menu is not None and self.side_menu.isVisible():
-            gp = event.globalPosition().toPoint()
-            in_menu = self.side_menu.rect().contains(self.side_menu.mapFromGlobal(gp))
-            in_menu_button = self.btn_menu.rect().contains(self.btn_menu.mapFromGlobal(gp))
-            if not in_menu and not in_menu_button:
-                self.side_menu.hide()
+        """Tangani resize tepi jendela frameless saat mouse di pinggir jendela."""
+        if not self._setup_mode and not self.isMaximized() and self.isVisible():
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                if self.rect().contains(pos):
+                    edges = self._edge_at(pos)
+                    if edges != Qt.Edge(0):
+                        wh = self.windowHandle()
+                        if wh is not None and wh.startSystemResize(edges):
+                            return True
         return super().eventFilter(obj, event)
 
     def _on_security_peer_changed(self, peer_id: str):
@@ -313,8 +405,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.side_menu is not None and self.side_menu.isVisible():
-            self.side_menu.resize(SIDEMENU_WIDTH, self.height() - TOPBAR_HEIGHT)
+        if self.title_bar is not None:
+            self.title_bar.sync_max_icon()
 
     # ------------------------------------------------------------------
     def _on_app_state_changed(self, state):
@@ -372,7 +464,8 @@ class MainWindow(QMainWindow):
         net = getattr(getattr(self, "chat_app", None), "net", None)
         if net is not None:
             net.set_presence_paused(True)
-        self.side_menu.hide()
+        if getattr(self, "side_menu", None) is not None:
+            self.side_menu.hide()
         self.hide()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
@@ -388,17 +481,23 @@ class MainWindow(QMainWindow):
             net.set_presence_paused(False)
         if self.isMinimized():
             self.showNormal()
-        else:
+        elif not self.isVisible():
             self.show()
         self.raise_()
         self.activateWindow()
+        self._apply_win11_rounded_corners()
+        if self.title_bar is not None:
+            self.title_bar.sync_max_icon()
 
     def show_chat_page(self):
         """Dipakai klik toast: tampilkan jendela (dari tray / minimize / di belakang aplikasi lain) dan pindah ke
         halaman chat, apa pun halaman yang sedang terbuka (mis. Settings)."""
         self._show_from_tray()
         self.stack.setCurrentWidget(self.chat_app)
-        self.side_menu.hide()
+        if getattr(self, "nav_rail", None) is not None:
+            self.nav_rail.set_active("lan_chat")
+        if getattr(self, "side_menu", None) is not None:
+            self.side_menu.hide()
         notif_helper.bring_to_front(self)
 
     def _on_tray_activated(self, reason):
@@ -451,9 +550,145 @@ class MainWindow(QMainWindow):
         if settings_app is not None and hasattr(settings_app, "_running"):
             settings_app._running = False
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._install_win32_frame_styles()
+        self._apply_win11_rounded_corners()
+        if self.title_bar is not None:
+            self.title_bar.sync_max_icon()
+
+    def _install_win32_frame_styles(self):
+        """Aktifkan gaya Win32 native (WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        supaya animasi minimize/maximize Windows, Aero Snap, dan klik taskbar berjalan normal
+        meski memakai custom title bar."""
+        if sys.platform != "win32" or getattr(self, "_setup_mode", False) or self._win32_frame_installed:
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.windll.user32
+            GWL_STYLE = -16
+            WS_THICKFRAME = 0x00040000
+            WS_CAPTION = 0x00C00000
+            WS_SYSMENU = 0x00080000
+            WS_MINIMIZEBOX = 0x00020000
+            WS_MAXIMIZEBOX = 0x00010000
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            new_style = style | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+            if new_style != style:
+                user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+                user32.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                )
+            self._win32_frame_installed = True
+        except Exception:
+            pass
+
+    def nativeEvent(self, eventType, message):
+        """Tangani WM_NCCALCSIZE & WM_NCHITTEST di Windows agar frame native tak digambar
+        tetapi animasi minimize/maximize, Aero Snap, dan resize tepi tetap 100% native."""
+        if sys.platform == "win32" and not getattr(self, "_setup_mode", False):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hWnd", wintypes.HWND),
+                        ("message", wintypes.UINT),
+                        ("wParam", wintypes.WPARAM),
+                        ("lParam", wintypes.LPARAM),
+                        ("time", wintypes.DWORD),
+                        ("pt", wintypes.POINT),
+                    ]
+
+                class _NCCALCSIZE_PARAMS(ctypes.Structure):
+                    _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+                msg = _MSG.from_address(int(message))
+                if msg.message == 0x0083 and msg.wParam:  # WM_NCCALCSIZE
+                    user32 = ctypes.windll.user32
+                    if user32.IsZoomed(msg.hWnd):
+                        # Saat maximized, Windows melebihkan frame resize keluar layar: potong agar pas
+                        pad = user32.GetSystemMetrics(32) + user32.GetSystemMetrics(92)  # SM_CXSIZEFRAME + SM_CXPADDEDBORDER
+                        params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                        params.rgrc[0].left += pad
+                        params.rgrc[0].top += pad
+                        params.rgrc[0].right -= pad
+                        params.rgrc[0].bottom -= pad
+                    return True, 0
+
+                if msg.message == 0x0084:  # WM_NCHITTEST
+                    user32 = ctypes.windll.user32
+                    rect = wintypes.RECT()
+                    user32.GetWindowRect(msg.hWnd, ctypes.byref(rect))
+                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    if not user32.IsZoomed(msg.hWnd):
+                        b = int(RESIZE_MARGIN * self.devicePixelRatioF()) + 1
+                        left = x < rect.left + b
+                        right = x >= rect.right - b
+                        top = y < rect.top + b
+                        bottom = y >= rect.bottom - b
+                        if top and left:
+                            return True, 13    # HTTOPLEFT
+                        if top and right:
+                            return True, 14    # HTTOPRIGHT
+                        if bottom and left:
+                            return True, 16    # HTBOTTOMLEFT
+                        if bottom and right:
+                            return True, 17    # HTBOTTOMRIGHT
+                        if left:
+                            return True, 10    # HTLEFT
+                        if right:
+                            return True, 11    # HTRIGHT
+                        if top:
+                            return True, 12    # HTTOP
+                        if bottom:
+                            return True, 15    # HTBOTTOM
+                    if self.title_bar is not None:
+                        local = self.title_bar.mapFromGlobal(QCursor.pos())
+                        if self.title_bar.rect().contains(local):
+                            child = self.title_bar.childAt(local)
+                            if child is None or isinstance(child, QLabel):
+                                return True, 2  # HTCAPTION (drag, Aero Snap, double-click max, system menu)
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _apply_win11_rounded_corners(self):
+        """Terapkan sudut melengkung + bayangan native Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE)."""
+        if sys.platform != "win32" or getattr(self, "_setup_mode", False):
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            DWMWA_WINDOW_CORNER_PREFERENCE = 33
+            DWMWCP_DONOTROUND = 1
+            DWMWCP_ROUND = 2
+            pref = ctypes.c_int(DWMWCP_DONOTROUND if self.isMaximized() else DWMWCP_ROUND)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+        except Exception:
+            pass
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
+            self._apply_win11_rounded_corners()
+            if getattr(self, "title_bar", None) is not None:
+                self.title_bar.sync_max_icon()
             # Event ini bisa datang SEBELUM UI selesai dibangun: window_state.restore_geometry() di awal
             # __init__ memaksimalkan jendela, dan Qt langsung memanggil changeEvent saat itu juga, padahal
             # chat_app baru dibuat beberapa baris kemudian. Tanpa getattr ganda, aplikasi gagal start.

@@ -352,7 +352,7 @@ class BuildUIMixin:
         self.chat_container.setObjectName("chatContainer")
         self.chat_layout = QVBoxLayout(self.chat_container)
         self.chat_layout.setContentsMargins(10, 10, 10, 10)
-        self.chat_layout.setSpacing(2)
+        self.chat_layout.setSpacing(1)
         self.load_more_row = self._make_load_more_row()
         self.chat_layout.addWidget(self.load_more_row)
         self.chat_layout.setAlignment(Qt.AlignmentFlag.AlignTop)

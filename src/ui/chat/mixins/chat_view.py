@@ -176,6 +176,8 @@ class ChatViewMixin:
         self.chat_header_vpn.setVisible(bool(peer_info.get("is_vpn")))
         self.chat_header_status.setText(text)
         self.chat_header_status.setStyleSheet(f"color: {color}; background: transparent;")
+        if hasattr(self, "_sync_peer_dot"):
+            self._sync_peer_dot(peer_id, peer_info.get("status") or "unknown")
 
     def _poll_header_checking(self):
         """Dipanggil timer: segarkan header saat status "Checking…" mulai/selesai.

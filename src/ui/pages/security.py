@@ -379,6 +379,8 @@ class SecurityUI(QWidget):
             actions.append(("Block", "danger", lambda e=entry: self._act_block(e)))
 
         row = QWidget()
+        row.setObjectName("peerListRow")
+        row.setStyleSheet("QWidget#peerListRow { background: transparent; }")
         row.setToolTip(tooltip)
         lay = QHBoxLayout(row)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -717,6 +719,8 @@ class PeerIdentitiesPanel(QWidget):
             actions.append(("Block", "danger", lambda e=entry: self._act_block(e)))
 
         row = QWidget()
+        row.setObjectName("peerListRow")
+        row.setStyleSheet("QWidget#peerListRow { background: transparent; }")
         row.setToolTip(tooltip)
         lay = QHBoxLayout(row)
         lay.setContentsMargins(4, 4, 4, 4)

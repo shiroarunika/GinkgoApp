@@ -146,7 +146,7 @@ class NetEventsMixin:
 
     def _handle_peer_found(self, peer_id, info):
         self._refresh_poll_availability(peer_id)
-        self._refresh_peer_list()
+        self._refresh_peer_list(immediate=True)
         self._update_private_header_status(peer_id)  # header chat aktif ikut berubah (offline -> online)
         # Foto peer TIDAK diminta di sini. Jaringan meminta sekali per sesi lewat versi foto di
         # paket discovery, dan peer mendorong sendiri foto barunya saat ia menggantinya.
@@ -155,7 +155,7 @@ class NetEventsMixin:
         self._refresh_poll_availability(peer_id)
         if peer_id in self._typing_in:
             self._handle_typing(peer_id, False)
-        self._refresh_peer_list()
+        self._refresh_peer_list(immediate=True)
         # Cukup ubah status di header chat yang sedang terbuka; tidak ada bubble pemberitahuan.
         self._update_private_header_status(peer_id)
         self._queue_idle_removal(peer_id)   # peer baru tanpa interaksi dihapus (lihat mixins/cleanup.py)

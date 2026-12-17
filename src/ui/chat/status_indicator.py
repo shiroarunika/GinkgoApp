@@ -25,14 +25,19 @@ class StatusIndicator(QWidget):
         self.set_status(status)
 
     def set_status(self, status: str):
-        color = {"pending": theme.status.pending, "delivered": theme.status.delivered,
-                 "failed": theme.status.failed}.get(status, theme.text.primary)
-        self._text.setText(STATUS_TEXT.get(status, ""))
-        self._text.setStyleSheet(f"color: {color}; background: transparent;")
+        label = STATUS_TEXT.get(status, "")
+        self.setToolTip(label)
         pm = icons.pixmap(STATUS_ICON.get(status, ""), ICON_SIZE) if status in STATUS_ICON else None
-        if pm is not None:      # warna asli ikon dipertahankan (tanpa tint)
+        if pm is not None:      # warna asli ikon dipertahankan (tanpa tint); hanya tampilkan ikon
+            self._text.clear()
+            self._text.hide()
             self._icon.setPixmap(pm)
             self._icon.show()
         else:
+            color = {"pending": theme.status.pending, "delivered": theme.status.delivered,
+                     "failed": theme.status.failed}.get(status, theme.text.primary)
+            self._text.setText(label)
+            self._text.setStyleSheet(f"color: {color}; background: transparent;")
+            self._text.show()
             self._icon.clear()
             self._icon.hide()
