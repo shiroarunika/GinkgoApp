@@ -36,13 +36,6 @@ def test_safe_filename_neutralises_windows_device_names(raw):
     assert out == f"_{raw}"
 
 
-@pytest.mark.xfail(strict=True, reason="BUG (severitas rendah): safe_filename memakai os.path.splitext yang hanya "
-                                      "melepas ekstensi TERAKHIR, jadi stem 'NUL.tar' tidak dikenali sebagai nama "
-                                      "perangkat. Setahu saya Windows menganggap nama perangkat berlaku untuk semua "
-                                      "yang diawali 'NUL.' (dokumentasi Microsoft menyebut 'NUL.tar.gz' secara "
-                                      "eksplisit). Dampak: file diterima hilang diam-diam atau gagal ditulis, bukan "
-                                      "keluar dari folder. Perbaikan: bandingkan bagian sebelum titik PERTAMA. "
-                                      "Setelah diperbaiki, hapus penanda xfail ini.")
 @pytest.mark.parametrize("raw", ["NUL.tar.gz", "con.backup.txt", "COM1.a.b.c"])
 def test_safe_filename_device_name_with_multiple_extensions(raw):
     assert s.safe_filename(raw) == f"_{raw}"
@@ -78,10 +71,6 @@ def test_safe_filename_never_contains_separators_or_controls():
         assert not any(ord(c) < 32 for c in out)
 
 
-@pytest.mark.xfail(reason="Hardening yang disarankan, bukan bug yang terbukti: nama seperti 'con .txt' (spasi sebelum "
-                          "titik) lolos dari daftar nama perangkat karena stem-nya 'con ' dengan spasi. Apakah "
-                          "Windows memperlakukannya sebagai perangkat belum bisa diverifikasi dari sandbox Linux; "
-                          "uji di Windows lalu hapus penanda xfail ini.", strict=False)
 def test_safe_filename_device_name_with_space_before_extension():
     assert s.safe_filename("con .txt").lower() != "con .txt"
 

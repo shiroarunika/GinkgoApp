@@ -27,7 +27,7 @@ class TypingBubble(QWidget):
             avatar.setPixmap(avatar_pixmap)
         row.addWidget(avatar)
 
-        bg, fg = theme.bubble_colors(False)
+        bg, _ = theme.bubble_colors(False)
         frame = QFrame()
         frame.setStyleSheet(f"QFrame {{ background-color: {bg}; border-radius: 12px; }}")
         inner = QVBoxLayout(frame)
@@ -44,7 +44,15 @@ class TypingBubble(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(FRAME_MS)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self):
         self._i = (self._i + 1) % len(FRAMES)

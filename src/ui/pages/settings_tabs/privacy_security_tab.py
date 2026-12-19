@@ -52,12 +52,13 @@ class PrivacySecurityTabMixin:
         scroll, root = make_scroll_pane()
         root.addWidget(page_title("Security"))
 
-        (self.sw_roaming, self.sw_signed, self.sw_auto_accept,
+        (self.sw_roaming, self.sw_signed, self.sw_warn_key_change, self.sw_auto_accept,
          self.sw_udp_broadcast, self.sw_allow_broadcast_search, self.sw_forward_secrecy) = _switch_group(
             root,
             [
                 "Allow peer IP roaming",
                 "Require Ed25519 signature",
+                "Warn on peer identity key change",
                 "Auto-accept safe files",
                 "UDP broadcast",
                 "Allow search my peer from broadcast",
@@ -68,6 +69,7 @@ class PrivacySecurityTabMixin:
         )
         self.sw_roaming.toggled.connect(self._set_roaming)
         self.sw_signed.toggled.connect(self._set_require_signed)
+        self.sw_warn_key_change.toggled.connect(self._set_warn_key_change)
         self.sw_auto_accept.toggled.connect(self._set_auto_accept)
         self.sw_udp_broadcast.toggled.connect(self._set_udp_broadcast)
         self.sw_allow_broadcast_search.toggled.connect(self._set_allow_broadcast_search)
@@ -93,6 +95,7 @@ class PrivacySecurityTabMixin:
         sync_switches([
             (self.sw_roaming, configreader.get_allow_ip_roaming()),
             (self.sw_signed, require_signed_discovery()),
+            (self.sw_warn_key_change, not configreader.get_ignore_key_change()),
             (self.sw_auto_accept, auto_accept_safe_files_enabled()),
             (self.sw_udp_broadcast, configreader.get_udp_broadcast_enabled()),
             (self.sw_allow_broadcast_search, configreader.get_allow_broadcast_discovery()),
@@ -101,7 +104,8 @@ class PrivacySecurityTabMixin:
 
     def _toggle_typing_indicator(self, enabled: bool):
         try:
-            configreader.set_typing_indicator_enabled(enabled)
+            self._run_config_setter("privacy", "send_typing_indicator",
+                                    lambda: configreader.set_typing_indicator_enabled(enabled))
             configreader.typing_indicator_enabled = enabled
         except Exception as e:
             self._refresh_switches()
@@ -110,7 +114,8 @@ class PrivacySecurityTabMixin:
     def _toggle_group_invite_mode(self, ask: bool):
         mode = "ask" if ask else "auto"
         try:
-            configreader.set_group_invite_mode(mode)
+            self._run_config_setter("groups", "invite_mode",
+                                    lambda: configreader.set_group_invite_mode(mode))
             configreader.group_invite_mode = mode
         except Exception as e:
             self._refresh_switches()
@@ -118,14 +123,16 @@ class PrivacySecurityTabMixin:
 
     def _toggle_remove_stale_30d(self, enabled: bool):
         try:
-            configreader.set_remove_stale_peers_30d(enabled)
+            self._run_config_setter("privacy", "remove_stale_peers_30d",
+                                    lambda: configreader.set_remove_stale_peers_30d(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the privacy setting:\n{e}")
 
     def _set_roaming(self, enabled: bool):
         try:
-            configreader.set_allow_ip_roaming(enabled)
+            self._run_config_setter("security", "allow_ip_roaming",
+                                    lambda: configreader.set_allow_ip_roaming(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the security settings:\n{e}")
@@ -133,42 +140,37 @@ class PrivacySecurityTabMixin:
     def _set_require_signed(self, enabled: bool):
         self._save_flag("security", "require_signed_discovery", enabled)
 
+    def _set_warn_key_change(self, enabled: bool):
+        try:
+            self._run_config_setter("security", "ignore_key_change",
+                                    lambda: configreader.set_ignore_key_change(not enabled))
+        except Exception as e:
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the security settings:\n{e}")
+
     def _set_auto_accept(self, enabled: bool):
         self._save_flag("transfer", "auto_accept_safe_files", enabled)
 
     def _set_udp_broadcast(self, enabled: bool):
         try:
-            configreader.set_udp_broadcast_enabled(enabled)
+            self._run_config_setter("network", "udp_broadcast_enabled",
+                                    lambda: configreader.set_udp_broadcast_enabled(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the UDP broadcast setting:\n{e}")
 
     def _set_allow_broadcast_search(self, enabled: bool):
         try:
-            configreader.set_allow_broadcast_discovery(enabled)
+            self._run_config_setter("security", "allow_broadcast_discovery",
+                                    lambda: configreader.set_allow_broadcast_discovery(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the broadcast discovery setting:\n{e}")
 
     def _set_forward_secrecy(self, enabled: bool):
         try:
-            configreader.set_forward_secrecy_enabled(enabled)
+            self._run_config_setter("security", "forward_secrecy",
+                                    lambda: configreader.set_forward_secrecy_enabled(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the Forward Secrecy setting:\n{e}")
-
-    def _save_flag(self, section: str, key: str, enabled: bool):
-        cfg = configreader.config
-        previous = cfg.get(section, key, fallback=None)
-        try:
-            if not cfg.has_section(section):
-                cfg.add_section(section)
-            cfg.set(section, key, "true" if enabled else "false")
-            configreader.save_config()
-        except Exception as e:
-            if previous is not None:
-                cfg.set(section, key, previous)
-            elif cfg.has_section(section):
-                cfg.remove_option(section, key)
-            self._refresh_switches()
-            QMessageBox.critical(self, "Error", f"Failed to save the settings:\n{e}")

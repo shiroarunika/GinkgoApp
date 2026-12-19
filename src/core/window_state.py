@@ -1,15 +1,14 @@
-"""Ingat ukuran + posisi jendela dan lebar panel samping di folder temp
-(%TEMP%\\GinkgoApp\\window_state.json). Hanya kenyamanan: kalau file hilang/rusak atau
+"""Ingat ukuran + posisi jendela dan lebar panel samping di folder data pengguna
+(DATA_DIR\\window_state.json). Hanya kenyamanan: kalau file hilang/rusak atau
 posisinya sudah di luar layar, jendela memakai ukuran bawaan."""
 import json
 import os
-import tempfile
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QGuiApplication
 from data import userdata as userdata
 
-STATE_FILE = os.path.join(tempfile.gettempdir(), "GinkgoApp", "window_state.json")
+STATE_FILE = os.path.join(userdata.DATA_DIR, "window_state.json")
 _MIN_W, _MIN_H = 400, 300
 
 
@@ -28,11 +27,7 @@ def save(window, sidebar_width: int | None):
         data = {"x": geo.x(), "y": geo.y(), "w": geo.width(), "h": geo.height(),
                 "maximized": bool(window.isMaximized()),
                 "sidebar": int(sidebar_width) if sidebar_width else None}
-        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, STATE_FILE)
+        userdata.atomic_write_text(STATE_FILE, json.dumps(data))
     except Exception as _exc:
         userdata.log_ignored("save", _exc)
 

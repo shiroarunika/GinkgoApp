@@ -6,14 +6,13 @@ from PySide6.QtWidgets import QWidget
 from utils import unc_paths as unc_paths
 from data.fixed_groups import (
     EXPIRY_CHECK_INTERVAL,
-    expired_group_ids,
     load_fixed_groups,
-    save_fixed_groups,
 )
 from networking import LANMessenger
 from appearance import theme
 
 from ui.chat import HistoryManager, ProfileManager
+from ui.chat.group_store import GroupStore
 from ui.chat.signals import ChatSignals
 from ui.chat.mixins.cleanup import CleanupMixin
 from ui.chat.mixins.polls import PollMixin
@@ -31,11 +30,6 @@ from ui.chat.mixins import (
     ChatViewMixin,
     ScrollingMixin,
     TypingMixin,
-)
-# Kompatibilitas: konstanta ini dulu didefinisikan di modul ini.
-from ui.chat.constants import (  # noqa: F401
-    ACCEPT_STALL_SECONDS, BUBBLE_MAX_WIDTH_RATIO, GROUP_GAP_SECONDS,
-    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 )
 
 
@@ -55,15 +49,14 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         # ---- State (setara versi Tkinter) ----
         self.peer_rows = {}              # id (peer/group/broadcast) -> QWidget row di sidebar
         fixed_groups = load_fixed_groups()
-        self.history = HistoryManager(on_error=lambda msg: self.signals.data_warning.emit(msg))  # histori chat (self.chat_histories = property ke sini)
+        self.history = HistoryManager(on_error=lambda msg: self.signals.data_warning.emit(msg))
         self.history.purge_groups(keep_ids=set(fixed_groups.keys()))
         self.active_peer_id = None
+        self._shutdown_done = False
+        self._group_store = GroupStore(fixed_groups)
+        self._groups_lock = self._group_store.lock
         # group_id -> {"name":, "members": [peer_id,...], "absent": {id}, "left": {id}, ...}.
-        self.active_groups = {}
-        for gid, entry in fixed_groups.items():
-            entry["absent"] = set(entry.get("members") or ())
-            entry["left"] = set()
-            self.active_groups[gid] = entry
+        self.active_groups = self._group_store.groups
         self._slow_mode_last = {}
         self.active_broadcasts = {}      # bcast_id -> {"name":, "members": [ip,...]}
         self.unread_peers = set()
@@ -75,6 +68,7 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
             username_getter=lambda: self.username,
             on_username_changed=self._apply_new_username,
             on_picture_changed=self._on_profile_picture_changed,
+            on_missing_photo=lambda pid: self.net.retry_missing_pp_once(pid) if hasattr(self, "net") and hasattr(self.net, "retry_missing_pp_once") else False,
         )
         self.bubble_by_msg_id = {}       # msg_id -> QWidget bubble (untuk scroll-to saat klik quote)
         self._file_transfers = {}        # transfer_id -> {"target_id", "track_status"} untuk transfer file yang masih berjalan
@@ -82,6 +76,7 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
 
         # --- Reply/Quote state ---
         self.reply_target = None         # dict {"msg_id","sender","preview"} - pesan yang sedang dibalas, atau None
+        self._chat_drafts = {}           # target_id -> teks draft belum dikirim (terisolasi per chat)
 
         # --- Infinite scroll (load pesan lama) ---
         self.BATCH_SIZE = 20             # jumlah pesan per batch render
@@ -139,20 +134,19 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self.net.on_file_progress = self._on_file_progress_threadsafe
         self.net.on_file_request = self._on_file_request_threadsafe
         self.net.on_security_event = self._on_security_event_threadsafe
-        self.net.group_lookup = self._lookup_group   # dipakai untuk memeriksa keanggotaan tawaran file grup
-        self.net.group_snapshot = self._group_snapshot   # dipakai pemeriksaan keanggotaan grup berkala
+        self.net.group_lookup = self._group_store.lookup     # dipakai untuk memeriksa keanggotaan tawaran file grup
+        self.net.group_snapshot = self._group_store.snapshot  # dipakai pemeriksaan keanggotaan grup berkala
 
         self._purge_idle_peers_at_start()   # sebelum jaringan jalan: sisa sesi lalu dibersihkan
-        for g in self.active_groups.values():
-            g["absent"] = {m for m in (g.get("members") or ()) if m != self.net.my_id}
+        self._group_store.init_absent_for_self(self.net.my_id)
         self._purge_expired_fixed_groups()
         self._fixed_expiry_timer = QTimer(self)
         self._fixed_expiry_timer.setInterval(EXPIRY_CHECK_INTERVAL * 1000)
         self._fixed_expiry_timer.timeout.connect(self._purge_expired_fixed_groups)
         self._fixed_expiry_timer.start()
         self._refresh_peer_list()
-        startup_errors = self.net.start()
         self._data_warning_shown = False
+        startup_errors = self.net.start()
         if startup_errors:
             error_text = "\n".join(startup_errors)
             self.signals.startup_warning.emit(error_text)
@@ -162,33 +156,33 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self._start_cleanup_timers()
 
     def _save_fixed_groups(self):
-        save_fixed_groups(self.active_groups)
+        self._group_store.save_fixed()
 
     def _purge_expired_fixed_groups(self):
-        expired = expired_group_ids(self.active_groups, self.net.my_id)
+        expired = self._group_store.expired_ids(self.net.my_id)
         if not expired:
             return
         for gid in expired:
-            self.active_groups.pop(gid, None)
+            self._group_store.pop(gid)
+            self.unread_peers.discard(gid)
+            self._chat_drafts.pop(gid, None)
+            self._slow_mode_last.pop(gid, None)
+            self._clear_staged_for_target(gid)
             self.history.delete(gid)
             if self.active_peer_id == gid:
-                self._close_active_chat()
+                self._deactivate_chat()
         self._save_fixed_groups()
         self._refresh_peer_list()
 
     def _purge_group_history(self):
         """Grup sementara hanya hidup selama aplikasi berjalan: riwayatnya ikut dihapus saat keluar."""
-        for gid, info in list(self.active_groups.items()):
-            if info.get("group_type") != "fixed":
-                self.history.delete(gid)
+        for gid in self._group_store.temporary_ids():
+            self.history.delete(gid)
 
-    @property
-    def chat_histories(self):
-        return self.history._cache
-
-    @property
-    def profile_cache(self):
-        return self.profile._cache
+    def on_peer_security_changed(self, peer_id: str):
+        """Dipanggil halaman Security saat status peer berubah (blokir/buka blokir/percayai kunci/IP)."""
+        self._refresh_peer_list(immediate=True)
+        self._update_private_header_status(peer_id)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -202,22 +196,94 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self._resize_render_timer.timeout.connect(self._render_active_chat_after_resize)
 
     def _init_checking_timer(self):
-        """Segarkan label "Memeriksa…" di header chat privat (lihat _poll_header_checking)."""
+        """Segarkan label "Memeriksa…" di header chat privat (dijalankan hanya saat chat privat terbuka)."""
         self._header_checking = False
         self._checking_timer = QTimer(self)
         self._checking_timer.setInterval(400)
         self._checking_timer.timeout.connect(self._poll_header_checking)
-        self._checking_timer.start()
 
     def _render_active_chat_after_resize(self):
-        if self.active_peer_id:
-            self._render_chat_history(self.active_peer_id, keep_loaded=True)
+        if not self.active_peer_id:
+            return
+        try:
+            from ui.chat import voice as _voice
+            player = getattr(_voice, "_current_player", None)
+            if player is not None and getattr(player, "playing", False):
+                # Jangan hancurkan bubble saat pesan suara sedang diputar; jadwalkan ulang sebentar lagi.
+                self._resize_render_timer.start(500)
+                return
+        except Exception:
+            pass
+        self._render_chat_history(self.active_peer_id, keep_loaded=True)
+
+    def shutdown(self):
+        """Hentikan seluruh timer, media, jaringan, dan penulis histori secara bersih & idempoten."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        for tname in ("_resize_render_timer", "_checking_timer", "_fixed_expiry_timer",
+                      "_retention_timer", "_idle_timer", "_typing_idle_timer"):
+            timer = getattr(self, tname, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        for t in list(getattr(self, "_typing_in", {}).values()):
+            try:
+                t.stop()
+            except Exception:
+                pass
+        if hasattr(self, "_call_stop_ringtone"):
+            try:
+                self._call_stop_ringtone()
+            except Exception:
+                pass
+        call_window = getattr(self, "_call_window", None)
+        if call_window is not None:
+            try:
+                call_window._finished = True
+                call_window.close()
+            except Exception:
+                pass
+            self._call_window = None
+        call_audio = getattr(self, "_call_audio", None)
+        if call_audio is not None:
+            try:
+                call_audio.stop()
+            except Exception:
+                pass
+            self._call_audio = None
+        voice_rec = getattr(self, "_voice_recorder", None)
+        if voice_rec is not None:
+            try:
+                voice_rec.cancel()
+            except Exception:
+                pass
+        if hasattr(self, "_clear_all_staged"):
+            try:
+                self._clear_all_staged()
+            except Exception:
+                pass
+        try:
+            self._save_fixed_groups()
+        except Exception:
+            pass
+        if hasattr(self, "net"):
+            try:
+                self.net.stop()
+            except Exception:
+                pass
+        if hasattr(self, "history"):
+            try:
+                self._purge_group_history()
+            except Exception:
+                pass
+            try:
+                self.history.stop()      # tulis histori yang masih tertunda di penulis latar
+            except Exception:
+                pass
 
     def closeEvent(self, event):
-        if hasattr(self, "net"):
-            self.net.stop()
-        if hasattr(self, "history"):
-            self._save_fixed_groups()
-            self._purge_group_history()
-            self.history.stop()      # tulis histori yang masih tertunda di penulis latar
+        self.shutdown()
         super().closeEvent(event)

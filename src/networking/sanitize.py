@@ -1,4 +1,5 @@
 """Pembersihan data yang datang dari jaringan (tidak boleh dipercaya begitu saja)."""
+import math
 import os
 import re
 
@@ -84,6 +85,17 @@ def clean_text(value, max_len: int = MAX_TEXT_LEN):
     return value[:max_len]
 
 
+def clean_finite_float(value, default: float = 0.0) -> float:
+    """Konversi input jaringan ke float finite; tolak bool/NaN/Inf/tipe tak valid."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def safe_filename(name, default: str = "unknown_file") -> str:
     """Ambil HANYA nama file dari input jaringan (buang folder seperti '../../x',
     karakter terlarang dan karakter pembalik arah, nama perangkat Windows seperti CON/NUL,
@@ -94,8 +106,8 @@ def safe_filename(name, default: str = "unknown_file") -> str:
     name = _INVALID_FILENAME_CHARS.sub("_", name).strip().rstrip(". ")
     if not name:
         return default
-    stem, ext = os.path.splitext(name)
-    if stem.lower() in _WINDOWS_RESERVED:
+    base = name.split(".", 1)[0].rstrip()
+    if base.lower() in _WINDOWS_RESERVED:
         name = f"_{name}"
     if len(name) > MAX_FILENAME_LEN:
         stem, ext = os.path.splitext(name)

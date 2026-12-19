@@ -35,14 +35,19 @@ class SendTracker:
         self._outcome = [None] * n_targets
         self._transferring = False
         self.final_state = None
+        self._final_emitted = False
         self._lock = threading.Lock()
         self._throttle = Throttle()
-        self._emit("waiting")
+        self._emit("waiting", 0, self.filesize * len(self._done))
 
-    def _emit(self, state: str):
+    def _emit(self, state: str, done: int = None, total: int = None):
+        if done is None or total is None:
+            with self._lock:
+                done = sum(self._done)
+                total = self.filesize * len(self._done)
         self._emit_progress(
             transfer_id=self.transfer_id, direction="send", state=state,
-            done=sum(self._done), total=self.filesize * len(self._done),
+            done=done, total=total,
             name=self.name, peer_id=self.peer_id, is_group=self.is_group,
             group_id=self.group_id, path=self.filepath, is_folder=self.is_folder,
         )
@@ -51,32 +56,47 @@ class SendTracker:
         with self._lock:
             self._done[idx] = done
             self._transferring = True
-            ready = self._throttle.ready()
+            ready = (not self._final_emitted) and self._throttle.ready()
+            snap_done = sum(self._done) if ready else 0
+            snap_total = self.filesize * len(self._done)
         if ready:
-            self._emit("transferring")
+            self._emit("transferring", snap_done, snap_total)
 
     def finish(self, idx: int, outcome: str):
+        emit_state = None
+        snap_done = snap_total = 0
         with self._lock:
             self._outcome[idx] = outcome
             if outcome == "done":
                 self._done[idx] = self.filesize
             finished = all(o is not None for o in self._outcome)
-            self.final_state = None
-            if finished:
+            if finished and not self._final_emitted:
                 if "done" in self._outcome:
                     self.final_state = "done"
                 elif all(o == "rejected" for o in self._outcome):
                     self.final_state = "rejected"
                 else:
                     self.final_state = "failed"
-        if self.final_state:
-            self._emit(self.final_state)
-        elif self._throttle.ready():
-            self._emit("transferring" if self._transferring else "waiting")
+                self._final_emitted = True
+                emit_state = self.final_state
+                snap_done = sum(self._done)
+                snap_total = self.filesize * len(self._done)
+            elif not finished and not self._final_emitted and self._throttle.ready():
+                emit_state = "transferring" if self._transferring else "waiting"
+                snap_done = sum(self._done)
+                snap_total = self.filesize * len(self._done)
+        if emit_state:
+            self._emit(emit_state, snap_done, snap_total)
 
     def fail_no_targets(self):
-        self.final_state = "failed"
-        self._emit("failed")
+        with self._lock:
+            if self._final_emitted:
+                return
+            self.final_state = "failed"
+            self._final_emitted = True
+            snap_done = sum(self._done)
+            snap_total = self.filesize * len(self._done)
+        self._emit("failed", snap_done, snap_total)
 
 
 class FileSender:
@@ -110,17 +130,20 @@ class FileSender:
         timeout = self.approval_timeout()
         offer_payload.setdefault("approval_timeout", timeout)
         entry = {"event": threading.Event(), "status": "pending", "ip": target_ip, "peer_id": peer_id}
-        self._offers.pending_offers[transfer_id] = entry
+        with self._offers._offer_lock:
+            self._offers.pending_offers[transfer_id] = entry
         try:
             if not _send_framed_tcp(target_ip, MESSAGE_PORT, offer_payload, peer_id=peer_id):
                 userdata.log(f"[WARN] File offer to {target_ip} was not delivered (unreachable?).")
                 return "failed"
             entry["event"].wait(timeout=timeout)
         finally:
-            self._offers.pending_offers.pop(transfer_id, None)
-        if entry["status"] == "rejected":
+            with self._offers._offer_lock:
+                self._offers.pending_offers.pop(transfer_id, None)
+                status = entry["status"]
+        if status == "rejected":
             return "rejected"
-        if entry["status"] != "accepted":
+        if status != "accepted":
             userdata.log(f"[WARN] File offer to {target_ip} was not answered in time.")
             return "failed"
         return "accepted"
@@ -278,6 +301,7 @@ class FileSender:
                     finally:
                         sock.close()
                     if recovered:
+                        exchange_epk_tcp(target_ip, peer_id=peer_id, timeout=2.5)
                         sealer = get_file_sealer(target_ip, peer_id)
                         if sealer is None:
                             return "failed"
@@ -431,6 +455,7 @@ class FileSender:
             finally:
                 sock.close()
             if recovered:
+                exchange_epk_tcp(target_ip, peer_id=peer_id, timeout=2.5)
                 sealer = get_file_sealer(target_ip, peer_id)
                 if sealer is None:
                     return "failed"

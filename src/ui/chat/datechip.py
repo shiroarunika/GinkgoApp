@@ -20,7 +20,7 @@ def day_of(msg):
         return None
     try:
         return datetime.fromtimestamp(ep).date()
-    except (OverflowError, OSError, ValueError):
+    except (OverflowError, OSError, TypeError, ValueError):
         return None
 
 

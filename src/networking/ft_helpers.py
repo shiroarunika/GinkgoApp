@@ -118,6 +118,8 @@ def remove_stale_profile_files(sender_id: str, keep_path: str):
             continue
         try:
             os.remove(full)
+        except FileNotFoundError:
+            pass
         except OSError as _exc:
             userdata.log_ignored("_remove_stale_profile_files", _exc)
 

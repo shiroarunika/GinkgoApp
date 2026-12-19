@@ -33,7 +33,6 @@ except ImportError:
 DISCOVERY_PORT = int(configreader.discovery_portu1)
 MESSAGE_PORT = int(configreader.message_portu1)
 FILE_PORT = int(configreader.file_portu1)
-DISCOVERY_INTERVAL = 5
 
 # Discovery bertanda tangan Ed25519 + TOFU (lihat bagian "Identitas" di bawah)
 DISCOVERY_PROTO_VERSION = 3                # v3: amplop pesan bertanda waktu (anti-replay), aliran file bersubkey, ACK file/grup; kompatibel dengan epk FS (v4)
@@ -52,7 +51,6 @@ PRESENCE_INTERVAL = 5            # detik antar putaran pengecekan
 # Discovery hello/ack/bye
 ANNOUNCE_DELAYS = (0.0, 2.0)        # dua kali per pengumuman hello, tanpa loop berkala
 ACK_MAX_DELAY = 0.3                 # detik; jeda acak 0..ini sebelum membalas hello dengan ack
-PRESENCE_CONNECT_TIMEOUT = 1.5   # detik menunggu IP membalas
 PRESENCE_FAIL_THRESHOLD = 2      # gagal beruntun sebelum peer ditandai offline
 PRESENCE_ACTIVE_INTERVAL = 10    # detik antar pengecekan peer aktif (mode normal)
 PING_TIMEOUT = 2.5               # detik menunggu SATU ping dijawab pong
@@ -82,7 +80,6 @@ MAX_PP_BYTES = 1024 * 1024               # foto profil rekan: 1 MB
 # Lokasi file lokal: semua di folder data pengguna (%APPDATA%\GinkgoApp), lihat userdata.py
 DOWNLOAD_DIR = userdata.DOWNLOAD_DIR
 PEER_PHOTO_DIR = userdata.PEER_PHOTO_DIR
-PROFILE_DIR = PEER_PHOTO_DIR             # nama lama, dipertahankan untuk kompatibilitas
 PEERS_FILE = userdata.PEERS_FILE
 
 
@@ -352,8 +349,13 @@ def get_local_ip() -> str:
 
 
 def get_netmask(local_ip: str, default: str = "255.255.255.0") -> str:
-    """Netmask adapter milik local_ip. Pakai psutil kalau terpasang (opsional);
-    kalau tidak, kembali ke `default`."""
+    """Netmask adapter milik local_ip (Win32 API utama, fallback psutil, lalu `default`)."""
+    try:
+        for a in _win_list_ipv4_adapters():
+            if a.get("ip") == local_ip and a.get("mask"):
+                return a["mask"]
+    except Exception as _exc:
+        userdata.log_ignored("get_netmask", _exc)
     try:
         import psutil
         for addrs in psutil.net_if_addrs().values():
@@ -504,6 +506,7 @@ def _apply_epk_response(blob: bytes, target_ip: str, peer_id=None) -> bool:
             bundle, target_ip,
             require_signed=require_signed_discovery(),
             allow_roaming=allow_ip_roaming(),
+            ignore_key_change=ignore_key_change(),
         ))
     except Exception:
         return False
@@ -513,9 +516,7 @@ def try_read_epk_response(sock: socket.socket, target_ip: str, peer_id=None, tim
     """Read an optional [4B len][EPK_RESP_MAGIC + bundle] from `sock` and apply it. True if recovered."""
     try:
         sock.settimeout(timeout)
-        hdr = sock.recv(4)
-        if len(hdr) < 4:
-            return False
+        hdr = _recv_exact(sock, 4)
         n = int.from_bytes(hdr, "big")
         if n <= 4 or n > 16384:
             return False
@@ -601,6 +602,7 @@ def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 
     for attempt in range(2):
         length_prefix = len(data).to_bytes(4, "big")
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        needs_retry = False
         try:
             sock.settimeout(timeout)
             sock.connect((target_ip, port))
@@ -612,16 +614,23 @@ def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 
                 pass
             if attempt == 0 and data[:4] == cipher.FS_MAGIC:
                 if try_read_epk_response(sock, target_ip, peer_id=peer_id, timeout=min(timeout, 1.5)):
-                    data = _seal_payload(raw_json, target_ip, peer_id=peer_id)
-                    continue
-            return True
+                    needs_retry = True
         except OSError:
-            return False
-        except Exception as e:
-            userdata.log(f"[WARN] Packet re-seal failed for {target_ip}: {type(e).__name__}: {e}")
             return False
         finally:
             sock.close()
+        if needs_retry:
+            # Pemulihan dua arah: kirim juga EPK terbaru kita ke penerima (penting saat desync
+            # terjadi karena penerima belum mengenal/mencocokkan sender EPK kita).
+            exchange_epk_tcp(target_ip, peer_id=peer_id, timeout=min(timeout, 2.0))
+            try:
+                data = _seal_payload(raw_json, target_ip, peer_id=peer_id)
+            except Exception as e:
+                userdata.log(f"[WARN] Packet re-seal failed for {target_ip}: {type(e).__name__}: {e}")
+                return False
+            continue
+        return True
+    return False
     return False
 
 
@@ -785,11 +794,12 @@ def udp_broadcast_enabled() -> bool:
 
 
 def forward_secrecy_strict() -> bool:
-    """True = wajib Forward Secrecy (tolak pesan/file non-FS kecuali di-allow per peer)."""
+    """True = wajib Forward Secrecy (tolak pesan/file non-FS kecuali di-allow per peer).
+    Galat membaca config GAGAL TERTUTUP (True), konsisten dengan require_signed_discovery()."""
     try:
         return configreader.get_forward_secrecy_enabled()
     except Exception:
-        return False
+        return True
 
 
 def allow_broadcast_discovery() -> bool:

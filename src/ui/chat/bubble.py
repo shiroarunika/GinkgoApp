@@ -5,23 +5,45 @@ klik quote, buka gambar) dikeluarkan lewat Signal; yang memutuskan apa yang
 terjadi adalah pemanggil (LanChatUI).
 """
 import os
-import re
 import time
 
-from PySide6.QtCore import QEvent, QPoint, QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPixmap, QTextDocument
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except ImportError:
+    def _qt_is_valid(_obj) -> bool:
+        return True
+
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
-    QSizePolicy, QSlider, QStyle, QVBoxLayout, QWidget,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from appearance import theme, qfont, resource_path
+from appearance import theme, qfont
 from utils import icons
 
+from .bubble_media import _SeekSlider
+from .bubble_text import (
+    EMOJI_INSET,
+    IMAGE_CORNER_RADIUS,
+    _EMOJI_BASE,
+    _EMOJI_MOD,
+    _EMOJI_RUN,
+    _HTML_TAG,
+    _ICON_PIXMAP_CACHE,
+    _IMG_TAG,
+    _MessageLabel,
+    _cached_icon_pixmap,
+    _emoji_img,
+    _emoji_img_cached,
+    _render_emoji,
+    _round_corners,
+)
 from .poll_widgets import PollWidget
 from .status_indicator import StatusIndicator
 from .thumbnails import THUMB_MAX, load_image_preview, load_thumbnail
-from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, plain_label, plain_tooltip
+from .helpers import AVATAR_SIZE, format_size, linkify_text, plain_label, plain_tooltip
 
 
 # Lebar bubble tidak boleh lebih kecil dari ini, seberapapun kecil jendela aplikasi.
@@ -29,105 +51,6 @@ from .helpers import AVATAR_SIZE, classify_target, format_size, linkify_text, pl
 MIN_BUBBLE_WIDTH = 180
 REQUEST_COOLDOWN = 120        # detik: tombol "Request" terkunci setelah diklik (menunggu pengirim)
 MESSAGE_FONT_BOOST_PT = 1.5   # tambahan ukuran font teks pesan (pt)
-EMOJI_INSET = 1               # makin besar angkanya, makin kecil emoji di bubble (px)
-# Emoji: blok SMP, simbol BMP yang memang tampil sebagai emoji, atau simbol ber-FE0F, plus sambungannya.
-_EMOJI_BASE = ("(?:[\U0001F000-\U0001FAFF]|[\u231A\u231B\u23F0\u23F3\u2615\u26A1\u26BD\u26D4\u2705"
-               "\u2728\u274C\u2753\u2757\u2B50\u2B55]|[\u2000-\u2BFF](?=\uFE0F))")
-_EMOJI_MOD = "[\uFE0F\u20E3\U0001F3FB-\U0001F3FF\U000E0020-\U000E007F]"
-_EMOJI_RUN = re.compile(f"(?:{_EMOJI_BASE}{_EMOJI_MOD}*(?:\u200D.{_EMOJI_MOD}*)*)+")
-_HTML_TAG = re.compile(r"(<[^>]+>)")
-_IMG_TAG = re.compile(r'<img\b(?:[^>]*?\balt="([^"]*)")?[^>]*>')
-
-
-def _emoji_img(emoji: str, font: QFont, dpr: float) -> str:
-    """Emoji sebagai gambar setinggi satu baris teks, sehingga tinggi baris tidak berubah."""
-    metrics = QFontMetrics(font)
-    height = metrics.height()
-    emoji_font = QFont("Segoe UI Emoji")
-    emoji_font.setPixelSize(max(1, height - EMOJI_INSET))
-    width = max(height, QFontMetrics(emoji_font).horizontalAdvance(emoji) + 2)
-    pm = QPixmap(round(width * dpr), round(height * dpr))
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-    painter.setFont(emoji_font)
-    painter.drawText(QRectF(0, 0, width, height),
-                     Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextDontClip, emoji)
-    painter.end()
-    data = QByteArray()
-    buffer = QBuffer(data)
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    pm.save(buffer, "PNG")
-    return (f'<img src="data:image/png;base64,{bytes(data.toBase64()).decode()}" alt="{emoji}" '
-            f'width="{width}" height="{height}" style="vertical-align: bottom;">')
-
-
-def _render_emoji(html: str, font: QFont, dpr: float) -> str:
-    """Ganti emoji di luar tag HTML dengan gambar."""
-    parts = _HTML_TAG.split(html)
-    for i in range(0, len(parts), 2):   # indeks genap = teks, ganjil = tag
-        parts[i] = _EMOJI_RUN.sub(lambda m: _emoji_img(m.group(0), font, dpr), parts[i])
-    return "".join(parts)
-
-
-REACT_OFFSET = 20     # jarak tombol/chip reaksi dari kiri bubble (px)
-IMAGE_CORNER_RADIUS = 8       # px logis: lengkung sudut gambar di bubble (sedikit saja)
-
-
-def _round_corners(pm: QPixmap, radius: float) -> QPixmap:
-    """Salinan `pm` dengan sudut melengkung (sudutnya transparan, jadi warna bubble terlihat).
-    Thumbnail asli di cache TIDAK diubah; yang dibulatkan hanya salinan untuk bubble ini."""
-    if pm.isNull():
-        return pm
-    dpr = pm.devicePixelRatio() or 1.0
-    out = QPixmap(pm.size())
-    out.setDevicePixelRatio(dpr)
-    out.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(out)
-    painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(Qt.GlobalColor.black)
-    painter.drawRoundedRect(QRectF(0, 0, pm.width() / dpr, pm.height() / dpr), radius, radius)
-    # SourceIn: gambar hanya tergambar di dalam bentuk bulat di atas, tepinya antialias mulus.
-    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-    painter.drawPixmap(0, 0, pm)
-    painter.end()
-    return out
-
-
-class _MessageLabel(QLabel):
-    """QLabel teks pesan. Saat Ctrl+C, titik putus tak terlihat (zero-width space) yang
-    disisipkan linkify_text dibuang dulu supaya link yang disalin tetap utuh."""
-
-    def _with_emoji(self, selected: str) -> str:
-        """Gambar di dalam seleksi (U+FFFC) dikembalikan jadi emoji aslinya."""
-        document = QTextDocument()
-        document.setHtml(self.text())
-        start = max(0, self.selectionStart())
-        before = document.toPlainText().encode("utf-16-le")[:start * 2].count("\ufffc".encode("utf-16-le"))
-        images = iter([m.group(1) or "" for m in _IMG_TAG.finditer(self.text())][before:])
-        return "".join(next(images, "") if ch == "\ufffc" else ch for ch in selected)
-
-    def keyPressEvent(self, event):
-        if event.matches(QKeySequence.StandardKey.Copy):
-            text = self._with_emoji(self.selectedText()).replace("\u200b", "")
-            if text:
-                QApplication.clipboard().setText(text)
-                event.accept()
-                return
-        super().keyPressEvent(event)
-
-
-class _SeekSlider(QSlider):
-    """Slider posisi pesan suara: klik di mana saja pada jalurnya langsung melompat ke sana
-    (QSlider biasa hanya melompat satu langkah halaman)."""
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            self.setValue(QStyle.sliderValueFromPosition(
-                self.minimum(), self.maximum(), int(event.position().x()), max(1, self.width())))
-        super().mousePressEvent(event)
 
 
 class ChatBubble(QWidget):
@@ -161,6 +84,8 @@ class ChatBubble(QWidget):
         super().__init__(parent)
         self.msg = msg
         self._poll_view = poll_view   # (my_id, admin_online, pilihan_tertunda, jumlah_anggota)
+        self._poll_widget = None
+        self._poll_layout = None
         self.status_label = None   # QLabel status ("Terkirim", dst.); None kalau tidak ada
         self.image_pixmap = None   # pixmap gambar yang ditampilkan; None kalau bukan gambar
         self._image_label = None
@@ -342,13 +267,31 @@ class ChatBubble(QWidget):
         """Ganti isi polling saja. Bubble dan daftar chat tidak dibangun ulang, jadi tidak berkedip."""
         self._poll_view = poll_view
         old = self._poll_widget
+        if old is None or self._poll_layout is None:
+            return
         self.setUpdatesEnabled(False)
-        self._poll_widget = self._make_poll_widget(theme.bubble_colors(self.msg.get("is_me", False))[1])
-        self._poll_layout.replaceWidget(old, self._poll_widget)
-        old.hide()
-        old.deleteLater()
-        self._poll_widget.show()
-        self.setUpdatesEnabled(True)
+        try:
+            for sig in (old.voted, old.view_votes):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            self._poll_widget = self._make_poll_widget(theme.bubble_colors(self.msg.get("is_me", False))[1])
+            self._poll_layout.replaceWidget(old, self._poll_widget)
+            old.hide()
+            old.deleteLater()
+            self._poll_widget.show()
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def stop_media(self):
+        """Hentikan pemutar suara bila aktif (dipanggil sebelum bubble dibuang)."""
+        v = getattr(self, "_voice", None)
+        if v and v.get("player") is not None:
+            try:
+                v["player"].stop()
+            except RuntimeError:
+                pass
 
     def _fill_text(self, layout: QVBoxLayout, content: str, color: str):
         text_lbl = _MessageLabel()
@@ -447,7 +390,7 @@ class ChatBubble(QWidget):
     # ------------------------------------------------------------------
     # Bubble file (selain gambar): ikon + nama + bar progres + tombol Buka.
     # Sumber kebenaran adalah dict self.msg (file_state / file_done / file_size);
-    # UI cukup mengubah dict itu lalu memanggil refresh_file_state().
+    # HistoryManager memperbarui dict itu sebelum UI memanggil refresh_file_state().
     def _fill_file(self, layout: QVBoxLayout, text_color: str):
         msg = self.msg
         name = msg.get("file_name") or os.path.basename(msg.get("content", "")) or "file"
@@ -460,10 +403,9 @@ class ChatBubble(QWidget):
         icon.setFixedSize(40, 40)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         is_folder = bool(msg.get("is_folder"))
-        icon_pixmap = QPixmap(resource_path(os.path.join("assets", "icons", "folder_icon.png" if is_folder else "file_icon.png")))
+        icon_pixmap = _cached_icon_pixmap("folder_icon.png" if is_folder else "file_icon.png", 40)
         if not icon_pixmap.isNull():
-            icon.setPixmap(icon_pixmap.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio,
-                                              Qt.TransformationMode.SmoothTransformation))
+            icon.setPixmap(icon_pixmap)
             icon.setStyleSheet("background: transparent;")
         else:  # file_icon.png / folder_icon.png belum ada / gagal dimuat
             icon.setText("📁" if is_folder else "📄")
@@ -644,10 +586,9 @@ class ChatBubble(QWidget):
         icon = QLabel()      # gambar icon di ujung kanan: assets/icons/voicenote_icon.png
         icon.setFixedSize(36, 36)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap(resource_path(os.path.join("assets", "icons", "voicenote_icon.png")))
+        pixmap = _cached_icon_pixmap("voicenote_icon.png", 36)
         if not pixmap.isNull():
-            icon.setPixmap(pixmap.scaled(36, 36, Qt.AspectRatioMode.KeepAspectRatio,
-                                         Qt.TransformationMode.SmoothTransformation))
+            icon.setPixmap(pixmap)
             icon.setStyleSheet("background: transparent;")
         else:   # voicenote_icon.png belum ada / gagal dimuat
             icon.setText("🎙️")
@@ -750,12 +691,12 @@ class ChatBubble(QWidget):
         if state == "offered":
             text = f"Voice message · {format_size(total)} · Waiting for decision..."
         elif state == "expired":
-            text = "Timeout"
+            text = "Requested · waiting for the sender..." if (not is_me and self._request_pending(msg)) else "Timeout"
         elif state == "waiting":
             if is_me:       # tawaran sudah dikirim, belum ada byte yang mengalir: bukan "mengirim"
                 text = "Voice message offered · waiting for receiver..."
             else:
-                text, show_bar = "Waiting for decision...", True
+                text, show_bar = "Waiting for sender...", True
                 bar.setRange(0, 0)
         elif state == "transferring":
             percent = min(100, int(done * 100 / total)) if total else 0
@@ -764,12 +705,16 @@ class ChatBubble(QWidget):
             bar.setRange(0, 100)
             bar.setValue(percent)
         elif state == "rejected":
-            text = "Reject by reciver" if is_me else "You reject this voice message"
+            if not is_me and self._request_pending(msg):
+                text = "Requested · waiting for the sender..."
+            else:
+                text = "Rejected by receiver" if is_me else "You rejected this voice message"
         elif state == "failed":
             text = "Failed to send" if is_me else "Failed to receive"
 
         # Pengirim bisa memutar rekamannya sendiri sejak awal; penerima baru setelah file utuh.
-        can_play = bool(path) and os.path.exists(path) and (state == "done" or (is_me and state != "rejected"))
+        ready_state = state == "done" or (is_me and state != "rejected")
+        can_play = ready_state and bool(path) and (v["player"] is not None or os.path.exists(path))
         if can_play and not self._ensure_voice_player(path):
             text, can_play = "Voice message unavailable", False
         v["play"].setEnabled(can_play)
@@ -862,7 +807,7 @@ class ChatBubble(QWidget):
             text = f"{meta} · Waiting for decision..."
             bar.hide()
         elif state == "expired":
-            text = "Timeout"
+            text = "Requested · waiting for the sender..." if (not is_me and self._request_pending(msg)) else "Timeout"
             bar.hide()
         elif state == "queued":
             text = f"{meta} · Queued"
@@ -873,8 +818,7 @@ class ChatBubble(QWidget):
                         else f"{meta} · Offered · waiting for receiver...")
                 bar.hide()
             else:
-                text = ("Waiting for sender..." if self._image_controls is not None
-                        else "Waiting for decision...")
+                text = "Waiting for sender..."
                 bar.setRange(0, 0)  # animasi sibuk: belum ada byte yang mengalir
                 bar.show()
         elif state == "transferring":
@@ -913,7 +857,11 @@ class ChatBubble(QWidget):
 
         path = msg.get("content", "")
         # Penerima baru boleh membuka setelah file utuh; pengirim selalu boleh (file sumbernya ada di PC-nya).
-        button.setEnabled(bool(path) and os.path.exists(path) and (state == "done" or is_me))
+        can_open = (state == "done" or is_me) and bool(path)
+        if can_open and state == "transferring" and button.isEnabled():
+            pass  # hindari os.path.exists berulang di tiap tick progres
+        else:
+            button.setEnabled(can_open and os.path.exists(path))
 
     @staticmethod
     def _request_pending(msg: dict) -> bool:
@@ -1056,7 +1004,7 @@ class ChatBubble(QWidget):
         if total:
             top = sorted(view, key=lambda e: -len(view[e]))[:3]
             self._chips.setText("".join(top) + (f" {total}" if total > 1 else ""))
-            self._chips.setToolTip("\n".join(f"{e}  {', '.join(names)}" for e, names in view.items()))
+            self._chips.setToolTip(plain_tooltip("\n".join(f"{e}  {', '.join(names)}" for e, names in view.items())))
             self._chips.adjustSize()
             self._strip.setMinimumWidth(8 + self._chips.width())
         else:
@@ -1070,7 +1018,7 @@ class ChatBubble(QWidget):
                 self._row_layout.setContentsMargins(0, 4 if self._show_name else 2, 0, 3)
         if total:
             self._position_reaction_chip()
-            QTimer.singleShot(0, self._position_reaction_chip)
+            QTimer.singleShot(0, self, self._position_reaction_chip)
 
     def enterEvent(self, event):
         self._reply_btn.show()
@@ -1107,7 +1055,7 @@ class ChatBubble(QWidget):
 
     def _show_context_menu(self, global_pos):
         msg_type = self.msg.get("type", "text")
-        menu = QMenu()
+        menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu {{ background-color: {theme.popup.background}; color: {theme.text.primary}; border: 1px solid {theme.border.default}; }}
             QMenu::item:selected {{ background-color: {theme.popup.item_hover}; }}
@@ -1119,7 +1067,7 @@ class ChatBubble(QWidget):
         act_reply = menu.addAction("Reply")
 
         chosen = menu.exec(global_pos)
-        if chosen is None:
+        if chosen is None or not _qt_is_valid(self):
             return
         if chosen is act_copy:
             self._copy_content()

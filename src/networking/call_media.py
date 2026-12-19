@@ -102,7 +102,10 @@ class ReplayWindow:
         """True kalau `seq` baru (dan mencatatnya); False kalau duplikat atau di luar jendela."""
         if seq > self._highest:
             shift = seq - self._highest
-            self._seen = ((self._seen << shift) | 1) & ((1 << self._size) - 1) if self._highest >= 0 else 1
+            if self._highest < 0 or shift >= self._size:
+                self._seen = 1
+            else:
+                self._seen = ((self._seen << shift) | 1) & ((1 << self._size) - 1)
             self._highest = seq
             return True
         offset = self._highest - seq

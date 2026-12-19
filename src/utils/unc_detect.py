@@ -50,6 +50,17 @@ _dead = {}                     # host(lowercase) -> monotonic() sampai kapan dil
 # ----------------------------------------------------------------------
 # KEBIJAKAN HOST
 
+# Strict RFC 1918 + loopback + link-local IPv4 ranges (excludes bogon/doc ranges that
+# Python 3.10's ip.is_private treats as private, such as 0.0.0.0/8, 192.0.2.0/24, 240.0.0.0/4).
+_ALLOWED_LAN_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+)
+
+
 def host_allowed(host: str, extra_hosts=()) -> bool:
     h = (host or "").strip().lower()
     if not h or len(h) > 253:
@@ -61,7 +72,7 @@ def host_allowed(host: str, extra_hosts=()) -> bool:
     except ValueError:
         pass
     else:
-        return ip.version == 4 and (ip.is_private or ip.is_loopback or ip.is_link_local)
+        return ip.version == 4 and any(ip in net for net in _ALLOWED_LAN_NETS)
     if "." in h or h.isdigit() or h.startswith("0x"):     # FQDN/nama publik, atau angka yang Windows baca sebagai IP
         return False
     return _NAME_RE.fullmatch(h) is not None

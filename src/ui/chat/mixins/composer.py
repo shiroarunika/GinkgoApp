@@ -25,6 +25,23 @@ class ComposerMixin:
     # ------------------------------------------------------------------
     # KIRIM PESAN
 
+    def _check_group_slow_mode(self, target_id: str) -> bool:
+        if classify_target(target_id) != "group":
+            return True
+        g_info = self.active_groups.get(target_id) or {}
+        if (g_info.get("settings") or {}).get("slow_mode"):
+            now = time.monotonic()
+            elapsed = now - self._slow_mode_last.get(target_id, 0.0)
+            if elapsed < SLOW_MODE_COOLDOWN:
+                wait_s = max(1, int(SLOW_MODE_COOLDOWN - elapsed + 0.999))
+                QMessageBox.information(
+                    self, "Slow mode",
+                    f"Slow mode is enabled. Please wait {wait_s}s before sending another message.",
+                )
+                return False
+            self._slow_mode_last[target_id] = now
+        return True
+
     def _send_current_message(self, urgent: bool = False):
         if not self.active_peer_id:
             return
@@ -40,19 +57,8 @@ class ComposerMixin:
                              "Shorten it, split it into several messages, or send it as a file.")
             return
         target_id = self.active_peer_id
-        if classify_target(target_id) == "group":
-            g_info = self.active_groups.get(target_id) or {}
-            if (g_info.get("settings") or {}).get("slow_mode"):
-                now = time.monotonic()
-                elapsed = now - self._slow_mode_last.get(target_id, 0.0)
-                if elapsed < SLOW_MODE_COOLDOWN:
-                    wait_s = max(1, int(SLOW_MODE_COOLDOWN - elapsed + 0.999))
-                    QMessageBox.information(
-                        self, "Slow mode",
-                        f"Slow mode is enabled. Please wait {wait_s}s before sending another message.",
-                    )
-                    return
-                self._slow_mode_last[target_id] = now
+        if not self._check_group_slow_mode(target_id):
+            return
         if staged:      # ada gambar di pratinjau: teks menjadi caption-nya
             self._send_staged_images(target_id, text)
             return
@@ -111,10 +117,20 @@ class ComposerMixin:
         self.text_input.setFocus()
 
     def _peer_ips(self) -> set:
-        """IP semua peer yang dikenal: host yang boleh dicek oleh deteksi UNC lanjutan."""
+        """IP peer LAN yang dipercaya & tidak diblokir: host yang boleh dicek oleh deteksi UNC lanjutan."""
         try:
-            with self.net.peers_lock:
-                return {str(info["ip"]) for info in self.net.peers.values() if isinstance(info, dict) and info.get("ip")}
+            peers = self.net.get_peers()
+            return {
+                str(info["ip"])
+                for info in peers.values()
+                if isinstance(info, dict)
+                and info.get("ip")
+                and not info.get("blocked")
+                and not info.get("is_vpn")
+                and not info.get("vpn")
+                and info.get("key_state") == "trusted"
+                and info.get("ip_state") != "expired"
+            }
         except Exception:      # noqa: BLE001 - daftar peer tak tersedia: hanya aturan IP privat / nama pendek
             return set()
 

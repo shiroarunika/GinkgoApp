@@ -29,9 +29,11 @@ def conflict_locked(existing: dict, pk: str, xpk=None,
         existing["_pending_xpk"] = xpk
         existing["_pending_notified"] = now
         notify = True
-    elif pending == pk and now - existing.get("_pending_notified", now) >= renotify_cooldown:
-        existing["_pending_notified"] = now
-        notify = True
+    elif pending == pk:
+        last_notified = existing.get("_pending_notified")
+        if last_notified is None or now - last_notified >= renotify_cooldown:
+            existing["_pending_notified"] = now
+            notify = True
     return rejected("conflict", notify)
 
 

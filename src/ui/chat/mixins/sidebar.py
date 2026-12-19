@@ -1,11 +1,12 @@
 """Sidebar: profil sendiri, grup/broadcast, dan daftar peer."""
+import contextlib
 import threading
 import time
 import uuid
 
 from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
-                               QMessageBox, QMenu)
-from PySide6.QtCore import QPoint, Qt, QTimer
+                               QMenu)
+from PySide6.QtCore import Qt, QTimer
 
 from config import reader as configreader
 from data.fixed_groups import sanitize_group_settings
@@ -29,6 +30,11 @@ _KEY_EMPTY = "__empty__"
 
 # Urutan daftar peer: online dulu, lalu tidak diketahui, lalu offline.
 _STATUS_RANK = {"online": 0, "unknown": 1, "offline": 2}
+
+
+def _groups_guard(owner):
+    lock = getattr(owner, "_groups_lock", None)
+    return lock if lock is not None else contextlib.nullcontext()
 
 
 class SidebarMixin:
@@ -75,20 +81,29 @@ class SidebarMixin:
     # ------------------------------------------------------------------
     # GRUP / BROADCAST
 
+    def _groups_guard(self):
+        return _groups_guard(self)
+
     def _lookup_group(self, group_id: str):
         """Dipasang ke net.group_lookup. Dipanggil dari thread jaringan: hanya membaca,
         dan mengembalikan salinan supaya list asli tidak ikut terbaca saat diubah."""
-        info = self.active_groups.get(group_id)
-        if info is None:
-            return None
-        return {"members": list(info.get("members", []))}
+        with _groups_guard(self):
+            info = self.active_groups.get(group_id)
+            if info is None:
+                return None
+            return {
+                "members": list(info.get("members", [])),
+                "group_type": info.get("group_type", "temporary"),
+                "admin_id": info.get("admin_id", ""),
+                "settings": dict(info.get("settings") or {}),
+                "admin_hb_ts": float(info.get("admin_hb_ts") or 0.0),
+                "admin_hb_sig": str(info.get("admin_hb_sig") or ""),
+            }
 
     def _group_snapshot(self) -> dict:
         """Dipasang ke net.group_snapshot (dibaca thread jaringan): {group_id: [anggota]} berupa salinan."""
-        try:
-            return {gid: list(info.get("members", [])) for gid, info in list(self.active_groups.items())}
-        except RuntimeError:       # dict berubah saat disalin; putaran berikutnya akan benar
-            return {}
+        with _groups_guard(self):
+            return {gid: list(info.get("members", [])) for gid, info in self.active_groups.items()}
 
     @staticmethod
     def _group_present(info: dict) -> list:
@@ -118,9 +133,11 @@ class SidebarMixin:
             return [p["ip"] for p in self.net.get_peers().values()
                     if p.get("ip") and p.get("ip_state") != "expired"]
         if kind == "broadcast_custom":
-            return self.active_broadcasts[target_id]["members"]
+            binfo = self.active_broadcasts.get(target_id)
+            return list(binfo.get("members", [])) if binfo else []
         # Hanya anggota yang dianggap ada di grup yang dikirimi pesan/file.
-        return self._group_present(self.active_groups[target_id])
+        ginfo = self.active_groups.get(target_id)
+        return self._group_present(ginfo) if ginfo else []
 
     def _open_create_group_dialog(self):
         peers = self.net.get_peers()
@@ -176,23 +193,31 @@ class SidebarMixin:
             return
         if target_pid == self.net.my_id or target_pid not in info["members"]:
             return
-        info["members"].remove(target_pid)
-        info["absent"].discard(target_pid)
-        info["left"].discard(target_pid)
+        with _groups_guard(self):
+            if target_pid not in info["members"]:
+                return
+            info["members"].remove(target_pid)
+            info["absent"].discard(target_pid)
+            info["left"].discard(target_pid)
+            members_copy = list(info["members"])
+            settings_copy = dict(info.get("settings") or {})
         self._save_fixed_groups()
         self.net.send_group_kick(gid, target_pid, target_pid)
-        others = [pid for pid in info["members"] if pid != self.net.my_id]
+        others = [pid for pid in members_copy if pid != self.net.my_id]
         if others:
             hb_ts, hb_sig = self.net.sign_group_heartbeat(gid)
-            if hb_ts and hb_sig:
-                info["admin_hb_ts"] = hb_ts
-                info["admin_hb_sig"] = hb_sig
+            with _groups_guard(self):
+                if hb_ts and hb_sig:
+                    info["admin_hb_ts"] = hb_ts
+                    info["admin_hb_sig"] = hb_sig
+                cur_hb_ts = info.get("admin_hb_ts", 0.0)
+                cur_hb_sig = info.get("admin_hb_sig", "")
             self.net.send_group_update(
-                gid, list(info["members"]), others,
+                gid, members_copy, others,
                 group_type="fixed", admin_id=self.net.my_id,
-                settings=info.get("settings"),
-                admin_hb_ts=info.get("admin_hb_ts", 0.0),
-                admin_hb_sig=info.get("admin_hb_sig", ""),
+                settings=settings_copy,
+                admin_hb_ts=cur_hb_ts,
+                admin_hb_sig=cur_hb_sig,
             )
         self._append_message(gid, "System", "text", f"You removed {self._peer_name(target_pid)} from the group.", is_me=False)
         self._refresh_peer_list()
@@ -288,17 +313,19 @@ class SidebarMixin:
         if not new_ids:
             return
         others = [pid for pid in info["members"] if pid != self.net.my_id and pid not in info["absent"]]
-        for pid in fresh:
-            info["members"].append(pid)
-            info["left"].discard(pid)
-        roster = list(info["members"])
-        hb_ts = float(info.get("admin_hb_ts") or 0.0)
-        hb_sig = str(info.get("admin_hb_sig") or "")
+        with _groups_guard(self):
+            for pid in fresh:
+                info["members"].append(pid)
+                info["left"].discard(pid)
+            roster = list(info["members"])
+            hb_ts = float(info.get("admin_hb_ts") or 0.0)
+            hb_sig = str(info.get("admin_hb_sig") or "")
         if is_fixed:
             hb_ts, hb_sig = self.net.sign_group_heartbeat(gid)
             if hb_ts and hb_sig:
-                info["admin_hb_ts"] = hb_ts
-                info["admin_hb_sig"] = hb_sig
+                with _groups_guard(self):
+                    info["admin_hb_ts"] = hb_ts
+                    info["admin_hb_sig"] = hb_sig
             self._save_fixed_groups()
         # Orang baru menerima undangan (daftar lengkap); anggota lama menerima pembaruan daftar.
         self.net.send_group_invite(
@@ -403,18 +430,19 @@ class SidebarMixin:
         clean_settings = sanitize_group_settings(settings)
         admin_id = self.net.my_id if is_fixed else ""
         hb_ts, hb_sig = (self.net.sign_group_heartbeat(group_id) if is_fixed else (0.0, ""))
-        self.active_groups[group_id] = {
-            "name": name,
-            "members": members,
-            "absent": set(),
-            "left": set(),
-            "group_type": "fixed" if is_fixed else "temporary",
-            "admin_id": admin_id,
-            "settings": clean_settings,
-            "admin_hb_ts": hb_ts,
-            "admin_hb_sig": hb_sig,
-            "created_at": time.time(),
-        }
+        with _groups_guard(self):
+            self.active_groups[group_id] = {
+                "name": name,
+                "members": members,
+                "absent": set(),
+                "left": set(),
+                "group_type": "fixed" if is_fixed else "temporary",
+                "admin_id": admin_id,
+                "settings": clean_settings,
+                "admin_hb_ts": hb_ts,
+                "admin_hb_sig": hb_sig,
+                "created_at": time.time(),
+            }
         if is_fixed:
             self._save_fixed_groups()
         self.net.send_group_invite(
@@ -436,18 +464,20 @@ class SidebarMixin:
         self._open_chat_with(bcast_id, is_broadcast=True)
 
     def _leave_group(self, group_id: str):
-        if group_id not in self.active_groups:
-            return
-        info = self.active_groups[group_id]
-        members_ids = list(info["members"])
+        with _groups_guard(self):
+            if group_id not in self.active_groups:
+                return
+            info = self.active_groups[group_id]
+            members_ids = list(info["members"])
+            del self.active_groups[group_id]
         self.net.send_leave_group(group_id, members_ids)
-        del self.active_groups[group_id]
+        self.unread_peers.discard(group_id)
+        self._clear_staged_for_target(group_id)
         if info.get("group_type") == "fixed":
             self._save_fixed_groups()
         self.history.delete(group_id)       # grup yang dihapus tidak meninggalkan riwayat di disk
         if self.active_peer_id == group_id:
-            self.active_peer_id = None
-            self._clear_chat_display()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
 
     # ------------------------------------------------------------------
@@ -461,15 +491,6 @@ class SidebarMixin:
             QMenu::item:selected {{ background-color: {theme.popup.item_hover}; color: {theme.text.primary}; }}
         """)
         return menu
-
-    def _show_profile_menu(self):
-        """Dropdown di kanan kartu profil."""
-        menu = self._styled_menu()
-        menu.addAction("Change profile photo", lambda: self.profile.change_picture(self))
-        menu.addAction("Change name", lambda: self.profile.change_username(self))
-        btn = self.btn_profile_menu
-        width = menu.sizeHint().width()
-        menu.exec(btn.mapToGlobal(QPoint(btn.width() - width, btn.height() + 2)))
 
     def _show_peer_menu(self, peer_id: str, global_pos):
         info = self.net.get_peers().get(peer_id) or {}
@@ -503,19 +524,30 @@ class SidebarMixin:
         self.net.remove_peer(peer_id)
         self.profile.forget_peer(peer_id)
         self.unread_peers.discard(peer_id)
+        self.__dict__.get("_chat_drafts", {}).pop(peer_id, None)
+        t_in = getattr(self, "_typing_in", {}).pop(peer_id, None)
+        if t_in is not None:
+            try:
+                t_in.stop()
+            except Exception:
+                pass
+        from .. import quick_reply
+        quick_reply.close_quick_reply(peer_id)
+        self._clear_staged_for_target(peer_id)
         if choice == "all":
             self.history.delete(peer_id)
             self.rendered_msg_count.pop(peer_id, None)
         if self.active_peer_id == peer_id:
-            self.active_peer_id = None
-            self._clear_chat_display()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
 
     def _remove_broadcast(self, bcast_id: str):
         self.active_broadcasts.pop(bcast_id, None)
+        self.unread_peers.discard(bcast_id)
+        self.__dict__.get("_chat_drafts", {}).pop(bcast_id, None)
+        self._clear_staged_for_target(bcast_id)
         if self.active_peer_id == bcast_id:
-            self.active_peer_id = None
-            self._clear_chat_display()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
 
     # ------------------------------------------------------------------
@@ -543,7 +575,7 @@ class SidebarMixin:
         if self._peer_refresh_pending:
             return
         self._peer_refresh_pending = True
-        QTimer.singleShot(PEER_REFRESH_DELAY_MS, self._flush_peer_refresh)
+        QTimer.singleShot(PEER_REFRESH_DELAY_MS, self, self._flush_peer_refresh)
 
     def _flush_peer_refresh(self):
         if not self._peer_refresh_pending:
@@ -589,12 +621,13 @@ class SidebarMixin:
             if not matches(ginfo["name"]):
                 continue
             subtitle = f"{len(ginfo['members'])} Member"
+            has_unread = gid in self.unread_peers
             specs.append((
                 gid,
-                ("grp", ginfo["name"], subtitle, theme_sig, group_pm is not None),
-                lambda gid=gid, name=ginfo["name"], subtitle=subtitle: self._make_sidebar_row(
+                ("grp", ginfo["name"], subtitle, theme_sig, group_pm is not None, has_unread),
+                lambda gid=gid, name=ginfo["name"], subtitle=subtitle, has_unread=has_unread: self._make_sidebar_row(
                     icon=None if group_pm is not None else "👥", pixmap=group_pm,
-                    title=name, subtitle=subtitle,
+                    title=name, subtitle=subtitle, show_unread=has_unread,
                     on_click=lambda gid=gid: self._open_chat_with(gid, is_group=True),
                     on_remove=lambda gid=gid: self._leave_group(gid),
                 ),
@@ -603,7 +636,7 @@ class SidebarMixin:
         peers = self.net.get_peers()
         visible_peers = {pid: info for pid, info in peers.items() if matches(info.get("username", ""))}
 
-        if not visible_peers and not self.active_groups and not self.active_broadcasts:
+        if not visible_peers and not specs:
             text = "No peers yet..." if not search_query else "No results found."
 
             def build_empty(text=text):

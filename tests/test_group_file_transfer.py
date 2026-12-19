@@ -157,7 +157,7 @@ def test_receiver_bubble_texts_are_unchanged(qapp):
     offered = _bubble(qapp, is_me=False, file_state="offered")
     assert "Waiting for decision" in offered._file["state"].text() and not offered._file["offer_box"].isHidden()
     accepted = _bubble(qapp, is_me=False, file_state="waiting")
-    assert accepted._file["state"].text() == "Waiting for decision..." and not accepted._file["bar"].isHidden()
+    assert accepted._file["state"].text() == "Waiting for sender..." and not accepted._file["bar"].isHidden()
 
 
 def test_voice_bubble_of_the_sender_says_offered(qapp):

@@ -3,6 +3,8 @@
 Jaringan dan tes jaringan 1 detik ada di networking/calls.py; di sini hanya menerjemahkan kejadiannya
 (incoming / state / ended) menjadi jendela, suara, notifikasi, dan baris riwayat chat.
 """
+from collections import deque
+
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
@@ -17,8 +19,15 @@ from ..voice import ensure_microphone_permission, resolve_device
 class CallMixin:
     # ------------------------------------------------------------------
     # Keadaan
+    def _ended_calls(self) -> deque:
+        ended = getattr(self, "_ended_call_ids", None)
+        if ended is None:
+            ended = deque(maxlen=64)
+            self._ended_call_ids = ended
+        return ended
+
     def _call_in_progress(self) -> bool:
-        return bool(getattr(self, "_call_ui_id", None))
+        return bool(getattr(self, "_call_ui_id", None) or getattr(self, "_call_perm_busy", False))
 
     def _refresh_call_button(self):
         """Tombol telepon hanya di chat pribadi, dan mati selama ada panggilan (satu pada satu waktu)."""
@@ -32,7 +41,7 @@ class CallMixin:
         peer_id = self.active_peer_id
         if not peer_id or classify_target(peer_id) != "private" or self._call_in_progress():
             return
-        self._ensure_call_audio_ready(lambda: self._place_call(peer_id))
+        self._ensure_call_audio_ready(lambda pid=peer_id: self._place_call(pid))
 
     def _warn_call(self, text: str, title: str = "Voice call"):
         safe_message_box(self, QMessageBox.Icon.Warning, title, text)
@@ -40,16 +49,42 @@ class CallMixin:
     def _ensure_call_audio_ready(self, on_ready, on_denied=None):
         """Periksa mikrofon, speaker, dan izin SEBELUM memulai atau menerima panggilan, supaya panggilan
         tidak lolos tes jaringan lalu gagal karena tidak ada mikrofon."""
+        if getattr(self, "_call_perm_busy", False):
+            if on_denied is not None:
+                prev = getattr(self, "_call_perm_queued", None)
+                self._call_perm_queued = (on_ready, on_denied)
+                if prev is not None and prev[1] is not None:
+                    prev[1]()
+            return
         if resolve_device("input").isNull():
             self._warn_call("No microphone was found. Connect a microphone and try again.")
         elif resolve_device("output").isNull():
             self._warn_call("No speaker or headphones were found.")
         else:
+            self._call_perm_busy = True
+            self._refresh_call_button()
+
+            def ready():
+                self._call_perm_busy = False
+                queued = getattr(self, "_call_perm_queued", None)
+                self._call_perm_queued = None
+                self._refresh_call_button()
+                on_ready()
+                if queued is not None:
+                    queued[0]()
+
             def denied(message):
+                self._call_perm_busy = False
+                queued = getattr(self, "_call_perm_queued", None)
+                self._call_perm_queued = None
+                self._refresh_call_button()
                 self._warn_call(message)
                 if on_denied:
                     on_denied()
-            ensure_microphone_permission(self, on_ready, denied)
+                if queued is not None and queued[1] is not None:
+                    queued[1]()
+
+            ensure_microphone_permission(self, ready, denied)
             return
         if on_denied:
             on_denied()
@@ -73,7 +108,11 @@ class CallMixin:
     def _call_open_window(self, event: dict) -> CallWindow:
         old = getattr(self, "_call_window", None)
         if old is not None:
-            old.close()
+            try:
+                old._finished = True
+                old.close()
+            except RuntimeError:
+                pass
         window = CallWindow(event.get("name") or event["peer_id"],
                             self.profile.get_pixmap(event["peer_id"], 120), self)
         window.accept_clicked.connect(self._call_accept)
@@ -82,7 +121,6 @@ class CallMixin:
         window.mute_toggled.connect(self.net.calls.set_muted)
         self._call_window = window
         self._call_ui_id = event["call_id"]
-        self._call_peer_id = event["peer_id"]
         self._refresh_call_button()
         window.place_on_screen()
         return window
@@ -106,6 +144,8 @@ class CallMixin:
             userdata.log_ignored("stop_ringtone", e)
 
     def _call_on_incoming(self, event: dict):
+        if event["call_id"] in self._ended_calls():
+            return
         window = self._call_open_window(event)
         window.show_incoming()
         window.show()
@@ -118,36 +158,59 @@ class CallMixin:
             icon=self._toast_avatar_path(event["peer_id"]))
 
     def _call_on_state(self, event: dict):
+        if event["call_id"] in self._ended_calls():
+            return
         if event["call_id"] != getattr(self, "_call_ui_id", None):
             window = self._call_open_window(event)               # panggilan keluar baru mulai
             window.show()
-        window = self._call_window
+        window = getattr(self, "_call_window", None)
         state = event.get("state")
         if state == "calling":
-            window.show_calling()
+            if window is not None:
+                try:
+                    window.show_calling()
+                except RuntimeError:
+                    self._call_window = None
         elif state == "checking":
-            window.show_checking()
+            if window is not None:
+                try:
+                    window.show_checking()
+                except RuntimeError:
+                    self._call_window = None
         elif state == "active":
             self._call_stop_ringtone()
-            window.show_active()
+            if window is not None:
+                try:
+                    window.show_active()
+                except RuntimeError:
+                    self._call_window = None
             self._call_start_audio()
 
     def _call_on_ended(self, event: dict):
-        if event["call_id"] != getattr(self, "_call_ui_id", None):
+        call_id = event.get("call_id")
+        if call_id:
+            self._ended_calls().append(call_id)
+        if call_id != getattr(self, "_call_ui_id", None):
             return
         self._call_stop_ringtone()
         self._call_stop_audio()
         window, self._call_window = getattr(self, "_call_window", None), None
-        self._call_ui_id = self._call_peer_id = None
+        self._call_ui_id = None
         self._refresh_call_button()
         if event.get("silent"):                                  # tergantikan panggilan lain: tanpa pesan
             if window is not None:
-                window._finished = True
-                window.close()
+                try:
+                    window._finished = True
+                    window.close()
+                except RuntimeError:
+                    pass
             return
         text = event.get("message") or "Call ended."
         if window is not None:
-            window.show_ended(text, warning=bool(event.get("warning")))
+            try:
+                window.show_ended(text, warning=bool(event.get("warning")))
+            except RuntimeError:
+                pass
         peer_id = event["peer_id"]
         self._append_message(peer_id, "System", "text", self._call_history_line(event), is_me=False)
         if event.get("reason") == "missed":
@@ -183,6 +246,8 @@ class CallMixin:
             return
 
         def go():
+            if call_id != getattr(self, "_call_ui_id", None):
+                return
             ok, error = self.net.accept_call(call_id)
             if not ok:
                 self._warn_call(error)
@@ -216,5 +281,5 @@ class CallMixin:
 
     def _call_audio_failed(self, message: str):
         userdata.log(f"[WARN] Call audio failed: {message}")
-        self._warn_call(message)
         self._call_hang_up()
+        self._warn_call(message)

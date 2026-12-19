@@ -134,8 +134,8 @@ class ScrollManager:
         self._token += 1
         token = self._token
         self._apply()
-        QTimer.singleShot(0, self._apply)
-        QTimer.singleShot(ms, lambda t=token: self._end(t))
+        QTimer.singleShot(0, self._scroll_area, self._apply)
+        QTimer.singleShot(ms, self._scroll_area, lambda t=token: self._end(t))
 
     def release(self):
         """Lepas kendali (user menggeser sendiri -> jangan lawan)."""
@@ -149,7 +149,7 @@ class ScrollManager:
         if self._settle is None or self._pending:
             return
         self._pending = True
-        QTimer.singleShot(0, self._apply)
+        QTimer.singleShot(0, self._scroll_area, self._apply)
 
     def _apply(self):
         self._pending = False

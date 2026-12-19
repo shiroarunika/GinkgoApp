@@ -25,10 +25,7 @@ try:
 except ImportError:
     _call_audio_native = None
 
-try:
-    from PySide6.QtCore import QMicrophonePermission
-except ImportError:                      # pragma: no cover - versi Qt lama
-    QMicrophonePermission = None
+from PySide6.QtCore import QMicrophonePermission
 
 TICK_MS = 10
 MIC_BUFFER_US = 60_000                   # antrean mikrofon di perangkat: 60 ms
@@ -50,6 +47,7 @@ class CallAudio(QObject):
         self._sink = None
         self._out = None
         self._acc = bytearray()
+        self._out_pending = bytearray()
         self._timer = QTimer(self)
         self._timer.setInterval(TICK_MS)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -58,6 +56,8 @@ class CallAudio(QObject):
 
     # ------------------------------------------------------------------
     def start(self) -> bool:
+        if self.active or self._source is not None or self._sink is not None:
+            self.stop()
         mic, speaker = resolve_device("input"), resolve_device("output")
         if mic.isNull():
             self.failed.emit("No microphone was found. Connect a microphone and try again.")
@@ -102,9 +102,10 @@ class CallAudio(QObject):
         self._sink = QAudioSink(speaker, sink_format, self)
         self._sink.setBufferSize(sink_format.bytesForDuration(SINK_BUFFER_US))
         self._out = self._sink.start()
-        if self._out is None:
+        sink_err = self._sink.error()
+        if self._out is None or sink_err.name != "NoError":
             self.stop()
-            self.failed.emit("The speaker could not be opened.")
+            self.failed.emit(f"The speaker could not be opened (error: {sink_err.name}).")
             return False
         self.active = True
         self._timer.start()
@@ -120,6 +121,15 @@ class CallAudio(QObject):
         self._source = self._io = self._sink = self._out = self._conv = None
         self._capture = None
         self._acc = bytearray()
+        self._out_pending = bytearray()
+
+    @staticmethod
+    def _read_volume(getter) -> int:
+        lock = getattr(configreader, "_config_lock", None)
+        if lock is not None:
+            with lock:
+                return getter()
+        return getter()
 
     # ------------------------------------------------------------------
     def _tick(self):
@@ -129,6 +139,11 @@ class CallAudio(QObject):
         if error is not None and error.name == "FatalError":
             self.stop()
             self.failed.emit("The microphone stopped working. Check that it is still connected.")
+            return
+        sink_err = self._sink.error() if self._sink is not None else None
+        if sink_err is not None and sink_err.name == "FatalError":
+            self.stop()
+            self.failed.emit("The speaker or headphones stopped working. Check that it is still connected.")
 
     def _drain_microphone(self):
         if self._io is None:
@@ -139,7 +154,7 @@ class CallAudio(QObject):
         """Mentah dari mikrofon -> PCM 16 kHz mono -> frame utuh 20 ms ke jaringan."""
         if not raw:
             return
-        volume = configreader.get_mic_volume()
+        volume = self._read_volume(configreader.get_mic_volume)
         if self._capture is not None:
             for frame in _call_audio_native.capture_frames(self._capture, raw, volume):
                 self._send_frame(frame)
@@ -157,13 +172,40 @@ class CallAudio(QObject):
         if self._sink is None or self._out is None:
             return
         free = self._sink.bytesFree()
-        queued = self._sink.bufferSize() - free
-        volume = configreader.get_speaker_volume()
+        queued = max(0, self._sink.bufferSize() - free)
+        if self._out_pending:
+            pending = bytes(self._out_pending)
+            written = self._out.write(pending)
+            if isinstance(written, int):
+                if written <= 0:
+                    return
+                del self._out_pending[:written]
+                free = max(0, free - written)
+                queued += written
+                if self._out_pending:
+                    return
+            else:
+                self._out_pending.clear()
+                free = max(0, free - len(pending))
+                queued += len(pending)
+        volume = self._read_volume(configreader.get_speaker_volume)
         while queued < PLAYOUT_TARGET_BYTES and free >= FRAME_BYTES:
             frame = self._pull_frame()
             if volume != 100:
                 scale = _call_audio_native.scale_pcm if _call_audio_native is not None else apply_mic_volume
                 frame = scale(frame, volume)
-            self._out.write(frame)
-            free -= FRAME_BYTES
-            queued += FRAME_BYTES
+            written = self._out.write(frame)
+            if isinstance(written, int):
+                if written <= 0:
+                    self._out_pending = bytearray(frame)
+                    break
+                if written < len(frame):
+                    self._out_pending = bytearray(frame[written:])
+                    free = max(0, free - written)
+                    queued += written
+                    break
+                free = max(0, free - written)
+                queued += written
+            else:
+                free -= FRAME_BYTES
+                queued += FRAME_BYTES

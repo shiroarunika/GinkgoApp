@@ -1,6 +1,6 @@
 """Popup pemilih reaksi: pill emoji cepat, dan panel emoji lengkap (memakai EmojiPanel)."""
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from appearance import theme
 from utils import icons
@@ -61,8 +61,12 @@ class _Popup(QWidget):
     def popup_at(self, anchor: QPoint):
         """Di bawah titik `anchor`, tetap di dalam area chat UI dengan jarak WINDOW_MARGIN."""
         parent = self.parentWidget()
-        bounds = getattr(parent, "chat_area", None) or parent.window()
-        area = QRect(bounds.mapToGlobal(QPoint(0, 0)), bounds.size())
+        bounds = (getattr(parent, "chat_area", None) or parent.window()) if parent is not None else None
+        if bounds is not None:
+            area = QRect(bounds.mapToGlobal(QPoint(0, 0)), bounds.size())
+        else:
+            screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+            area = screen.availableGeometry() if screen is not None else QRect(anchor.x() - 200, anchor.y() - 200, 800, 600)
         left = area.x() + WINDOW_MARGIN
         right = max(left, area.x() + area.width() - WINDOW_MARGIN - self.width())
         x = max(left, min(anchor.x(), right))
@@ -157,6 +161,7 @@ class ReactionPanel(_Popup):
 
     def popup_at(self, anchor: QPoint):
         parent = self.parentWidget()
-        bounds = getattr(parent, "chat_area", None) or parent.window()
-        self._sync_size(bounds.screen())
+        bounds = (getattr(parent, "chat_area", None) or parent.window()) if parent is not None else None
+        screen = bounds.screen() if bounds is not None else (QApplication.screenAt(anchor) or QApplication.primaryScreen())
+        self._sync_size(screen)
         super().popup_at(anchor)

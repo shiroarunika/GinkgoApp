@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import json
-import logging
 import time
 
 from core import vault as vault
 from data import userdata as userdata
-
-log = logging.getLogger(__name__)
 
 ADMIN_EXPIRY_DAYS = 30
 ADMIN_EXPIRY_SECONDS = ADMIN_EXPIRY_DAYS * 86400
@@ -74,15 +71,18 @@ def _clean_group_entry(entry: dict) -> dict | None:
 def load_fixed_groups() -> dict[str, dict]:
     """Load and decrypt persisted fixed groups from vault storage."""
     try:
-        raw, _legacy = vault.read_file(userdata.FIXED_GROUPS_FILE)
+        raw, _legacy = vault.read_file(userdata.FIXED_GROUPS_FILE, allow_plaintext=False)
     except FileNotFoundError:
         return {}  # first run: no fixed groups saved yet
+    except vault.VaultError as exc:
+        userdata.log(f"[WARN] Rejected invalid or unencrypted fixed_groups.json: {type(exc).__name__}")
+        return {}
     if not raw:
         return {}
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except Exception as exc:
-        log.warning("Failed to parse fixed_groups.json: %s", exc)
+        userdata.log(f"[WARN] Failed to parse fixed_groups.json: {type(exc).__name__}")
         return {}
     if not isinstance(parsed, dict):
         return {}

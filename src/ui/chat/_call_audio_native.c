@@ -31,6 +31,9 @@ typedef struct {
 
 static void free_capture(Capture *capture)
 {
+    if (capture == NULL) {
+        return;
+    }
     PyMem_Free(capture->input);
     PyMem_Free(capture->frame);
     PyMem_Free(capture);
@@ -38,7 +41,12 @@ static void free_capture(Capture *capture)
 
 static void destroy_capture(PyObject *capsule)
 {
-    free_capture(PyCapsule_GetPointer(capsule, CAPTURE_CAPSULE));
+    Capture *capture = (Capture *)PyCapsule_GetPointer(capsule, CAPTURE_CAPSULE);
+    if (capture == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    free_capture(capture);
 }
 
 static PyObject *new_capture(PyObject *self, PyObject *args)
@@ -66,8 +74,9 @@ static PyObject *new_capture(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Unsupported microphone sample format");
         return NULL;
     }
-    if (input_rate <= 0 || output_rate <= 0 || channels <= 0 ||
-        (size_t)channels > SIZE_MAX / sample_bytes || frame_bytes <= 0 || frame_bytes % 2 != 0) {
+    if (input_rate <= 0 || input_rate > 384000 || output_rate <= 0 || output_rate > 384000 ||
+        channels <= 0 || (size_t)channels > SIZE_MAX / sample_bytes ||
+        frame_bytes <= 0 || frame_bytes % 2 != 0) {
         PyErr_SetString(PyExc_ValueError, "Invalid capture format or frame length");
         return NULL;
     }
@@ -148,17 +157,20 @@ static int16_t quantize(double value)
 static int append_frame_sample(Capture *capture, PyObject *frames, int16_t sample)
 {
     memcpy(capture->frame + capture->frame_used, &sample, sizeof(sample));
-    capture->frame_used += sizeof(sample);
-    if (capture->frame_used < capture->frame_bytes) {
+    size_t next_used = capture->frame_used + sizeof(sample);
+    if (next_used < capture->frame_bytes) {
+        capture->frame_used = next_used;
         return 0;
     }
-    capture->frame_used = 0;
     PyObject *frame = PyBytes_FromStringAndSize((const char *)capture->frame, (Py_ssize_t)capture->frame_bytes);
     if (frame == NULL) {
         return -1;
     }
     int status = PyList_Append(frames, frame);
     Py_DECREF(frame);
+    if (status == 0) {
+        capture->frame_used = 0;
+    }
     return status;
 }
 

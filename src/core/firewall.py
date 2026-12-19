@@ -21,11 +21,21 @@ def app_exe_path() -> str | None:
     return None   # running from source: python.exe is the process opening ports
 
 
+def _powershell_exe() -> str:
+    """Absolute path to Windows PowerShell 5.1 to prevent PATH/CWD binary hijacking."""
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
+def _encode_exe_b64(exe: str) -> str:
+    return base64.b64encode(exe.encode("utf-8")).decode("ascii")
+
+
 _FIX_PS = r"""
-$exe = '__EXE__'
-# 1) hapus aturan Block inbound untuk ginkgoapp.exe, di folder mana pun
+$exe = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__EXE_B64__'))
+# 1) hapus aturan Block inbound untuk executable jalur ini saja
 Get-NetFirewallApplicationFilter |
-  Where-Object { $_.Program -like '*\ginkgoapp.exe' } |
+  Where-Object { $_.Program -ieq $exe } |
   Get-NetFirewallRule |
   Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } |
   Remove-NetFirewallRule
@@ -41,7 +51,7 @@ if (-not $has) {
 """
 
 _CHECK_PS = r"""
-$exe = '__EXE__'
+$exe = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__EXE_B64__'))
 $allRules = @(Get-NetFirewallApplicationFilter |
   Where-Object { $_.Program -like '*\ginkgoapp.exe' } |
   Get-NetFirewallRule |
@@ -60,10 +70,10 @@ def request_firewall_fix() -> bool:
     exe = app_exe_path()
     if not exe or not hasattr(ctypes, "windll"):
         return False   # not a Windows ginkgoapp.exe build; do not alter firewall rules
-    script = _FIX_PS.replace("__EXE__", exe.replace("'", "''"))
+    script = _FIX_PS.replace("__EXE_B64__", _encode_exe_b64(exe))
     enc = base64.b64encode(script.encode("utf-16-le")).decode()
     r = ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", "powershell.exe",
+        None, "runas", _powershell_exe(),
         f"-NoProfile -NonInteractive -EncodedCommand {enc}", None, 0)
     return r > 32   # <= 32: failed or user declined UAC
 
@@ -77,12 +87,12 @@ def check_firewall_status() -> dict:
     if not exe:
         return {"is_frozen": False, "exe_path": None, "blocked": False, "allowed": True,
                 "detail": "Running from Python source (firewall rule check applies to ginkgoapp.exe builds)."}
-    script = _CHECK_PS.replace("__EXE__", exe.replace("'", "''"))
+    script = _CHECK_PS.replace("__EXE_B64__", _encode_exe_b64(exe))
     enc = base64.b64encode(script.encode("utf-16-le")).decode()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
             capture_output=True, text=True, timeout=8, creationflags=flags,
         )
         out = (proc.stdout or "").strip()
@@ -104,12 +114,12 @@ def check_firewall_status() -> dict:
             "detail": "Could not determine Windows Firewall status."}
 
 
-def probe_network_broadcast(local_ip: str, disc_port: int) -> dict:
-    """Open a UDP listener and send a probe broadcast so Windows Firewall prompts Allow/Block,
+def probe_network_broadcast(local_ip: str, disc_port: int, send_broadcast: bool = True) -> dict:
+    """Open a UDP listener and optionally send a probe broadcast so Windows Firewall prompts Allow/Block,
     then inspect the firewall status."""
     disc_port = int(disc_port)
     udp_bind_ok = False
-    broadcast_sent = False
+    broadcast_sent = not send_broadcast
     error_msg = ""
     rx = None
     tx = None
@@ -120,27 +130,27 @@ def probe_network_broadcast(local_ip: str, disc_port: int) -> dict:
         udp_bind_ok = True
     except OSError as e:
         error_msg = f"UDP port {disc_port} bind failed: {e}"
-    try:
-        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        if local_ip:
-            try:
-                tx.bind((local_ip, 0))
-            except OSError:
-                pass
-        probe = json.dumps({"type": "ginkgo_setup_probe"}).encode("utf-8")
-        tx.sendto(probe, ("255.255.255.255", disc_port))
-        broadcast_sent = True
-    except OSError as e:
-        if not error_msg:
-            error_msg = f"UDP broadcast failed: {e}"
-    finally:
-        for s in (rx, tx):
-            if s is not None:
+    if send_broadcast:
+        try:
+            tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if local_ip:
                 try:
-                    s.close()
+                    tx.bind((local_ip, 0))
                 except OSError:
                     pass
+            probe = json.dumps({"type": "ginkgo_setup_probe"}).encode("utf-8")
+            tx.sendto(probe, ("255.255.255.255", disc_port))
+            broadcast_sent = True
+        except OSError as e:
+            if not error_msg:
+                error_msg = f"UDP broadcast failed: {e}"
+    for s in (rx, tx):
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     fw = check_firewall_status()
     accepted = udp_bind_ok and broadcast_sent and not fw["blocked"]

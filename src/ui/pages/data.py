@@ -7,22 +7,20 @@ ulang (lihat data_transfer.apply_pending_import_early)."""
 import os
 import time
 
-from PySide6.QtCore import QRectF, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QProgressDialog, QPushButton, QScrollArea, QVBoxLayout,
-                               QWidget)
+                               QMessageBox, QProgressDialog, QPushButton, QVBoxLayout, QWidget)
 
 from config import reader as configreader
 from data import data_transfer as data_transfer
-from utils import icons as icons
 from data import userdata as userdata
 from data import storage_info as storage_info
 from ui.chat import thumbnails as thumbnails
 from ui.chat.password_dialog import PasswordDialog
-from ui.pages.settings import _centered_scroll_page, _divider, _hint_label, _section_title, restart_application
+from ui.pages.settings_widgets import _hint_label, _section_title, restart_application
 from ui.components.step_slider import StepSlider
-from appearance import qfont, scrollbar_stylesheet, theme
+from appearance import qfont, theme
 
 RETENTION_MODES = list(configreader.HISTORY_RETENTION_DAYS)      # urutan titik slider
 RETENTION_LABELS = {"7d": "7 Days", "30d": "1 Month", "1y": "1 Year", "never": "Never"}
@@ -103,13 +101,15 @@ class DataUI(QWidget):
 
     MIN_PASSWORD = 8
 
-    def __init__(self, on_before_export=None, on_retention_changed=None, embedded: bool = False, parent=None):
+    def __init__(self, on_before_export=None, on_retention_changed=None, embedded: bool = True, parent=None):
         super().__init__(parent)
         self.setStyleSheet(theme.stylesheet_for("settings_page"))
         self._on_before_export = on_before_export
         self._on_retention_changed = on_retention_changed
         self._embedded = embedded
         self._jobs = set()           # jaga thread tetap direferensikan sampai selesai
+        self._job_busy = False
+        self._closing = False
         self._storage_busy = False
         self._storage_rerun = False
         self._storage_scanned_at = 0.0
@@ -117,39 +117,9 @@ class DataUI(QWidget):
 
     # ------------------------------------------------------------------
     def _build(self):
-        if self._embedded:
-            root = QVBoxLayout(self)
-            root.setContentsMargins(0, 0, 0, 0)
-            root.setSpacing(10)
-            self.btn_back = QPushButton()
-            self.btn_back.hide()
-        else:
-            # Isi halaman bisa di-scroll: pada jendela kecil bagian bawah tetap terjangkau.
-            root = _centered_scroll_page(self)
-            root.setContentsMargins(20, 14, 20, 14)
-            root.setSpacing(8)
-
-            head = QHBoxLayout()
-            self.btn_back = QPushButton()
-            back_icon = icons.icon("exit_setting", 22)
-            if back_icon is not None:
-                self.btn_back.setIcon(back_icon)
-                self.btn_back.setIconSize(QSize(22, 22))
-            else:
-                self.btn_back.setText("\u2190")
-            self.btn_back.setFixedSize(32, 32)
-            self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.btn_back.setStyleSheet(
-                f"QPushButton {{ background: transparent; border: none; color: {theme.text.primary};"
-                f" font-size: 16pt; font-weight: bold; }}"
-                f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 16px; }}")
-            head.addWidget(self.btn_back)
-            title = QLabel("Data Management")
-            title.setFont(qfont("Bold", 14))
-            head.addWidget(title)
-            head.addStretch(1)
-            root.addLayout(head)
-            root.addWidget(_divider())
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
 
         # Impor yang sudah disiapkan tapi belum diterapkan (hanya tampil bila ada)
         self.pending_box = QFrame()
@@ -311,7 +281,11 @@ class DataUI(QWidget):
     # ------------------------------------------------------------------
     # Retensi riwayat pesan
     def _refresh_retention(self):
-        self.retention_slider.set_index(RETENTION_MODES.index(configreader.history_retention))
+        try:
+            idx = RETENTION_MODES.index(configreader.history_retention)
+        except ValueError:
+            idx = 0
+        self.retention_slider.set_index(idx)
 
     def _retention_selected(self, index: int):
         try:
@@ -426,13 +400,58 @@ class DataUI(QWidget):
 
     def _clear_cache(self):
         thumbnails.clear_cache()
+        try:
+            from utils import notif_helper
+            notif_helper.clear_avatar_cache()
+        except Exception:
+            pass
         self._refresh_storage(force=True)
+
+    def stop_jobs(self, timeout_ms: int = 5000):
+        self._closing = True
+        self._storage_rerun = False
+        for job in list(self._jobs):
+            try:
+                if job.isRunning():
+                    job.wait(timeout_ms)
+            except RuntimeError:
+                pass
+        self._jobs.clear()
+
+    def closeEvent(self, event):
+        self.stop_jobs()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     # Pekerjaan di latar belakang
-    def _run_job(self, label: str, fn, on_done, on_fail=None):
-        dlg = QProgressDialog(label, "", 0, 0, self)
+    def _run_job(self, label: str, fn, on_done, on_fail=None) -> bool:
+        if self._job_busy or self._closing:
+            return False
+        self._job_busy = True
+
+        class _LockedProgressDialog(QProgressDialog):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._allow_close = False
+
+            def closeEvent(self, event):
+                if not self._allow_close:
+                    event.ignore()
+                    return
+                super().closeEvent(event)
+
+            def keyPressEvent(self, event):
+                if event.key() == Qt.Key.Key_Escape and not self._allow_close:
+                    event.ignore()
+                    return
+                super().keyPressEvent(event)
+
+        dlg = _LockedProgressDialog(label, "", 0, 0, self)
         dlg.setCancelButton(None)
+        dlg.setWindowFlags(
+            (dlg.windowFlags() | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
+            & ~Qt.WindowType.WindowCloseButtonHint
+        )
         dlg.setWindowTitle("Ginkgo App")
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(0)
@@ -444,22 +463,27 @@ class DataUI(QWidget):
         self._jobs.add(job)
 
         def finish():
+            self._job_busy = False
+            dlg._allow_close = True
             dlg.close()
             dlg.deleteLater()
 
         def ok(result):
             finish()
-            on_done(result)
+            if not self._closing:
+                on_done(result)
 
         def fail(exc):
             finish()
-            (on_fail or self._show_error)(exc)
+            if not self._closing:
+                (on_fail or self._show_error)(exc)
 
         job.succeeded.connect(ok)
         job.failed.connect(fail)
-        job.finished.connect(lambda: self._jobs.discard(job))
+        job.finished.connect(lambda j=job: self._jobs.discard(j))
         job.finished.connect(job.deleteLater)
         job.start()
+        return True
 
     def _show_error(self, exc):
         QMessageBox.warning(self, "Ginkgo App", _message_of(exc))
@@ -575,7 +599,8 @@ class DataUI(QWidget):
             archive.close()
             self._show_error(exc)
 
-        self._run_job("Preparing import...", archive.stage, done, on_fail=fail)
+        if not self._run_job("Preparing import...", archive.stage, done, on_fail=fail):
+            archive.close()
 
     def _offer_restart(self):
         box = QMessageBox(self)

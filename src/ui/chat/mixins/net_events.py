@@ -2,14 +2,13 @@
 import os
 import time
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
 from utils import notif_helper as notif_helper
-from appearance import theme
 
-from networking.sanitize import MAX_GROUP_MEMBERS
+from networking.sanitize import MAX_GROUP_MEMBERS, MAX_TEXT_LEN
 from data.fixed_groups import sanitize_group_settings
 
 from .. import peer_prefs
@@ -17,6 +16,7 @@ from ..constants import MULTI_TARGET_KINDS
 from ..dialogs import ChoiceDialog
 from ..helpers import classify_target, is_image_file, safe_message_box
 from ..security_dialog import SecurityDialog
+from .sidebar import _groups_guard
 from data import userdata as userdata
 
 
@@ -185,9 +185,16 @@ class NetEventsMixin:
         if is_image_file(filepath):
             self._append_message(target_id, sender_name, "image", filepath, is_me=False,
                                  force_sender_id=force_sender_id)
+            notif_body = f"🖼️ {os.path.basename(filepath) or 'Image'}"
         else:
+            extra = self._done_file_extra(filepath)
             self._append_message(target_id, sender_name, "file", filepath, is_me=False,
-                                 force_sender_id=force_sender_id, extra=self._done_file_extra(filepath))
+                                 force_sender_id=force_sender_id, extra=extra)
+            notif_body = "🎤 Voice message" if extra.get("is_voice") else f"📎 {os.path.basename(filepath) or 'File'}"
+        display_name = sender_name
+        if classify_target(target_id) == "group" and target_id in self.active_groups:
+            display_name = f"{sender_name} in {self.active_groups[target_id].get('name', 'Group')}"
+        self._notify_new_message(target_id, display_name, notif_body)
 
     def _handle_pp_received(self, sender_id, filepath):
         self.profile.set_peer_photo(sender_id, filepath)
@@ -199,18 +206,11 @@ class NetEventsMixin:
         quick_reply.update_avatar_if_open(sender_id, self.profile.get_pixmap(sender_id, quick_reply.AVATAR_PX))
 
     def _handle_message_status_changed(self, msg_id, status):
-        target_of_msg = None
-        for target_id, history_data in self.chat_histories.items():
-            for msg in history_data.get("messages", []):
-                if msg.get("msg_id") == msg_id:
-                    target_of_msg = target_id
-                    if classify_target(target_of_msg) in MULTI_TARGET_KINDS and msg_id not in self.status_labels:
-                        return
-                    msg["status"] = status
-                    self._save_history(target_of_msg)
-                    break
-            if target_of_msg:
-                break
+        target_of_msg, msg = self.history.find_cached_message(msg_id)
+        if msg is not None:
+            if classify_target(target_of_msg) in MULTI_TARGET_KINDS and msg_id not in self.status_labels:
+                return
+            self.history.update_message(target_of_msg, msg, {"status": status})
 
         if msg_id in self.status_labels:
             self.status_labels[msg_id].set_status(status)
@@ -302,8 +302,9 @@ class NetEventsMixin:
                         admin_hb_ts=inv.get("admin_hb_ts", 0.0),
                         admin_hb_sig=inv.get("admin_hb_sig", ""),
                     )
-                else:
-                    # Menolak = memberi tahu yang lain bahwa kita tidak di grup itu.
+                elif choice == "decline":
+                    # Menolak eksplisit = memberi tahu yang lain bahwa kita tidak di grup itu.
+                    # Jika dialog ditutup karena aplikasi keluar (choice is None), jangan kirim ke net yang berhenti.
                     self.net.send_leave_group(inv["gid"], inv["members"])
         finally:
             self._invite_dialog_open = False
@@ -317,21 +318,24 @@ class NetEventsMixin:
         is_fixed = group_type == "fixed"
         hb_ts = float(admin_hb_ts or 0.0)
         hb_sig = str(admin_hb_sig or "")
+        hb_failed = False
         if is_fixed and admin_id and hb_ts and hb_sig:
             if not self.net.groups.verify_heartbeat(gid, admin_id, hb_ts, hb_sig):
                 hb_ts, hb_sig = 0.0, ""
-        self.active_groups[gid] = {
-            "name": name,
-            "members": members,
-            "absent": set(),
-            "left": set(),
-            "group_type": "fixed" if is_fixed else "temporary",
-            "admin_id": admin_id if is_fixed else "",
-            "settings": sanitize_group_settings(settings),
-            "admin_hb_ts": hb_ts if hb_ts else (time.time() if is_fixed else 0.0),
-            "admin_hb_sig": hb_sig,
-            "created_at": time.time(),
-        }
+                hb_failed = True
+        with _groups_guard(self):
+            self.active_groups[gid] = {
+                "name": name,
+                "members": members,
+                "absent": set(),
+                "left": set(),
+                "group_type": "fixed" if is_fixed else "temporary",
+                "admin_id": admin_id if is_fixed else "",
+                "settings": sanitize_group_settings(settings),
+                "admin_hb_ts": hb_ts if hb_ts else (0.0 if hb_failed else (time.time() if is_fixed else 0.0)),
+                "admin_hb_sig": hb_sig,
+                "created_at": time.time(),
+            }
         if is_fixed:
             self._save_fixed_groups()
         self._append_message(gid, "System", "text",
@@ -340,16 +344,18 @@ class NetEventsMixin:
         self.net.check_groups_now(gid)
 
     def _delete_group_local(self, gid: str):
-        info = self.active_groups.pop(gid, None)
+        with _groups_guard(self):
+            info = self.active_groups.pop(gid, None)
         if info is None:
             return
+        self.unread_peers.discard(gid)
+        self.__dict__.get("_chat_drafts", {}).pop(gid, None)
+        self._clear_staged_for_target(gid)
         if info.get("group_type") == "fixed":
             self._save_fixed_groups()
         self.history.delete(gid)
         if self.active_peer_id == gid:
-            self.active_peer_id = None
-            self._clear_chat_display()
-            self.chat_header.hide()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
 
     def _sync_fixed_members_from_admin(self, gid: str, incoming: list, packet: dict):
@@ -363,18 +369,20 @@ class NetEventsMixin:
             return
         clean = list(dict.fromkeys(incoming))[:MAX_GROUP_MEMBERS]
         if clean != info["members"]:
-            old_set = set(info["members"])
-            new_set = set(clean)
-            info["members"] = clean
-            info["absent"] = info.get("absent", set()) & new_set
-            for pid in (old_set - new_set):
-                info["left"].add(pid)
-            for pid in (new_set - old_set):
-                info["left"].discard(pid)
+            with _groups_guard(self):
+                old_set = set(info["members"])
+                new_set = set(clean)
+                info["members"] = clean
+                info["absent"] = info.get("absent", set()) & new_set
+                for pid in (old_set - new_set):
+                    info["left"].add(pid)
+                for pid in (new_set - old_set):
+                    info["left"].discard(pid)
             self._refresh_peer_list()
             self._refresh_group_header(gid)
         if isinstance(packet.get("settings"), dict):
-            info["settings"] = sanitize_group_settings(packet.get("settings"))
+            with _groups_guard(self):
+                info["settings"] = sanitize_group_settings(packet.get("settings"))
         self._save_fixed_groups()
 
     def _group_member(self, gid, peer_id):
@@ -387,9 +395,13 @@ class NetEventsMixin:
     def _mark_group_member_present(self, gid: str, peer_id: str):
         """Bukti kehadiran (pesan/file dari anggota): anggota yang tadi dianggap tidak di grup
         dianggap ada lagi."""
-        info = self.active_groups.get(gid)
-        if info is not None and peer_id in info["absent"]:
-            info["absent"].discard(peer_id)
+        changed = False
+        with _groups_guard(self):
+            info = self.active_groups.get(gid)
+            if info is not None and peer_id in info["absent"]:
+                info["absent"].discard(peer_id)
+                changed = True
+        if changed:
             self._refresh_group_header(gid)
 
     def _merge_group_members(self, gid: str, sender_id: str, ids: list, explicit: bool):
@@ -400,16 +412,17 @@ class NetEventsMixin:
         if info is None or sender_id not in info["members"]:
             return
         added = []
-        for pid in ids:
-            if not isinstance(pid, str) or pid == self.net.my_id or pid in info["members"]:
-                continue
-            if not explicit and pid in info["left"]:
-                continue
-            if len(info["members"]) >= MAX_GROUP_MEMBERS:
-                break
-            info["members"].append(pid)
-            info["left"].discard(pid)
-            added.append(pid)
+        with _groups_guard(self):
+            for pid in ids:
+                if not isinstance(pid, str) or pid == self.net.my_id or pid in info["members"]:
+                    continue
+                if not explicit and pid in info["left"]:
+                    continue
+                if len(info["members"]) >= MAX_GROUP_MEMBERS:
+                    break
+                info["members"].append(pid)
+                info["left"].discard(pid)
+                added.append(pid)
         if not added:
             return
         names = ", ".join(self._peer_name(pid) for pid in added)
@@ -426,13 +439,25 @@ class NetEventsMixin:
         incoming = packet.get("members_ids") or []
         info = self.active_groups.get(gid)
         if info is not None and info.get("group_type") == "fixed":
+            if sender_id not in info.get("members", ()):
+                return
             admin_id = info.get("admin_id", "")
-            hb_ts = float(packet.get("admin_hb_ts") or 0.0)
-            hb_sig = str(packet.get("admin_hb_sig") or "")
-            if admin_id and hb_ts > float(info.get("admin_hb_ts") or 0.0) and hb_sig:
-                info["admin_hb_ts"] = hb_ts
-                info["admin_hb_sig"] = hb_sig
-                self._save_fixed_groups()
+            pkt_admin = packet.get("admin_id")
+            if not pkt_admin or pkt_admin == admin_id:
+                try:
+                    hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+                except (TypeError, ValueError):
+                    hb_ts = 0.0
+                hb_sig = str(packet.get("admin_hb_sig") or "")
+                groups_svc = getattr(self.net, "groups", None)
+                if (admin_id and admin_id != self.net.my_id
+                        and hb_ts > float(info.get("admin_hb_ts") or 0.0) and hb_sig
+                        and groups_svc is not None
+                        and groups_svc.verify_heartbeat(gid, admin_id, hb_ts, hb_sig)):
+                    with _groups_guard(self):
+                        info["admin_hb_ts"] = hb_ts
+                        info["admin_hb_sig"] = hb_sig
+                    self._save_fixed_groups()
             if sender_id == admin_id and admin_id != self.net.my_id:
                 self._sync_fixed_members_from_admin(gid, incoming, packet)
             return
@@ -465,16 +490,20 @@ class NetEventsMixin:
 
     def _handle_group_presence(self, packet):
         gid, pid = packet.get("group_id"), packet.get("id")
-        info = self._group_member(gid, pid)
-        if info is None or pid == self.net.my_id:
+        if pid == self.net.my_id:
             return
-        absent = info["absent"]
-        if packet.get("present"):
-            changed = pid in absent
-            absent.discard(pid)
-        else:
-            changed = pid not in absent
-            absent.add(pid)
+        changed = False
+        with _groups_guard(self):
+            info = self._group_member(gid, pid)
+            if info is None:
+                return
+            absent = info["absent"]
+            if packet.get("present"):
+                changed = pid in absent
+                absent.discard(pid)
+            else:
+                changed = pid not in absent
+                absent.add(pid)
         if changed:
             self._refresh_group_header(gid)
 
@@ -496,7 +525,7 @@ class NetEventsMixin:
         self._append_message(gid, sender_name, "text", text, is_me=False, force_sender_id=sender_id,
                              msg_id=packet.get("msg_id"), reply_to=self._localize_reply_to(packet.get("reply_to")))
         group_name = info.get("name", "Group")
-        self._notify_new_message(gid, f"{sender_name} di {group_name}", text)
+        self._notify_new_message(gid, f"{sender_name} in {group_name}", text)
 
     def _handle_group_file(self, sender_id, group_id, filepath):
         if self._group_member(group_id, sender_id) is not None:
@@ -506,14 +535,16 @@ class NetEventsMixin:
     def _handle_group_leave(self, packet):
         gid = packet.get("group_id")
         leaver_id = packet.get("id")   # id pengirim yang sudah diverifikasi jaringan
-        info = self._group_member(gid, leaver_id)
-        if info is None:
-            return
-        info["members"].remove(leaver_id)
-        info["absent"].discard(leaver_id)
-        info["left"].add(leaver_id)
+        with _groups_guard(self):
+            info = self._group_member(gid, leaver_id)
+            if info is None:
+                return
+            info["members"].remove(leaver_id)
+            info["absent"].discard(leaver_id)
+            info["left"].add(leaver_id)
+            is_fixed = info.get("group_type") == "fixed"
         leaver_name = self._peer_name(leaver_id)
-        if info.get("group_type") == "fixed":
+        if is_fixed:
             self._save_fixed_groups()
         self._append_message(gid, "System", "text", f"{leaver_name} has left the group.", is_me=False)
         self._refresh_peer_list()
@@ -523,16 +554,18 @@ class NetEventsMixin:
         """IP lokal hilang atau berubah: hanya grup sementara yang dihapus; Fixed Group tetap disimpan."""
         if not self.active_groups:
             return
-        temp_ids = [gid for gid, info in self.active_groups.items() if info.get("group_type") != "fixed"]
+        with _groups_guard(self):
+            temp_ids = [gid for gid, info in self.active_groups.items() if info.get("group_type") != "fixed"]
+            for gid in temp_ids:
+                self.active_groups.pop(gid, None)
+            for info in self.active_groups.values():
+                info["absent"] = {m for m in (info.get("members") or ()) if m != self.net.my_id}
         for gid in temp_ids:
-            self.active_groups.pop(gid, None)
+            self.unread_peers.discard(gid)
+            self._clear_staged_for_target(gid)
             self.history.delete(gid)
-        for info in self.active_groups.values():
-            info["absent"] = {m for m in (info.get("members") or ()) if m != self.net.my_id}
         if self.active_peer_id and self.active_peer_id in temp_ids:
-            self.active_peer_id = None
-            self._clear_chat_display()
-            self.chat_header.hide()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
         if temp_ids:
             self._show_error("Temporary groups removed",
@@ -772,13 +805,17 @@ class NetEventsMixin:
         avatar = self.profile.get_pixmap(peer_id, quick_reply.AVATAR_PX)
 
         if text is None:
-            msgs = (getattr(self, "chat_histories", {}) or {}).get(peer_id, {}).get("messages", [])
+            msgs = self.history.cached_messages(peer_id)
+            if not msgs and hasattr(self.history, "messages"):
+                msgs = self.history.messages(peer_id)
             for m in reversed(msgs):
                 if not m.get("is_me") and m.get("type", "text") == "text":
                     text = m.get("content", "")
                     break
 
         def _on_reply(pid: str, reply_text: str):
+            if len(reply_text) > MAX_TEXT_LEN:
+                reply_text = reply_text[:MAX_TEXT_LEN]
             self._deliver_text(pid, reply_text, None)
             if pid in self.unread_peers:
                 self.unread_peers.discard(pid)
@@ -815,9 +852,8 @@ class NetEventsMixin:
         if watching:
             self._refresh_peer_list()
             return
-        if target_id != self.active_peer_id:
-            self.unread_peers.add(target_id)
-            self._refresh_peer_list()
+        self.unread_peers.add(target_id)
+        self._refresh_peer_list()
         # Pengaturan per kontak (hanya chat pribadi):
         #   Show Notification mati  = tanpa toast dan tanpa kedip taskbar (badge belum dibaca tetap ada)
         #   Hide Windows Toast aktif = tanpa toast, kedip taskbar tetap
@@ -831,7 +867,12 @@ class NetEventsMixin:
             play_sound = prefs["sound"]
 
             mode = getattr(configreader, "quick_reply_mode", "off")
-            if mode != "off":
+            try:
+                show_context = configreader.get_show_notification_context()
+            except Exception:
+                show_context = False
+            can_quick_reply = bool(configreader.notification_enabled and show_popup and show_context)
+            if mode != "off" and can_quick_reply:
                 from .. import quick_reply
                 app_focused = bool(top_level.isActiveWindow() and not top_level.isMinimized())
                 if quick_reply.append_if_open(target_id, text, is_me=False):

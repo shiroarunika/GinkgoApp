@@ -101,7 +101,11 @@ def test_private_request_finds_the_original_offer(attachment, tmp_path, monkeypa
 
     message = {"msg_id": "bubble-id", "type": "file", "is_me": True, "content": str(path),
                "file_state": "rejected", "is_folder": attachment == "folder", "is_voice": attachment == "voice"}
-    chat = SimpleNamespace(_find_file_msg=lambda pid, tid: message if (pid, tid) == (peer.id, "bubble-id") else None,
+    history = SimpleNamespace(
+        find_message=lambda pid, tid, newest_first=False: message if (pid, tid) == (peer.id, "bubble-id") else None,
+        update_message=lambda _pid, msg, changes, persist=True: msg.update(changes),
+    )
+    chat = SimpleNamespace(history=history,
                            _peer_name=lambda _pid: "Alice", _save_history=Mock(), _append_message=Mock(),
                            _send_folder_to_active=Mock(), _send_non_image_file=Mock())
     svc.ctx.callbacks.on_file_request = lambda event: FileTransferMixin._handle_file_request(

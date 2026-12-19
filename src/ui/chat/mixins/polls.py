@@ -57,7 +57,7 @@ class PollMixin:
             self._show_error("Admin is offline", "Polls can only be created while the group Admin is online.")
             return
         poll = CreatePollDialog(self.window()).exec()
-        if poll:
+        if poll and self._poll_group(gid) is not None:
             self._submit_poll(gid, "create", {"poll": poll})
 
     def _vote_poll(self, msg, choices):
@@ -67,16 +67,19 @@ class PollMixin:
         if self._poll_online(gid) and self._pending_choices(gid, poll_id) is None:
             self._submit_poll(gid, "vote", {"poll_id": poll_id, "choices": choices})
         # Ditunda: widget yang memicu klik ini akan diganti saat render ulang.
-        QTimer.singleShot(0, lambda: self._redraw_poll(gid, poll_id))
+        QTimer.singleShot(0, self, lambda g=gid, p=poll_id: self._redraw_poll(g, p))
 
     def _submit_poll(self, gid, action, data):
-        admin_id = self._poll_group(gid)["admin_id"]
+        info = self._poll_group(gid)
+        if not info:
+            return
+        admin_id = info["admin_id"]
         if admin_id == self.net.my_id:
             self._admin_handle_poll(gid, self.net.my_id, action, data)
             return
         req = uuid.uuid4().hex
         self._pending_polls()[req] = {"gid": gid, "poll_id": data.get("poll_id"), "choices": data.get("choices")}
-        QTimer.singleShot(POLL_ACK_TIMEOUT_MS, lambda: self._poll_timeout(req))
+        QTimer.singleShot(POLL_ACK_TIMEOUT_MS, self, lambda r=req: self._poll_timeout(r))
         self.net.send_group_poll(gid, [admin_id], action, dict(data, req=req))
 
     def _redraw_poll(self, gid, poll_id):
@@ -121,14 +124,18 @@ class PollMixin:
         info = self._poll_group(gid)
         if not info or info["admin_id"] != peer_id:
             return
-        state = (gid, self._poll_online(gid))
-        if state == getattr(self, "_poll_admin_state", None):
-            return
+        online = self._poll_online(gid)
+        state = (gid, online)
+        prev = getattr(self, "_poll_admin_state", None)
         self._poll_admin_state = state
-        for msg in self.history.messages(gid):
-            if msg.get("type") == "poll":
-                self._redraw_poll(gid, msg["poll"]["id"])
-        self._sync_polls(gid)
+        # Selalu redraw ketika status berubah ATAU saat chat baru dibuka (prev != state),
+        # dan sinkronisasi saat admin online.
+        if state != prev or online:
+            for msg in self.history.messages(gid):
+                if msg.get("type") == "poll":
+                    self._redraw_poll(gid, msg["poll"]["id"])
+            if online:
+                self._sync_polls(gid)
 
     # ---- paket masuk
     def _handle_group_poll(self, packet):
@@ -194,9 +201,8 @@ class PollMixin:
                                  force_sender_id=None if mine else poll["creator"],
                                  msg_id=f"poll-{poll['id']}", extra={"poll": poll})
             if not mine:
-                self._notify_new_message(gid, f"{name} di {self.active_groups[gid]['name']}",
+                self._notify_new_message(gid, f"{name} in {self.active_groups[gid]['name']}",
                                          f"📊 {poll['question']}")
         elif poll["rev"] > msg["poll"]["rev"]:
-            msg["poll"] = poll
-            self._save_history(gid)
+            self.history.update_message(gid, msg, {"poll": poll})
             self._redraw_poll(gid, poll["id"])

@@ -26,7 +26,7 @@ class CleanupMixin:
         self._idle_pending = set()      # peer offline yang menunggu dihapus
         self._purge_running = False
         self._purge_again = False
-        self._purge_bridge = _PurgeBridge()
+        self._purge_bridge = _PurgeBridge(self)
         self._purge_bridge.finished.connect(self._on_purge_finished, Qt.ConnectionType.QueuedConnection)
 
     def _start_cleanup_timers(self):
@@ -37,8 +37,7 @@ class CleanupMixin:
         self._idle_timer = QTimer(self)
         self._idle_timer.setInterval(IDLE_CHECK_MS)
         self._idle_timer.timeout.connect(self._flush_idle_removals)
-        self._idle_timer.start()
-        QTimer.singleShot(0, self.apply_retention)
+        QTimer.singleShot(0, self, self.apply_retention)
 
     # ------------------------------------------------------------------
     # RETENSI RIWAYAT
@@ -100,14 +99,41 @@ class CleanupMixin:
         if self.net.is_idle_new(peer_id):
             self._idle_pending.add(peer_id)
             self._flush_idle_removals()
+            timer = getattr(self, "_idle_timer", None)
+            if self._idle_pending and timer is not None and not timer.isActive():
+                timer.start()
 
     def _idle_removal_blocked(self, peer_id: str) -> bool:
-        """Ditunda selama chat-nya terbuka, atau ia tercatat di grup yang masih ada."""
-        return (peer_id == self.active_peer_id
-                or any(peer_id in info["members"] for info in self.active_groups.values()))
+        """Ditunda selama chat-nya terbuka, tercatat di grup/broadcast, ada transfer/staged, panggilan, atau Quick Reply."""
+        if peer_id == self.active_peer_id:
+            return True
+        store = getattr(self, "_group_store", None)
+        if store is not None:
+            if store.has_member(peer_id):
+                return True
+        elif any(peer_id in info["members"] for info in self.active_groups.values()):
+            return True
+        if any(r.get("target_id") == peer_id for r in getattr(self, "_file_transfers", {}).values()):
+            return True
+        if getattr(self, "_staged_images", {}).get(peer_id):
+            return True
+        if getattr(self, "_call_ui_id", None) is not None or getattr(self, "_call_window", None) is not None:
+            return True
+        peer_ip = (self.net.get_peers().get(peer_id) or {}).get("ip")
+        for b in getattr(self, "active_broadcasts", {}).values():
+            members = b.get("members") or ()
+            if peer_id in members or (peer_ip and peer_ip in members):
+                return True
+        from .. import quick_reply
+        if peer_id in getattr(quick_reply, "_open_windows", {}):
+            return True
+        return False
 
     def _flush_idle_removals(self):
         if not self._idle_pending:
+            timer = getattr(self, "_idle_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
             return
         removed = False
         for peer_id in list(self._idle_pending):
@@ -123,6 +149,19 @@ class CleanupMixin:
             elif self.net.remove_idle_peer(peer_id):
                 self.profile.forget_peer(peer_id)
                 self.unread_peers.discard(peer_id)
+                self.__dict__.get("_chat_drafts", {}).pop(peer_id, None)
+                t_in = getattr(self, "_typing_in", {}).pop(peer_id, None)
+                if t_in is not None:
+                    try:
+                        t_in.stop()
+                    except Exception:
+                        pass
+                if hasattr(self, "_clear_staged_for_target"):
+                    self._clear_staged_for_target(peer_id)
                 removed = True
+        if not self._idle_pending:
+            timer = getattr(self, "_idle_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
         if removed:
             self._refresh_peer_list()

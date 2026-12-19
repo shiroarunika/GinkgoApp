@@ -55,7 +55,7 @@ SECURITY_PRESETS = {
     },
 }
 
-UNC_MODES = [("Off", "off"), ("Ask before opening", "ask"), ("Auto open", "auto")]
+UNC_MODES = [("Off", "off"), ("Ask before opening", "ask"), ("Auto open", "always")]
 QUICK_REPLY_MODES = [
     ("Off", "off"),
     ("Always", "always"),
@@ -137,9 +137,6 @@ class _OptionCard(QFrame):
 
         self._update_style()
 
-    def isChecked(self) -> bool:
-        return self._checked
-
     def setChecked(self, checked: bool):
         checked = bool(checked)
         if checked and self._group is not None:
@@ -205,6 +202,7 @@ class SetupWizard(QWidget):
         )
 
         self._workers: set[_Worker] = set()
+        self._closing = False
         self._welcome_choice = "new"
         self._security_level = "medium"
         self._cropped_avatar: QImage | None = None
@@ -213,6 +211,8 @@ class SetupWizard(QWidget):
         self._selected_ip = ""
         self._ifaces: list[dict] = []
         self._net_checked = False
+        self._net_scan_busy = False
+        self._net_probe_busy = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -306,21 +306,35 @@ class SetupWizard(QWidget):
         self._workers.add(w)
 
         def _ok(res):
-            self._workers.discard(w)
-            w.deleteLater()
-            on_ok(res)
+            if not self._closing:
+                on_ok(res)
 
         def _err(exc):
-            self._workers.discard(w)
-            w.deleteLater()
-            if on_err:
+            if not self._closing and on_err:
                 on_err(exc)
 
         w.finished_ok.connect(_ok)
         w.finished_err.connect(_err)
+        w.finished.connect(lambda w=w: self._workers.discard(w))
+        w.finished.connect(w.deleteLater)
         w.start()
 
+    def stop_workers(self, timeout_ms: int = 4000):
+        self._closing = True
+        for w in list(self._workers):
+            try:
+                if w.isRunning():
+                    w.wait(timeout_ms)
+            except RuntimeError:
+                pass
+        self._workers.clear()
+
+    def closeEvent(self, event):
+        self.stop_workers()
+        super().closeEvent(event)
+
     def _finish_and_restart(self):
+        self.stop_workers()
         os.environ.pop("GINKGO_SETUP_MODE", None)
         restart_application()
 
@@ -378,10 +392,20 @@ class SetupWizard(QWidget):
     def _set_welcome_choice(self, choice: str):
         self._welcome_choice = choice
 
+    def _discard_staged_import(self):
+        if self._import_staged:
+            self._import_staged = False
+            self.btn_import_continue.setEnabled(False)
+            try:
+                data_transfer.discard_pending_import()
+            except Exception:
+                pass
+
     def _on_welcome_continue(self):
         if self._welcome_choice == "import":
             self._stack.setCurrentIndex(self.PAGE_IMPORT)
         else:
+            self._discard_staged_import()
             self._stack.setCurrentIndex(self.PAGE_PROFILE)
 
     # ------------------------------------------------------------------
@@ -408,9 +432,9 @@ class SetupWizard(QWidget):
         self.edit_backup_path.textChanged.connect(self._on_backup_path_changed)
         path_row.addWidget(self.edit_backup_path, stretch=1)
 
-        btn_browse = self._btn("Browse", "normal")
-        btn_browse.clicked.connect(self._browse_backup)
-        path_row.addWidget(btn_browse)
+        self.btn_browse_backup = self._btn("Browse", "normal")
+        self.btn_browse_backup.clicked.connect(self._browse_backup)
+        path_row.addWidget(self.btn_browse_backup)
         clay.addLayout(path_row)
 
         self.box_backup_pw = QWidget()
@@ -442,8 +466,13 @@ class SetupWizard(QWidget):
 
         col.addWidget(card)
 
-        nav, _, self.btn_import_continue = self._nav_bar(
-            on_back=lambda: self._stack.setCurrentIndex(self.PAGE_WELCOME),
+        def _go_back_welcome():
+            self.edit_backup_pw.clear()
+            self._discard_staged_import()
+            self._stack.setCurrentIndex(self.PAGE_WELCOME)
+
+        nav, self.btn_import_back, self.btn_import_continue = self._nav_bar(
+            on_back=_go_back_welcome,
             next_text="Continue",
             on_next=self._on_import_continue,
         )
@@ -463,11 +492,11 @@ class SetupWizard(QWidget):
 
     def _on_backup_path_changed(self, text: str):
         path = text.strip()
-        self._import_staged = False
+        self._discard_staged_import()
         self.btn_import_continue.setEnabled(False)
         self.lbl_import_status.setText("")
         is_enc = False
-        if path:
+        if path and not path.startswith("\\\\") and not path.startswith("//"):
             if path.lower().endswith(data_transfer.EXT_ENCRYPTED):
                 is_enc = True
             elif os.path.isfile(path):
@@ -481,12 +510,17 @@ class SetupWizard(QWidget):
 
     def _run_import_backup(self):
         path = self.edit_backup_path.text().strip()
-        if not path or not os.path.isfile(path):
-            self.lbl_import_status.setText("Please choose a valid .ginkgobak or .zip file.")
+        if not path or path.startswith("\\\\") or path.startswith("//") or not os.path.isfile(path):
+            self.lbl_import_status.setText("Please choose a valid local .ginkgobak or .zip file.")
             return
         password = self.edit_backup_pw.text() if self.box_backup_pw.isVisible() else ""
+        self.edit_backup_pw.clear()
         self.btn_do_import.setEnabled(False)
         self.btn_import_continue.setEnabled(False)
+        self.edit_backup_path.setEnabled(False)
+        self.btn_browse_backup.setEnabled(False)
+        if self.btn_import_back is not None:
+            self.btn_import_back.setEnabled(False)
         self.lbl_import_status.setText("Opening and preparing backup...")
 
         def _job():
@@ -495,8 +529,15 @@ class SetupWizard(QWidget):
                 arc.stage()
                 return info
 
-        def _ok(info):
+        def _restore_inputs():
             self.btn_do_import.setEnabled(True)
+            self.edit_backup_path.setEnabled(True)
+            self.btn_browse_backup.setEnabled(True)
+            if self.btn_import_back is not None:
+                self.btn_import_back.setEnabled(True)
+
+        def _ok(info):
+            _restore_inputs()
             self._import_staged = True
             self.btn_import_continue.setEnabled(True)
             parts = [f"{info.get('files', 0)} file(s)"]
@@ -513,7 +554,7 @@ class SetupWizard(QWidget):
             )
 
         def _err(exc):
-            self.btn_do_import.setEnabled(True)
+            _restore_inputs()
             self._import_staged = False
             self.btn_import_continue.setEnabled(False)
             self.lbl_import_status.setStyleSheet(f"color: {theme.status.failed}; background: transparent;")
@@ -528,7 +569,7 @@ class SetupWizard(QWidget):
         self.btn_do_import.setEnabled(False)
         self.lbl_import_status.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
         self.lbl_import_status.setText("Applying backup and restarting Ginkgo...")
-        QTimer.singleShot(600, self._finish_and_restart)
+        QTimer.singleShot(600, self, self._finish_and_restart)
 
     # ------------------------------------------------------------------
     # Page 2: Setup New User — Profile & Username
@@ -609,8 +650,10 @@ class SetupWizard(QWidget):
         )
         if not path:
             return
-        img = QImage(path)
-        if img.isNull():
+        from ui.chat.crop_dialog import load_image_for_crop
+        try:
+            img = load_image_for_crop(path)
+        except Exception:
             QMessageBox.warning(self, "Invalid image", "The selected file could not be opened as an image.")
             return
         cropped = CropDialog(self.window(), img, title="Set Profile Photo").exec()
@@ -757,6 +800,10 @@ class SetupWizard(QWidget):
             self._scan_interfaces_and_probe()
 
     def _scan_interfaces_and_probe(self):
+        if self._net_scan_busy or self._net_probe_busy:
+            return
+        self._net_scan_busy = True
+        self.btn_recheck_net.setEnabled(False)
         self.lbl_ip_list.setText("Scanning network adapters...")
         self.lbl_net_badge.setText("Checking network...")
         self.lbl_net_detail.setText("Sending initial UDP broadcast and checking firewall rules...")
@@ -766,6 +813,7 @@ class SetupWizard(QWidget):
             return list_local_ipv4_interfaces(check_static=True)
 
         def _ok(ifaces):
+            self._net_scan_busy = False
             self._ifaces = ifaces or []
             self.combo_setup_ip.blockSignals(True)
             self.combo_setup_ip.clear()
@@ -793,12 +841,27 @@ class SetupWizard(QWidget):
             self.lbl_ip_list.setText("\n".join(lines) if lines else "No active IPv4 adapters detected.")
             self._run_network_probe()
 
-        self._run_bg(_scan, _ok, lambda e: self.lbl_ip_list.setText(f"Scan failed: {e}"))
+        def _scan_err(e):
+            self._net_scan_busy = False
+            self.btn_recheck_net.setEnabled(True)
+            self.lbl_ip_list.setText(f"Scan failed: {e}")
+            self.lbl_net_badge.setStyleSheet(f"color: {theme.status.failed}; background: transparent;")
+            self.lbl_net_badge.setText("Scan failed")
+            self.lbl_net_detail.setText(str(e))
+
+        self._run_bg(_scan, _ok, _scan_err)
 
     def _on_setup_ip_changed(self, _index: int):
-        self._selected_ip = self.combo_setup_ip.currentData() or ""
+        new_ip = self.combo_setup_ip.currentData() or ""
+        if new_ip != self._selected_ip:
+            self._selected_ip = new_ip
+            if getattr(self, "_net_checked", False):
+                self._run_network_probe()
 
     def _run_network_probe(self):
+        if self._net_probe_busy:
+            return
+        self._net_probe_busy = True
         self.btn_recheck_net.setEnabled(False)
         self.lbl_net_badge.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
         self.lbl_net_badge.setText("Checking network...")
@@ -806,11 +869,15 @@ class SetupWizard(QWidget):
         self.box_fw_blocked.hide()
         ip = self._selected_ip
         port = int(configreader.discovery_portu1)
+        allow_bcast = getattr(self, "_security_level", "medium") != "high"
+        if not allow_bcast:
+            self.lbl_net_detail.setText("Inspecting Windows Firewall (UDP broadcast skipped for High security)...")
 
         def _probe():
-            return firewall.probe_network_broadcast(ip, port)
+            return firewall.probe_network_broadcast(ip, port, send_broadcast=allow_bcast)
 
         def _ok(res):
+            self._net_probe_busy = False
             self.btn_recheck_net.setEnabled(True)
             if res["accepted"] and not res["blocked"]:
                 self.lbl_net_badge.setStyleSheet(f"color: {theme.status.delivered}; background: transparent;")
@@ -830,6 +897,7 @@ class SetupWizard(QWidget):
             self.lbl_net_detail.setText("\n".join(d for d in details if d))
 
         def _err(exc):
+            self._net_probe_busy = False
             self.btn_recheck_net.setEnabled(True)
             self.lbl_net_badge.setStyleSheet(f"color: {theme.status.failed}; background: transparent;")
             self.lbl_net_badge.setText("Check failed")
@@ -846,7 +914,7 @@ class SetupWizard(QWidget):
             )
             return
         self.lbl_net_detail.setText("Firewall fix requested. Re-checking in a moment...")
-        QTimer.singleShot(1800, self._run_network_probe)
+        QTimer.singleShot(1800, self, self._run_network_probe)
 
     # ------------------------------------------------------------------
     # Page 5: Personalisasi (Theme, UNC, Quick Reply, Notification)
@@ -1050,48 +1118,17 @@ class SetupWizard(QWidget):
         self._stack.setCurrentIndex(self.PAGE_FINISH)
 
     def _apply_security_preset(self, level: str):
-        cfg = configreader.config
-        if not cfg.has_section("security"):
-            cfg.add_section("security")
-        if not cfg.has_section("transfer"):
-            cfg.add_section("transfer")
-
-        if level == "low":
-            configreader.set_ignore_key_change(True)
-            cfg.set("security", "require_signed_discovery", "false")
-            cfg.set("transfer", "auto_accept_safe_files", "true")
-            configreader.set_allow_ip_roaming(True)
-            configreader.set_udp_broadcast_enabled(True)
-            configreader.set_allow_broadcast_discovery(True)
-            configreader.set_forward_secrecy_enabled(False)
-        elif level == "high":
-            configreader.set_ignore_key_change(False)
-            cfg.set("security", "require_signed_discovery", "true")
-            cfg.set("transfer", "auto_accept_safe_files", "false")
-            configreader.set_allow_ip_roaming(False)
-            configreader.set_udp_broadcast_enabled(False)
-            configreader.set_allow_broadcast_discovery(False)
-            configreader.set_forward_secrecy_enabled(True)
-        else:  # medium
-            configreader.set_ignore_key_change(False)
-            cfg.set("security", "require_signed_discovery", "true")
-            cfg.set("transfer", "auto_accept_safe_files", "true")
-            configreader.set_allow_ip_roaming(True)
-            configreader.set_udp_broadcast_enabled(True)
-            configreader.set_allow_broadcast_discovery(True)
-            configreader.set_forward_secrecy_enabled(False)
-        configreader.save_config()
+        apply_setup_config(security_level=level)
 
     def _commit_and_restart(self):
         self.btn_finish.setEnabled(False)
         try:
-            # 0. Ensure all data directories exist in the proper order first
+            # 0. Ensure any previously staged import is discarded and data dirs exist
+            self._discard_staged_import()
             userdata.ensure_dirs()
 
-            # 1. Profile & Username
-            uname = self.edit_username.text().strip()
-            if uname:
-                configreader.set_username(uname)
+            # 1. Save cropped avatar file first (before touching config.conf)
+            pp_path = None
             if self._cropped_avatar is not None and not self._cropped_avatar.isNull():
                 os.makedirs(userdata.MY_PROFILE_DIR, exist_ok=True)
                 pp_path = os.path.join(userdata.MY_PROFILE_DIR, "my_profile.png")
@@ -1099,31 +1136,102 @@ class SetupWizard(QWidget):
                 if not self._cropped_avatar.save(tmp_path, "PNG"):
                     raise OSError(f"Could not save profile photo to {pp_path}")
                 userdata.replace_file(tmp_path, pp_path)
-                if not configreader.config.has_section("rootacc"):
-                    configreader.config.add_section("rootacc")
-                configreader.config.set("rootacc", "pp_path", pp_path)
-                configreader.my_pp_path = pp_path
-                configreader.save_config()
 
-            # 2. Security preset
-            self._apply_security_preset(self._security_level)
+            # 2. Apply all setup configuration in a single atomic config.conf write
+            apply_setup_config(
+                username=self.edit_username.text().strip(),
+                pp_path=pp_path,
+                security_level=self._security_level,
+                preferred_ip=self._selected_ip,
+                theme_name="white" if self.rb_theme_white.isChecked() else "dark",
+                unc_mode=self.combo_unc_mode.currentData() or "ask",
+                unc_advanced=self.sw_unc_adv.isChecked(),
+                quick_reply_mode=self.combo_qr_mode.currentData() or "off",
+                notif_enabled=self.sw_notif_enabled.isChecked(),
+                notif_sound_enabled=self.sw_notif_sound.isChecked(),
+            )
 
-            # 3. Primary IP
-            configreader.set_preferred_ip(self._selected_ip)
-
-            # 4. Personalization
-            configreader.set_theme("white" if self.rb_theme_white.isChecked() else "dark")
-            configreader.set_unc_paste_mode(self.combo_unc_mode.currentData() or "ask")
-            configreader.set_unc_advanced_detection(self.sw_unc_adv.isChecked())
-            configreader.set_quick_reply_mode(self.combo_qr_mode.currentData() or "off")
-            configreader.set_notification_enabled(self.sw_notif_enabled.isChecked())
-            configreader.set_notification_sound_enabled(self.sw_notif_sound.isChecked())
-
-            # 5. Create secrets.dat now that setup is complete
+            # 3. Create secrets.dat now that setup is complete
             configreader.ensure_identity_secrets()
         except Exception as exc:
             self.btn_finish.setEnabled(True)
             QMessageBox.critical(self, "Setup Failed", f"Could not save setup settings:\n{exc}")
             return
 
-        QTimer.singleShot(250, self._finish_and_restart)
+        QTimer.singleShot(250, self, self._finish_and_restart)
+
+
+def apply_setup_config(
+    *,
+    username: str | None = None,
+    pp_path: str | None = None,
+    security_level: str | None = None,
+    preferred_ip: str | None = None,
+    theme_name: str | None = None,
+    unc_mode: str | None = None,
+    unc_advanced: bool | None = None,
+    quick_reply_mode: str | None = None,
+    notif_enabled: bool | None = None,
+    notif_sound_enabled: bool | None = None,
+):
+    """Terapkan seluruh pengaturan setup wizard di bawah _config_lock lalu simpan config.conf SEKALI."""
+    cfg = configreader.config
+
+    def _set(section: str, key: str, value: str):
+        if not cfg.has_section(section):
+            cfg.add_section(section)
+        cfg.set(section, key, value)
+
+    with configreader._config_lock:
+        if username:
+            _set("rootacc", "username", username)
+        if pp_path:
+            _set("rootacc", "pp_path", pp_path)
+        if security_level is not None:
+            if security_level == "low":
+                sec_vals = (True, False, True, True, True, True, False)
+            elif security_level == "high":
+                sec_vals = (False, True, False, False, False, False, True)
+            else:  # medium
+                sec_vals = (False, True, True, True, True, True, False)
+            ignore_kc, req_sig, auto_safe, ip_roam, udp_bcast, allow_bcast, fs = sec_vals
+            _set("security", "ignore_key_change", "true" if ignore_kc else "false")
+            _set("security", "require_signed_discovery", "true" if req_sig else "false")
+            _set("transfer", "auto_accept_safe_files", "true" if auto_safe else "false")
+            _set("security", "allow_ip_roaming", "true" if ip_roam else "false")
+            _set("network", "udp_broadcast_enabled", "true" if udp_bcast else "false")
+            _set("security", "allow_broadcast_discovery", "true" if allow_bcast else "false")
+            _set("security", "forward_secrecy", "true" if fs else "false")
+        if preferred_ip is not None:
+            _set("network", "preferred_ip", (preferred_ip or "").strip())
+        if theme_name is not None:
+            theme_val = "white" if theme_name.strip().lower() == "white" else "dark"
+            _set("theme", "current_theme", theme_val)
+        if unc_mode is not None:
+            _set("paste", "unc_mode", unc_mode)
+        if unc_advanced is not None:
+            _set("paste", "unc_advanced", "true" if unc_advanced else "false")
+        if quick_reply_mode is not None:
+            _set("quick_reply", "mode", quick_reply_mode)
+        if notif_enabled is not None:
+            _set("notification", "windows_notification_enabled", "true" if notif_enabled else "false")
+        if notif_sound_enabled is not None:
+            _set("notification", "sound_enabled", "true" if notif_sound_enabled else "false")
+
+    configreader.save_config()
+
+    # Sinkronkan global modul setelah penulisan sukses
+    if username:
+        configreader.username = username
+    if pp_path:
+        configreader.my_pp_path = pp_path
+    if theme_name is not None:
+        configreader.current_theme = "white" if theme_name.strip().lower() == "white" else "dark"
+    if unc_mode is not None:
+        configreader.unc_paste_mode = unc_mode
+    if unc_advanced is not None:
+        configreader.unc_advanced_detection = bool(unc_advanced)
+    if quick_reply_mode is not None:
+        configreader.quick_reply_mode = quick_reply_mode
+    if notif_enabled is not None:
+        configreader.notification_enabled = bool(notif_enabled)

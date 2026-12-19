@@ -23,6 +23,7 @@ class ProfilePhotoManager:
         self._send_file_to_ip = send_file_to_ip_fn
         self._pp_last_request = {}
         self._pp_checked = set()
+        self._pp_retried_missing = set()
         self._pp_served = {}
         self._pp_lock = threading.Lock()
         self._pp_pool = ThreadPoolExecutor(max_workers=PP_SERVE_WORKERS, thread_name_prefix="pp-serve")
@@ -66,13 +67,24 @@ class ProfilePhotoManager:
     def request_pp_if_stale(self, peer_id: str):
         now = time.monotonic()
         with self._pp_lock:
-            if peer_id in self._pp_checked and find_peer_photo(peer_id):
-                return
             if now - self._pp_last_request.get(peer_id, -PP_REQUEST_COOLDOWN) < PP_REQUEST_COOLDOWN:
                 return
             self._pp_checked.add(peer_id)
             self._pp_last_request[peer_id] = now
         self.request_pp(peer_id)
+
+    def retry_missing_pp_once(self, peer_id: str) -> bool:
+        """Minta ulang foto profil peer maksimal 1x jika file fotonya belum ada di disk.
+        Jika sudah pernah dicoba ulang (atau sudah ada), langsung diabaikan."""
+        if not peer_id or find_peer_photo(peer_id):
+            return False
+        with self._pp_lock:
+            if peer_id in self._pp_retried_missing:
+                return False
+            self._pp_retried_missing.add(peer_id)
+            self._pp_last_request[peer_id] = time.monotonic()
+        self.request_pp(peer_id)
+        return True
 
     def broadcast_pp_update(self):
         path = configreader.my_pp_path
@@ -89,6 +101,7 @@ class ProfilePhotoManager:
     def forget_peer(self, peer_id: str):
         with self._pp_lock:
             self._pp_checked.discard(peer_id)
+            self._pp_retried_missing.discard(peer_id)
             self._pp_last_request.pop(peer_id, None)
             self._pp_served.pop(peer_id, None)
         remove_stale_profile_files(peer_id, keep_path="")

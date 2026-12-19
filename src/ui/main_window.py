@@ -4,19 +4,16 @@ import sys
 from PySide6.QtWidgets import (
     QApplication, QFrame, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QStackedWidget,
-    QGraphicsScene, QGraphicsPixmapItem, QGraphicsBlurEffect, QMessageBox,
     QMenu, QSystemTrayIcon,
 )
-from PySide6.QtCore import Qt, QEvent, QRectF, QSize
-from PySide6.QtGui import QCursor, QPixmap, QIcon, QImage, QPainter, QPainterPath, QColor, QPen, QAction
+from PySide6.QtCore import Qt, QEvent, QSize
+from PySide6.QtGui import QCursor, QPixmap, QIcon, QAction
 
 from config import reader as configreader
 from utils import icons as icons
 from utils import notif_helper as notif_helper
-from core import single_instance as single_instance
-from data import userdata as userdata
 from core import window_state as window_state
-from appearance import theme, qfont, load_app_fonts, resource_path
+from appearance import theme, qfont, resource_path
 from ui.pages.lan_chat import LanChatUI
 from ui.pages.settings import SettingUI
 from ui.pages.theme import ThemeUI
@@ -30,27 +27,58 @@ NAV_BTN_SIZE = 42
 NAV_ICON_SIZE = 20
 RESIZE_MARGIN = 5
 
+if sys.platform == "win32":
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
 
-class SideMenu:
-    """Helper blur yang masih dipakai oleh blocked_overlay.py."""
+    class _WIN32_MSG(_ctypes.Structure):
+        _fields_ = [
+            ("hWnd", _wintypes.HWND),
+            ("message", _wintypes.UINT),
+            ("wParam", _wintypes.WPARAM),
+            ("lParam", _wintypes.LPARAM),
+            ("time", _wintypes.DWORD),
+            ("pt", _wintypes.POINT),
+        ]
 
-    @staticmethod
-    def _blur_pixmap(pixmap: QPixmap, radius: float) -> QImage:
-        scene = QGraphicsScene()
-        item = QGraphicsPixmapItem(pixmap)
-        effect = QGraphicsBlurEffect()
-        effect.setBlurRadius(radius)
-        effect.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
-        item.setGraphicsEffect(effect)
-        scene.addItem(item)
+    class _WIN32_NCCALCSIZE_PARAMS(_ctypes.Structure):
+        _fields_ = [("rgrc", _wintypes.RECT * 3), ("lppos", _ctypes.c_void_p)]
 
-        img = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        img.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(img)
-        rect = QRectF(img.rect())
-        scene.render(painter, rect, rect)
-        painter.end()
-        return img
+    _WIN32_APIS = None
+
+    def _get_win32_apis():
+        global _WIN32_APIS
+        if _WIN32_APIS is None:
+            user32 = _ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetWindowLongW.argtypes = [_wintypes.HWND, _ctypes.c_int]
+            user32.GetWindowLongW.restype = _wintypes.LONG
+            user32.SetWindowLongW.argtypes = [_wintypes.HWND, _ctypes.c_int, _wintypes.LONG]
+            user32.SetWindowLongW.restype = _wintypes.LONG
+            user32.SetWindowPos.argtypes = [
+                _wintypes.HWND, _wintypes.HWND,
+                _ctypes.c_int, _ctypes.c_int, _ctypes.c_int, _ctypes.c_int,
+                _wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = _wintypes.BOOL
+            user32.IsZoomed.argtypes = [_wintypes.HWND]
+            user32.IsZoomed.restype = _wintypes.BOOL
+            user32.GetWindowRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
+            user32.GetWindowRect.restype = _wintypes.BOOL
+            user32.GetSystemMetrics.argtypes = [_ctypes.c_int]
+            user32.GetSystemMetrics.restype = _ctypes.c_int
+
+            dwmapi = None
+            try:
+                dwmapi = _ctypes.WinDLL("dwmapi", use_last_error=True)
+                dwmapi.DwmSetWindowAttribute.argtypes = [
+                    _wintypes.HWND, _wintypes.DWORD, _ctypes.c_void_p, _wintypes.DWORD,
+                ]
+                dwmapi.DwmSetWindowAttribute.restype = _ctypes.c_long
+            except Exception:
+                dwmapi = None
+
+            _WIN32_APIS = (user32, dwmapi)
+        return _WIN32_APIS
 
 
 class _TitleBar(QFrame):
@@ -139,7 +167,7 @@ class _TitleBar(QFrame):
 
         self.btn_min.clicked.connect(self._win.showMinimized)
         self.btn_max.clicked.connect(self._toggle_max)
-        self.btn_close.clicked.connect(self._win.close)
+        self.btn_close.clicked.connect(self._win.request_user_close)
 
     def _toggle_max(self):
         if self._win.isMaximized():
@@ -190,7 +218,7 @@ class NavRail(QFrame):
     def __init__(self, on_select_page, parent=None):
         super().__init__(parent)
         self._on_select = on_select_page
-        self._buttons: dict[str, QPushButton] = {}
+        self._buttons: dict[str, tuple] = {}
         self.setObjectName("navRail")
         self.setFixedWidth(NAV_RAIL_WIDTH)
         self.setStyleSheet(
@@ -205,7 +233,7 @@ class NavRail(QFrame):
 
         top_items = [
             ("lan_chat", "chat", "💬", "Lan Chat"),
-            ("discovery", "security", "🔗", "Discovery"),
+            ("discovery", "link", "🔗", "Discovery"),
             ("theme", "theme", "🎨", "Theme"),
         ]
         for key, icon_name, fallback, tip in top_items:
@@ -268,7 +296,6 @@ class MainWindow(QMainWindow):
         self._shutdown_done = False
         self._tray = None
         self._tray_hint_shown = False
-        self.side_menu = None
         self.title_bar = None
         self.nav_rail = None
         self._win32_frame_installed = False
@@ -334,7 +361,10 @@ class MainWindow(QMainWindow):
         self.theme_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
         self.discovery_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
 
-        QApplication.instance().installEventFilter(self)
+        # Di Windows, WM_NCHITTEST sudah menangani resize tepi secara native sehingga tidak perlu
+        # mencegat 100% event QApplication lewat Python eventFilter.
+        if sys.platform != "win32":
+            QApplication.instance().installEventFilter(self)
         QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
 
         # --- System tray: tombol silang menyembunyikan jendela, aplikasi tetap berjalan ---
@@ -373,6 +403,7 @@ class MainWindow(QMainWindow):
     def _on_select_page(self, page_key: str):
         if page_key == "lan_chat":
             self.stack.setCurrentWidget(self.chat_app)
+            self._mark_active_chat_seen()
         elif page_key == "theme":
             self.stack.setCurrentWidget(self.theme_app)
         elif page_key == "discovery":
@@ -382,10 +413,31 @@ class MainWindow(QMainWindow):
         if self.nav_rail is not None:
             self.nav_rail.set_active(page_key)
 
+    def _mark_active_chat_seen(self):
+        """Hapus tanda belum dibaca chat yang sedang terbuka dan hentikan kedip taskbar bila sudah terbaca."""
+        chat = getattr(self, "chat_app", None)
+        if chat is None:
+            return
+        stack = getattr(self, "stack", None)
+        if stack is not None and stack.currentWidget() is not chat:
+            return
+        unread = getattr(chat, "unread_peers", None)
+        if unread is None:
+            return
+        active = getattr(chat, "active_peer_id", None)
+        if active and active in unread:
+            unread.discard(active)
+            if hasattr(chat, "_refresh_peer_list"):
+                chat._refresh_peer_list()
+        if not unread:
+            notif_helper.flash_taskbar(self, stop=True)
+
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event):
         """Tangani resize tepi jendela frameless saat mouse di pinggir jendela."""
         if not self._setup_mode and not self.isMaximized() and self.isVisible():
+            if not (obj is self or (isinstance(obj, QWidget) and obj.window() is self)):
+                return super().eventFilter(obj, event)
             etype = event.type()
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 pos = self.mapFromGlobal(event.globalPosition().toPoint())
@@ -400,8 +452,11 @@ class MainWindow(QMainWindow):
     def _on_security_peer_changed(self, peer_id: str):
         """Halaman Security mengubah status peer (blokir / buka blokir / percayai kunci atau IP):
         segarkan daftar kontak dan header chat yang sedang terbuka."""
-        self.chat_app._refresh_peer_list(immediate=True)
-        self.chat_app._update_private_header_status(peer_id)
+        if hasattr(self.chat_app, "on_peer_security_changed"):
+            self.chat_app.on_peer_security_changed(peer_id)
+        else:
+            self.chat_app._refresh_peer_list(immediate=True)
+            self.chat_app._update_private_header_status(peer_id)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -418,6 +473,7 @@ class MainWindow(QMainWindow):
         net = getattr(self.chat_app, "net", None)
         if net is not None:
             net.on_app_focused()
+        self._mark_active_chat_seen()
 
     # ------------------------------------------------------------------
     # System tray
@@ -454,18 +510,13 @@ class MainWindow(QMainWindow):
         """Tombol silang -> sembunyi ke tray. Bisa dimatikan lewat config.conf: [app] close_to_tray = false."""
         if self._tray is None or not self._tray.isVisible():
             return False
-        try:
-            return configreader.config.getboolean("app", "close_to_tray", fallback=True)
-        except Exception:
-            return True
+        return configreader.get_close_to_tray()
 
     def _hide_to_tray(self):
         window_state.save(self, self.chat_app.sidebar_width())
         net = getattr(getattr(self, "chat_app", None), "net", None)
         if net is not None:
             net.set_presence_paused(True)
-        if getattr(self, "side_menu", None) is not None:
-            self.side_menu.hide()
         self.hide()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
@@ -496,14 +547,19 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.chat_app)
         if getattr(self, "nav_rail", None) is not None:
             self.nav_rail.set_active("lan_chat")
-        if getattr(self, "side_menu", None) is not None:
-            self.side_menu.hide()
         notif_helper.bring_to_front(self)
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger,
                       QSystemTrayIcon.ActivationReason.DoubleClick):
             self._show_from_tray()
+
+    def request_user_close(self):
+        """Dipicu tombol silang (✕) di custom title bar: hormati close_to_tray seperti Alt+F4."""
+        if not self._setup_mode and self._close_to_tray_enabled():
+            self._hide_to_tray()
+            return
+        self.close()
 
     def _quit_app(self):
         """Keluar sungguhan (menu tray -> Quit)."""
@@ -534,21 +590,94 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
-        from ui.chat import quick_reply
-        quick_reply.close_all_quick_replies()
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        setup_wizard = getattr(self, "setup_wizard", None)
+        if setup_wizard is not None and hasattr(setup_wizard, "stop_workers"):
+            try:
+                setup_wizard.stop_workers()
+            except Exception:
+                pass
+        try:
+            from ui.chat import quick_reply
+            quick_reply.close_all_quick_replies()
+        except Exception:
+            pass
+        try:
+            from ui import sound_player
+            sound_player.stop_all()
+        except Exception:
+            pass
         if self._tray is not None:
-            self._tray.hide()          # ikon tidak tertinggal di tray sesudah proses berakhir
+            try:
+                self._tray.hide()          # ikon tidak tertinggal di tray sesudah proses berakhir
+            except Exception:
+                pass
         chat_app = getattr(self, "chat_app", None)
         if chat_app is not None:
-            window_state.save(self, chat_app.sidebar_width())
-            if hasattr(chat_app, "net"):
-                chat_app.net.stop()
-            if hasattr(chat_app, "history"):
-                chat_app._purge_group_history()
-                chat_app.history.stop()    # tulis histori yang masih tertunda di penulis latar
+            try:
+                window_state.save(self, chat_app.sidebar_width())
+            except Exception:
+                pass
+            if hasattr(chat_app, "shutdown"):
+                try:
+                    chat_app.shutdown()
+                except Exception:
+                    pass
+            else:
+                # Fallback hanya untuk stub tes minimal tanpa method shutdown()
+                if hasattr(chat_app, "_call_stop_ringtone"):
+                    try:
+                        chat_app._call_stop_ringtone()
+                    except Exception:
+                        pass
+                call_audio = getattr(chat_app, "_call_audio", None)
+                if call_audio is not None:
+                    try:
+                        call_audio.stop()
+                    except Exception:
+                        pass
+                    chat_app._call_audio = None
+                voice_rec = getattr(chat_app, "_voice_recorder", None)
+                if voice_rec is not None:
+                    try:
+                        voice_rec.cancel()
+                    except Exception:
+                        pass
+                if hasattr(chat_app, "_clear_all_staged"):
+                    try:
+                        chat_app._clear_all_staged()
+                    except Exception:
+                        pass
+                if hasattr(chat_app, "_save_fixed_groups"):
+                    try:
+                        chat_app._save_fixed_groups()
+                    except Exception:
+                        pass
+                if hasattr(chat_app, "net"):
+                    try:
+                        chat_app.net.stop()
+                    except Exception:
+                        pass
+                if hasattr(chat_app, "history"):
+                    try:
+                        chat_app._purge_group_history()
+                    except Exception:
+                        pass
+                    try:
+                        chat_app.history.stop()
+                    except Exception:
+                        pass
         settings_app = getattr(self, "settings_app", None)
-        if settings_app is not None and hasattr(settings_app, "_running"):
-            settings_app._running = False
+        if settings_app is not None and hasattr(settings_app, "stop_background_jobs"):
+            try:
+                settings_app.stop_background_jobs()
+            except Exception:
+                pass
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -564,11 +693,10 @@ class MainWindow(QMainWindow):
         if sys.platform != "win32" or getattr(self, "_setup_mode", False) or self._win32_frame_installed:
             return
         try:
-            import ctypes
             hwnd = int(self.winId())
             if not hwnd:
                 return
-            user32 = ctypes.windll.user32
+            user32, _ = _get_win32_apis()
             GWL_STYLE = -16
             WS_THICKFRAME = 0x00040000
             WS_CAPTION = 0x00C00000
@@ -597,41 +725,26 @@ class MainWindow(QMainWindow):
         tetapi animasi minimize/maximize, Aero Snap, dan resize tepi tetap 100% native."""
         if sys.platform == "win32" and not getattr(self, "_setup_mode", False):
             try:
-                import ctypes
-                from ctypes import wintypes
-
-                class _MSG(ctypes.Structure):
-                    _fields_ = [
-                        ("hWnd", wintypes.HWND),
-                        ("message", wintypes.UINT),
-                        ("wParam", wintypes.WPARAM),
-                        ("lParam", wintypes.LPARAM),
-                        ("time", wintypes.DWORD),
-                        ("pt", wintypes.POINT),
-                    ]
-
-                class _NCCALCSIZE_PARAMS(ctypes.Structure):
-                    _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
-
-                msg = _MSG.from_address(int(message))
+                user32, _ = _get_win32_apis()
+                msg = _WIN32_MSG.from_address(int(message))
                 if msg.message == 0x0083 and msg.wParam:  # WM_NCCALCSIZE
-                    user32 = ctypes.windll.user32
                     if user32.IsZoomed(msg.hWnd):
                         # Saat maximized, Windows melebihkan frame resize keluar layar: potong agar pas
-                        pad = user32.GetSystemMetrics(32) + user32.GetSystemMetrics(92)  # SM_CXSIZEFRAME + SM_CXPADDEDBORDER
-                        params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
-                        params.rgrc[0].left += pad
-                        params.rgrc[0].top += pad
-                        params.rgrc[0].right -= pad
-                        params.rgrc[0].bottom -= pad
+                        border_pad = user32.GetSystemMetrics(92)  # SM_CXPADDEDBORDER
+                        pad_x = user32.GetSystemMetrics(32) + border_pad  # SM_CXSIZEFRAME
+                        pad_y = user32.GetSystemMetrics(33) + border_pad  # SM_CYSIZEFRAME
+                        params = _WIN32_NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                        params.rgrc[0].left += pad_x
+                        params.rgrc[0].top += pad_y
+                        params.rgrc[0].right -= pad_x
+                        params.rgrc[0].bottom -= pad_y
                     return True, 0
 
                 if msg.message == 0x0084:  # WM_NCHITTEST
-                    user32 = ctypes.windll.user32
-                    rect = wintypes.RECT()
-                    user32.GetWindowRect(msg.hWnd, ctypes.byref(rect))
-                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    rect = _wintypes.RECT()
+                    user32.GetWindowRect(msg.hWnd, _ctypes.byref(rect))
+                    x = _ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = _ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
                     if not user32.IsZoomed(msg.hWnd):
                         b = int(RESIZE_MARGIN * self.devicePixelRatioF()) + 1
                         left = x < rect.left + b
@@ -669,16 +782,18 @@ class MainWindow(QMainWindow):
         if sys.platform != "win32" or getattr(self, "_setup_mode", False):
             return
         try:
-            import ctypes
             hwnd = int(self.winId())
             if not hwnd:
+                return
+            _, dwmapi = _get_win32_apis()
+            if dwmapi is None:
                 return
             DWMWA_WINDOW_CORNER_PREFERENCE = 33
             DWMWCP_DONOTROUND = 1
             DWMWCP_ROUND = 2
-            pref = ctypes.c_int(DWMWCP_DONOTROUND if self.isMaximized() else DWMWCP_ROUND)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            pref = _ctypes.c_int(DWMWCP_DONOTROUND if self.isMaximized() else DWMWCP_ROUND)
+            dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, _ctypes.byref(pref), _ctypes.sizeof(pref)
             )
         except Exception:
             pass
@@ -695,30 +810,3 @@ class MainWindow(QMainWindow):
             net = getattr(getattr(self, "chat_app", None), "net", None)
             if net is not None:
                 net.set_presence_paused(self.isMinimized())
-
-def main():
-    app = QApplication(sys.argv)
-    if not single_instance.acquire():
-        QMessageBox.information(None, "Ginkgo App",
-                                "Ginkgo App is already running. Look for it in the taskbar or the system tray.")
-        return
-    load_app_fonts(app)
-
-    window = MainWindow()
-    window.show()
-
-    notices = userdata.pop_notices()
-    if notices:
-        box = QMessageBox(window)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Ginkgo App - Local Data")
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText("\n\n".join(notices))
-        box.setInformativeText(f"Data folder: {userdata.DATA_DIR}")
-        box.exec()
-
-    sys.exit(app.exec())
-
-
-if __name__ == "__main__":
-    main()

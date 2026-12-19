@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -22,6 +24,7 @@ from ui.components.checkbox_style import checkbox_stylesheet
 from utils import icons as icons
 
 from .crop_dialog import MAX_NAME_LEN, _OverlayDialog
+from .helpers import round_pixmap as _helpers_round_pixmap
 
 AVATAR_SIZE = 36
 
@@ -69,20 +72,7 @@ def _circular_placeholder(name: str, size: int = AVATAR_SIZE) -> QPixmap:
 
 
 def _round_pixmap(pm: QPixmap, size: int = AVATAR_SIZE) -> QPixmap:
-    if pm.isNull():
-        return pm
-    scaled = pm.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                       Qt.TransformationMode.SmoothTransformation)
-    out = QPixmap(size, size)
-    out.fill(Qt.GlobalColor.transparent)
-    p = QPainter(out)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    path = QPainterPath()
-    path.addEllipse(0, 0, size, size)
-    p.setClipPath(path)
-    p.drawPixmap(0, 0, scaled)
-    p.end()
-    return out
+    return _helpers_round_pixmap(pm, size)
 
 
 class _MemberRow(QFrame):
@@ -280,6 +270,7 @@ class CreateGroupDialog(_MemberDialog):
         self._name_input.setFixedHeight(34)
         self._name_input.setStyleSheet(self._pill_input_style())
         self._name_input.textChanged.connect(self._clear_error)
+        self._name_input.returnPressed.connect(lambda: self._finish(True))
         right_lay.addWidget(self._name_input)
 
         right_lay.addWidget(self._label("Group type", size=12, subtle=False, bold=True))
@@ -325,13 +316,15 @@ class CreateGroupDialog(_MemberDialog):
         self._max_size_input.setPlaceholderText("MB")
         self._max_size_input.setFixedHeight(34)
         self._max_size_input.setStyleSheet(self._rect_input_style())
+        self._max_size_input.textChanged.connect(self._clear_error)
+        self._max_size_input.returnPressed.connect(lambda: self._finish(True))
         right_lay.addWidget(self._max_size_input)
 
         right_lay.addWidget(self._label("*blank is no file size limit", size=11, subtle=True))
 
         self._error_lbl = self._label("", size=11, subtle=False)
         self._error_lbl.setStyleSheet(
-            f"background: transparent; color: {theme.dialog.text}; font-size: 11px; font-weight: 600;"
+            f"background: transparent; color: {theme.status.failed}; font-size: 11px; font-weight: 600;"
         )
         self._error_lbl.hide()
         right_lay.addWidget(self._error_lbl)
@@ -387,21 +380,24 @@ class CreateGroupDialog(_MemberDialog):
         if not self._name_input.text().strip():
             self._error_lbl.setText("Please enter a group name.")
             self._error_lbl.show()
+            self._center_card()
             self._name_input.setFocus()
             return False
         if not self._selected_member_ids():
             self._error_lbl.setText("Please select at least 1 member.")
             self._error_lbl.show()
+            self._center_card()
             return False
         raw_limit = self._max_size_input.text().strip()
         if raw_limit:
             try:
                 val = float(raw_limit)
-                if val <= 0:
+                if not math.isfinite(val) or val <= 0:
                     raise ValueError
             except ValueError:
                 self._error_lbl.setText("Max file size limit must be a positive number.")
                 self._error_lbl.show()
+                self._center_card()
                 self._max_size_input.setFocus()
                 return False
         return True
@@ -439,6 +435,9 @@ class CreateBroadcastDialog(_MemberDialog):
         self._layout.addWidget(self._build_members_card(peers, avatar_fn))
 
         self._error_lbl = self._label("", size=11, subtle=False)
+        self._error_lbl.setStyleSheet(
+            f"background: transparent; color: {theme.status.failed}; font-size: 11px; font-weight: 600;"
+        )
         self._error_lbl.hide()
         self._layout.addWidget(self._error_lbl)
 

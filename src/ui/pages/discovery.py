@@ -7,9 +7,9 @@ from PySide6.QtWidgets import (
 from appearance import qfont, theme
 from appearance import styles as _styles
 from networking.shared import (
-    identity_available, key_fingerprint, my_public_key_b64, parse_invite_token,
+    identity_available, my_public_key_b64, parse_invite_token,
 )
-from ui.pages.settings import _begin_section, _centered_scroll_page, _divider, _hint_label
+from ui.pages.settings_widgets import _begin_section, _centered_scroll_page, _divider, _hint_label
 from utils import icons as icons
 
 
@@ -152,9 +152,12 @@ class DiscoveryUI(QWidget):
             )
             return
         QApplication.clipboard().setText(token)
-        original = self.btn_copy_token.text()
+        original = self.btn_copy_token.property("orig_text")
+        if not original:
+            original = self.btn_copy_token.text()
+            self.btn_copy_token.setProperty("orig_text", original)
         self.btn_copy_token.setText("Copied ✓")
-        QTimer.singleShot(1500, lambda b=self.btn_copy_token, t=original: b.setText(t))
+        QTimer.singleShot(1500, self.btn_copy_token, lambda b=self.btn_copy_token, t=original: b.setText(t))
         self.lbl_invite_status.setText(
             "Token copied. Send it to your colleague; they paste it under \"Connect with a colleague's invite token\"."
         )

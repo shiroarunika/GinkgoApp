@@ -105,6 +105,7 @@ class CallWindow(QWidget):
         root.addWidget(self.lbl_name)
 
         self.lbl_status = QLabel("")
+        self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)      # bisa memuat nama peer dari jaringan
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_status.setStyleSheet(f"color: {theme.dialog.subtle}; font-size: 11pt;")
         root.addWidget(self.lbl_status)
@@ -192,7 +193,6 @@ class CallWindow(QWidget):
         column.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
         column.addWidget(label)
         row.addLayout(column)
-        button._column_widgets = (button, label)
         return button, label
 
     def _show_only(self, *buttons):
@@ -232,6 +232,8 @@ class CallWindow(QWidget):
     def _go(self, state: str, status: str):
         self._state = state
         self._finished = state == "ended"
+        if not self._finished:
+            self._auto_close.stop()
         self.lbl_status.setText(status)
         self.lbl_status.setStyleSheet(f"color: {theme.dialog.subtle}; font-size: 11pt;")
         self.lbl_warning.hide()
@@ -297,3 +299,4 @@ class CallWindow(QWidget):
                 self.hangup_clicked.emit()
         self._auto_close.stop()
         super().closeEvent(event)
+        self.deleteLater()

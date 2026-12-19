@@ -118,8 +118,12 @@ def _parse_text(text: str) -> ConfigParser:
 
 
 def _wipe_legacy_secrets():
-    """Delete the old secrets.conf and .bak (they hold secrets in plain text)."""
-    for path in (_legacy_secrets_file, _legacy_secrets_backup):
+    """Delete the old secrets.conf and .bak (both copied and original FwPyTools plaintext)."""
+    paths = [_legacy_secrets_file, _legacy_secrets_backup]
+    if _appdata and not os.environ.get('GINKGO_DATA_DIR'):
+        old_fw = os.path.join(_appdata, 'FwPyTools', 'secrets.conf')
+        paths.extend([old_fw, old_fw + '.bak'])
+    for path in paths:
         try:
             if os.path.exists(path):
                 size = os.path.getsize(path)
@@ -150,7 +154,7 @@ def _read_secrets_file():
     deadline = time.monotonic() + SECRETS_RETRY_SECONDS
     while True:
         try:
-            data, _legacy = vault.read_file(_secrets_file)
+            data, _legacy = vault.read_file(_secrets_file, allow_plaintext=False)
             return data
         except FileNotFoundError:
             return None
@@ -181,7 +185,8 @@ def _load_secrets() -> ConfigParser:
     except SecretsUnavailableError:
         raise
     except Exception as e:
-        moved = userdata.quarantine_corrupt(_secrets_file, f'{type(e).__name__}: {e}')
+        # Never log str(e) for configparser errors: it can include raw private key lines.
+        moved = userdata.quarantine_corrupt(_secrets_file, type(e).__name__)
         userdata.add_notice(
             "secrets.dat could not be opened"
             + (f" (saved as {os.path.basename(moved)})" if moved else "")
@@ -199,7 +204,7 @@ def _load_secrets() -> ConfigParser:
                 parser = _parse_ini(candidate)
                 break
             except Exception as e:
-                userdata.log(f"[WARN] Old {os.path.basename(candidate)} could not be read: {type(e).__name__}: {e}")
+                userdata.log(f"[WARN] Old {os.path.basename(candidate)} could not be read ({type(e).__name__}).")
         if parser is not None:
             if not parser.has_section('secrets'):
                 parser.add_section('secrets')
@@ -325,13 +330,39 @@ import socket as _socket
 username = config.get('rootacc', 'username', fallback='').strip() or _socket.gethostname()
 
 
+def _is_within_dir(path: str, base_dir: str) -> bool:
+    try:
+        p = os.path.normcase(os.path.abspath(path))
+        b = os.path.normcase(os.path.abspath(base_dir))
+        return os.path.commonpath([p, b]) == b
+    except ValueError:
+        return False
+
+
 def _resolve_my_pp_path() -> str:
     """Our profile photo. Stored in userdata/profile; a photo in the old location (supportfile in the
-    install folder) is copied there ONCE. A path that no longer exists (e.g. a developer
-    machine path that was carried along) is dropped from the config, and the default image is used."""
+    install folder) is copied there ONCE. UNC paths and arbitrary external paths are rejected to
+    prevent outbound SMB auth leaks and arbitrary local file copies."""
     default = resource_path('assets/icons/icon_logo.png')
-    stored = config.get('rootacc', 'pp_path', fallback='')
+    stored = config.get('rootacc', 'pp_path', fallback='').strip()
     if not stored:
+        return default
+    # Reject UNC / network paths BEFORE touching the filesystem (prevents outbound SMB/NTLM leak).
+    if stored.startswith("\\\\") or stored.startswith("//"):
+        config.remove_option('rootacc', 'pp_path')
+        try:
+            save_config()
+        except OSError as _exc:
+            userdata.log_ignored("_resolve_my_pp_path", _exc)
+        return default
+    inside_profile = _is_within_dir(stored, userdata.MY_PROFILE_DIR)
+    inside_install = _is_within_dir(stored, resource_path(''))
+    if not inside_profile and not inside_install:
+        config.remove_option('rootacc', 'pp_path')
+        try:
+            save_config()
+        except OSError as _exc:
+            userdata.log_ignored("_resolve_my_pp_path", _exc)
         return default
     if not os.path.isfile(stored):
         config.remove_option('rootacc', 'pp_path')
@@ -340,9 +371,7 @@ def _resolve_my_pp_path() -> str:
         except OSError as _exc:
             userdata.log_ignored("_resolve_my_pp_path", _exc)
         return default
-    inside = os.path.normcase(os.path.abspath(stored)).startswith(
-        os.path.normcase(os.path.abspath(userdata.MY_PROFILE_DIR)) + os.sep)
-    if inside:
+    if inside_profile:
         return stored
     ext = os.path.splitext(stored)[1].lower()
     if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
@@ -355,7 +384,7 @@ def _resolve_my_pp_path() -> str:
         return target
     except OSError as e:
         userdata.log(f"[WARN] The profile photo could not be moved to the data folder: {type(e).__name__}: {e}")
-        return stored
+        return default
 
 
 my_pp_path = _resolve_my_pp_path()
@@ -395,6 +424,7 @@ if _legacy_history_key:
 _failed = vault.reencrypt_legacy_files()
 if _legacy_history_key and _failed == 0:
     _remove_secret('legacy_history_key')
+    vault.set_legacy_key('')
 elif _failed:
     userdata.log(f"[WARN] {_failed} old file(s) could not be re-encrypted yet; the old key is kept.")
 
@@ -613,10 +643,13 @@ def get_notification_enabled() -> bool:
         return True  # default on if the setting does not exist yet
 
 def set_notification_enabled(enabled: bool):
-    if not config.has_section('notification'):
-        config.add_section('notification')
-    config.set('notification', 'windows_notification_enabled', str(enabled).lower())
+    global notification_enabled
+    with _config_lock:
+        if not config.has_section('notification'):
+            config.add_section('notification')
+        config.set('notification', 'windows_notification_enabled', str(enabled).lower())
     save_config()
+    notification_enabled = bool(enabled)
 
 notification_enabled = get_notification_enabled()
 
@@ -715,10 +748,13 @@ def get_typing_indicator_enabled() -> bool:
         return True
 
 def set_typing_indicator_enabled(enabled: bool):
-    if not config.has_section('privacy'):
-        config.add_section('privacy')
-    config.set('privacy', 'send_typing_indicator', str(enabled).lower())
+    global typing_indicator_enabled
+    with _config_lock:
+        if not config.has_section('privacy'):
+            config.add_section('privacy')
+        config.set('privacy', 'send_typing_indicator', str(enabled).lower())
     save_config()
+    typing_indicator_enabled = bool(enabled)
 
 typing_indicator_enabled = get_typing_indicator_enabled()
 
@@ -734,12 +770,15 @@ def get_group_invite_mode() -> str:
     return mode if mode in ("ask", "auto") else "ask"
 
 def set_group_invite_mode(mode: str):
+    global group_invite_mode
     if mode not in ("ask", "auto"):
         raise ValueError(f"invalid invite mode: {mode!r}")
-    if not config.has_section('groups'):
-        config.add_section('groups')
-    config.set('groups', 'invite_mode', mode)
+    with _config_lock:
+        if not config.has_section('groups'):
+            config.add_section('groups')
+        config.set('groups', 'invite_mode', mode)
     save_config()
+    group_invite_mode = mode
 
 group_invite_mode = get_group_invite_mode()
 
@@ -757,12 +796,15 @@ def get_unc_paste_mode() -> str:
     return mode if mode in UNC_PASTE_MODES else "ask"
 
 def set_unc_paste_mode(mode: str):
+    global unc_paste_mode
     if mode not in UNC_PASTE_MODES:
         raise ValueError(f"invalid unc paste mode: {mode!r}")
-    if not config.has_section('paste'):
-        config.add_section('paste')
-    config.set('paste', 'unc_mode', mode)
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_mode', mode)
     save_config()
+    unc_paste_mode = mode
 
 unc_paste_mode = get_unc_paste_mode()
 
@@ -776,10 +818,13 @@ def get_unc_advanced_detection() -> bool:
         return False
 
 def set_unc_advanced_detection(enabled: bool):
-    if not config.has_section('paste'):
-        config.add_section('paste')
-    config.set('paste', 'unc_advanced', 'true' if enabled else 'false')
+    global unc_advanced_detection
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_advanced', 'true' if enabled else 'false')
     save_config()
+    unc_advanced_detection = bool(enabled)
 
 unc_advanced_detection = get_unc_advanced_detection()
 
@@ -897,12 +942,15 @@ def get_quick_reply_mode() -> str:
 
 
 def set_quick_reply_mode(mode: str):
+    global quick_reply_mode
     if mode not in QUICK_REPLY_MODES:
         raise ValueError(f"invalid quick reply mode: {mode!r}")
-    if not config.has_section('quick_reply'):
-        config.add_section('quick_reply')
-    config.set('quick_reply', 'mode', mode)
+    with _config_lock:
+        if not config.has_section('quick_reply'):
+            config.add_section('quick_reply')
+        config.set('quick_reply', 'mode', mode)
     save_config()
+    quick_reply_mode = mode
 
 
 quick_reply_mode = get_quick_reply_mode()

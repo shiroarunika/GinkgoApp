@@ -14,21 +14,30 @@ from .ft_helpers import (MAX_OFFERS_PER_SENDER, MAX_OFFERS_TOTAL, OFFER_TTL,
 from .sanitize import (AUTO_ACCEPT_EXTENSIONS, IMAGE_EXTENSIONS, MAX_ID_LEN, PP_EXTENSIONS,
                        VOICE_HEADER_BYTES, VOICE_MAX_BYTES, clean_group_id, clean_image_preview,
                        clean_str, safe_filename)
-from .shared import MAX_PP_BYTES, MESSAGE_PORT, _send_framed_tcp, run_async
+from .shared import MAX_PP_BYTES, MESSAGE_PORT, _send_framed_tcp, allow_ip_roaming, run_async
 
 
 class OfferManager:
     """Mengelola state tawaran file masuk/keluar serta konfirmasi `file_result`."""
 
-    def __init__(self, ctx, peers):
+    def __init__(self, ctx, peers, allow_roaming_fn=None):
         self._ctx = ctx
         self._peers = peers
+        self._allow_roaming = allow_roaming_fn or allow_ip_roaming
         self.pending_offers = {}      # transfer_id -> {"event", "status", "ip", "peer_id"}
         self._offered = {}            # transfer_id -> tawaran masuk yang belum dijawab
         self._offer_lock = threading.Lock()
         self.pending_transfers = {}   # transfer_id -> tawaran masuk yang sudah disetujui
         self._results = {}            # transfer_id -> {"event", "ok", "reason", "ip", "peer_id"}
         self._results_lock = threading.Lock()
+
+    def _ip_matches(self, expected_ip: str, actual_ip: str, expected_peer_id, actual_peer_id) -> bool:
+        """Cocokkan peer_id + IP; izinkan IP berubah bila peer_id terverifikasi cocok dan roaming aktif."""
+        if expected_peer_id is not None and actual_peer_id != expected_peer_id:
+            return False
+        if expected_ip == actual_ip:
+            return True
+        return expected_peer_id is not None and bool(self._allow_roaming())
 
     def _sender_in_group(self, sender_id: str, group_id: str) -> bool:
         lookup = self._ctx.group_lookup
@@ -107,12 +116,14 @@ class OfferManager:
                      sender_id)
             return
 
-        if not is_folder and (is_pp or (auto_accept_safe_files_enabled() and filesize <= max_size_bytes
-                                        and (ext in AUTO_ACCEPT_EXTENSIONS or is_voicenote))):
+        peer_info = self._peers.get(sender_id) if hasattr(self._peers, "get") else None
+        allow_pp = is_pp and peer_info is not None and not peer_info.get("blocked")
+        if not is_folder and (allow_pp or (auto_accept_safe_files_enabled() and filesize <= max_size_bytes
+                                           and (ext in AUTO_ACCEPT_EXTENSIONS or is_voicenote))):
             save_path = default_save_path(sender_id, name, is_pp, is_voicenote)
             if not is_pp:
                 save_path = userdata.unique_path(save_path)
-            self.accept_file_offer(sender_id, transfer_id, save_path, fallback_ip=addr[0], auto=True)
+            self.accept_file_offer(sender_id, transfer_id, save_path, auto=True)
         else:
             callback = self._ctx.callbacks.on_file_offer
             if callback:
@@ -121,10 +132,15 @@ class OfferManager:
                                      "approval_timeout": clamp_approval_timeout(packet.get("approval_timeout"))})
 
     def answer_offer(self, packet, addr, status: str):
-        offer = self.pending_offers.get(clean_str(packet.get("transfer_id"), MAX_ID_LEN))
-        if offer and offer.get("ip") == addr[0] and offer.get("peer_id") in (None, packet.get("id")):
-            offer["status"] = status
-            offer["event"].set()
+        tid = clean_str(packet.get("transfer_id"), MAX_ID_LEN)
+        ev = None
+        with self._offer_lock:
+            offer = self.pending_offers.get(tid)
+            if offer and self._ip_matches(offer.get("ip", ""), addr[0], offer.get("peer_id"), packet.get("id")):
+                offer["status"] = status
+                ev = offer["event"]
+        if ev is not None:
+            ev.set()
 
     def on_file_accept(self, packet, addr):
         self.answer_offer(packet, addr, "accepted")
@@ -171,13 +187,14 @@ class OfferManager:
         if entry is None:
             return None, "not registered"
         entry["event"].wait(timeout)
-        return entry["ok"], entry["reason"]
+        with self._results_lock:
+            return entry["ok"], entry["reason"]
 
     def on_file_result(self, packet, addr):
         transfer_id = clean_str(packet.get("transfer_id"), MAX_ID_LEN)
         with self._results_lock:
             entry = self._results.get(transfer_id)
-            if entry is None or entry["ip"] != addr[0] or entry["peer_id"] not in (None, packet.get("id")):
+            if entry is None or not self._ip_matches(entry["ip"], addr[0], entry["peer_id"], packet.get("id")):
                 return
             entry["ok"] = bool(packet.get("ok"))
             entry["reason"] = clean_str(packet.get("reason"), 40)
@@ -226,6 +243,8 @@ class OfferManager:
         now = time.monotonic()
         with self._offer_lock:
             self.purge_locked(now)
+            if transfer_id in self._offered or transfer_id in self.pending_transfers:
+                return False
             if len(self._offered) >= MAX_OFFERS_TOTAL:
                 return False
             if sum(1 for o in self._offered.values() if o["sender_id"] == sender_id) >= MAX_OFFERS_PER_SENDER:
@@ -237,10 +256,14 @@ class OfferManager:
         return True
 
     def accept_file_offer(self, peer_id: str, transfer_id: str, save_path: str,
-                          fallback_ip: str = None, auto: bool = False):
+                          auto: bool = False, claim_unique: bool = False):
         now = time.monotonic()
         with self._offer_lock:
-            offer = self._offered.pop(transfer_id, None)
+            existing = self._offered.get(transfer_id)
+            if existing is None or (peer_id and existing["sender_id"] != peer_id):
+                offer = None
+            else:
+                offer = self._offered.pop(transfer_id, None)
         if offer is None:
             userdata.log(f"[WARN] Accepting offer {transfer_id!r} cancelled: the offer is unknown or has expired.")
             return None
@@ -255,6 +278,7 @@ class OfferManager:
         with self._offer_lock:
             self.pending_transfers[transfer_id] = {
                 "path": save_path, "size": offer["size"], "is_pp": offer["is_pp"], "auto": auto,
+                "claim_unique": bool(claim_unique),
                 "sender_id": offer["sender_id"], "is_group": offer["is_group"],
                 "group_id": offer["group_id"], "ip": offer["ip"], "t": now,
                 "name": offer.get("name", ""), "is_folder": offer.get("is_folder", False),
@@ -265,9 +289,13 @@ class OfferManager:
                  offer["sender_id"])
         return save_path
 
-    def reject_file_offer(self, peer_id: str, transfer_id: str, fallback_ip: str = None):
+    def reject_file_offer(self, peer_id: str, transfer_id: str):
         with self._offer_lock:
-            offer = self._offered.pop(transfer_id, None)
+            existing = self._offered.get(transfer_id)
+            if existing is None or (peer_id and existing["sender_id"] != peer_id):
+                offer = None
+            else:
+                offer = self._offered.pop(transfer_id, None)
         ip = offer["ip"] if offer else None
         if ip:
             reply_ip(ip, {"type": "file_reject", "id": self._ctx.my_id, "transfer_id": transfer_id},
@@ -276,7 +304,19 @@ class OfferManager:
     def has_pending_from(self, ip: str) -> bool:
         with self._offer_lock:
             self.purge_locked(time.monotonic())
-            return any(o["ip"] == ip for o in self.pending_transfers.values())
+            if any(o["ip"] == ip for o in self.pending_transfers.values()):
+                return True
+            if not self._allow_roaming():
+                return False
+            senders = {o["sender_id"] for o in self.pending_transfers.values() if o.get("sender_id")}
+        getter = getattr(self._peers, "get", None)
+        if getter is None:
+            return False
+        for sid in senders:
+            info = getter(sid)
+            if info and not info.get("blocked") and info.get("ip") == ip:
+                return True
+        return False
 
     def pop_matching_transfer(self, transfer_id: str, ip: str, filesize: int, is_pp: bool,
                               sender_id: str, authed_id: str, is_folder: bool, is_voicenote: bool):
@@ -286,7 +326,8 @@ class OfferManager:
             if entry is None:
                 userdata.log(f"[WARN] File data from {ip} has no approved offer, connection rejected.")
                 return None
-            if (entry["ip"] != ip or filesize != entry["size"] or is_pp != entry["is_pp"]
+            if (not self._ip_matches(entry["ip"], ip, entry["sender_id"], authed_id)
+                    or filesize != entry["size"] or is_pp != entry["is_pp"]
                     or sender_id != entry["sender_id"] or sender_id != authed_id
                     or bool(is_folder) != bool(entry.get("is_folder"))
                     or bool(is_voicenote) != bool(entry.get("is_voicenote"))):

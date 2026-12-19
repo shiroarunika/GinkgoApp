@@ -21,10 +21,19 @@ MAX_OPTION_LEN = 100
 
 def clean_poll(data) -> dict | None:
     """Validasi data polling dari jaringan. None kalau tidak layak."""
+    if not isinstance(data, dict):
+        return None
     try:
-        poll_id = str(data["id"])[:64]
-        question = str(data["question"]).strip()[:MAX_QUESTION_LEN]
-        options = [str(o).strip()[:MAX_OPTION_LEN] for o in data["options"]]
+        raw_id = data["id"]
+        raw_question = data["question"]
+        raw_options = data["options"]
+        if raw_id is None or raw_question is None or not isinstance(raw_options, list):
+            return None
+        if any(o is None for o in raw_options):
+            return None
+        poll_id = str(raw_id)[:64]
+        question = str(raw_question).strip()[:MAX_QUESTION_LEN]
+        options = [str(o).strip()[:MAX_OPTION_LEN] for o in raw_options]
         multi = bool(data["multi"])
         votes = {}
         for voter, picks in dict(data.get("votes") or {}).items():
@@ -35,7 +44,8 @@ def clean_poll(data) -> dict | None:
         creator = str(data.get("creator", ""))[:64]
     except (KeyError, TypeError, ValueError):
         return None
-    if not poll_id or not question or not 2 <= len(options) <= MAX_OPTIONS or not all(options):
+    if (not poll_id or not question or not 2 <= len(options) <= MAX_OPTIONS
+            or not all(options) or len(set(options)) != len(options)):
         return None
     return {"id": poll_id, "question": question, "options": options, "multi": multi,
             "votes": votes, "rev": rev, "creator": creator}
@@ -196,7 +206,7 @@ class CreatePollDialog(_OverlayDialog):
             self._add_option()
             self._center_card()
             bar = self._scroll.verticalScrollBar()
-            QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+            QTimer.singleShot(0, bar, lambda b=bar: b.setValue(b.maximum()))
 
     def _after_show(self):
         self._question.setFocus()

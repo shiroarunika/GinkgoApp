@@ -30,13 +30,34 @@ class Chat(AttachmentMixin, FileTransferMixin, NetEventsMixin):
         self.active_groups = {"GROUP-1": {"name": "Team", "members": ["PEER"]}}
         self.username = "Me"
         self.messages = defaultdict(list)
-        self.history = SimpleNamespace(messages=self.messages.__getitem__)
+        self._save_history = Mock()
+
+        def _find_message(tid, msg_id, newest_first=False):
+            seq = reversed(self.messages[tid]) if newest_first else self.messages[tid]
+            for m in seq:
+                if m.get("msg_id") == msg_id or m.get("transfer_id") == msg_id:
+                    return m
+            return None
+
+        def _update_message(_tid, msg, changes, remove=(), persist=True):
+            msg.update(changes)
+            for k in remove:
+                msg.pop(k, None)
+            if persist:
+                self._save_history(_tid)
+
+        self.history = SimpleNamespace(
+            messages=self.messages.__getitem__,
+            cached_messages=self.messages.__getitem__,
+            find_message=_find_message,
+            update_message=_update_message,
+            save=self._save_history,
+        )
         self.bubble_by_msg_id = {}
         self._recv_file_paths = {}
         self._file_transfers = {}
         self._caption_batches = {}
         self._caption_jobs = {}
-        self._save_history = Mock()
         self._notify_new_message = Mock()
         self._mark_group_member_present = Mock()
         self._finish_caption = Mock()
@@ -201,7 +222,12 @@ def test_reopening_history_marks_an_interrupted_image_transfer_failed():
     interrupted = {"type": "image", "transfer_id": "old", "file_state": "transferring", "status": "pending"}
     active = {"type": "image", "transfer_id": "active", "file_state": "waiting"}
     legacy = {"type": "image", "content": "legacy.jpg"}
-    history = SimpleNamespace(load=Mock(), save=Mock(), messages=lambda _target: [interrupted, active, legacy])
+    history = SimpleNamespace(
+        load=Mock(),
+        save=Mock(),
+        messages=lambda _target: [interrupted, active, legacy],
+        update_message=lambda _target, msg, changes, persist=True: msg.update(changes),
+    )
     chat = SimpleNamespace(history=history, _file_transfers={"active": {}})
 
     ChatViewMixin._load_history(chat, "PEER")

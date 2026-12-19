@@ -96,6 +96,10 @@ class NoMatchingKeyError(SecureChannelError):
 class UnknownEpkError(SecureChannelError):
     """Ephemeral key (epk_id) pengirim atau penerima tidak dikenal / kedaluwarsa (perlu tukar epk)."""
 
+    def __init__(self, message: str, *, sender_unknown: bool = False):
+        super().__init__(message)
+        self.sender_unknown = bool(sender_unknown)
+
 
 class ForwardSecrecyRequiredError(SecureChannelError):
     """Mode Forward Secrecy ketat aktif, tetapi peer belum/tidak memakai Forward Secrecy."""
@@ -441,9 +445,6 @@ class SecureChannel:
         self._seen = collections.OrderedDict()        # (peer_id, nonce) -> waktu monotonic dibuka
         self._seen_lock = threading.Lock()
 
-    def set_strict_fs_fn(self, fn):
-        self._strict_fs_fn = fn or (lambda: False)
-
     def _peer_fs_state(self, peer_id: str):
         getter = getattr(self._registry, "get_fs_info", None)
         if getter is None:
@@ -609,7 +610,7 @@ class SecureChannel:
                     )
                     envelope = ChaCha20Poly1305(fs_key).decrypt(
                         nonce, ct, _aad(LABEL_FS_CHAT, peer_id, self._my_id) + aad_suffix)
-                except InvalidTag:
+                except (InvalidTag, SecureChannelError):
                     continue
                 if len(envelope) <= TS_LEN:
                     raise SecureChannelError("packet envelope is too short")
@@ -622,7 +623,7 @@ class SecureChannel:
                 return peer_id, envelope[TS_LEN:]
 
         if candidates:
-            raise UnknownEpkError("sender ephemeral key is unknown or mismatched")
+            raise UnknownEpkError("sender ephemeral key is unknown or mismatched", sender_unknown=True)
         raise NoMatchingKeyError("decryption failed (not from this peer, different key, or altered data)")
 
     def _open_with(self, candidates: list, blob: bytes):
@@ -634,8 +635,12 @@ class SecureChannel:
             try:
                 envelope = self._keys_for(peer_id, xpk).chat.decrypt(
                     nonce, ct, _aad(LABEL_CHAT, peer_id, self._my_id))
-            except InvalidTag:
-                legacy = self._legacy_keys_for(peer_id, xpk)
+            except (InvalidTag, SecureChannelError):
+                legacy = None
+                try:
+                    legacy = self._legacy_keys_for(peer_id, xpk)
+                except SecureChannelError:
+                    legacy = None
                 if legacy is not None:
                     try:
                         envelope = legacy.chat.decrypt(
@@ -711,14 +716,17 @@ class SecureChannel:
                     peer_epk_raw = decode_key32(cand_epk_b64)
                     if peer_epk_raw is None or epk_id_of(peer_epk_raw) != sender_epk_id:
                         continue
-                    fs_file_key = _derive_fs_key(
-                        my_priv, peer_epk_raw, peer_xpk_raw,
-                        peer_id, self._my_id, peer_epk_raw, my_epk_raw, LABEL_FS_FILE,
-                    )
+                    try:
+                        fs_file_key = _derive_fs_key(
+                            my_priv, peer_epk_raw, peer_xpk_raw,
+                            peer_id, self._my_id, peer_epk_raw, my_epk_raw, LABEL_FS_FILE,
+                        )
+                    except SecureChannelError:
+                        continue
                     openers.append((peer_id, FileOpener(fs_file_key, salt, peer_id, self._my_id)))
                     break
             if not openers and candidates:
-                raise UnknownEpkError("sender file ephemeral key is unknown or mismatched")
+                raise UnknownEpkError("sender file ephemeral key is unknown or mismatched", sender_unknown=True)
             return openers
         if len(prefix) != STREAM_SALT_LEN:
             raise SecureChannelError("file stream salt is invalid")
@@ -729,8 +737,14 @@ class SecureChannel:
             if self._requires_fs(peer_id):
                 blocked_fs = True
                 continue
-            primary = FileOpener(self._keys_for(peer_id, xpk).file_key, prefix, peer_id, self._my_id)
-            legacy = self._legacy_keys_for(peer_id, xpk)
+            try:
+                primary = FileOpener(self._keys_for(peer_id, xpk).file_key, prefix, peer_id, self._my_id)
+            except SecureChannelError:
+                continue
+            try:
+                legacy = self._legacy_keys_for(peer_id, xpk)
+            except SecureChannelError:
+                legacy = None
             if legacy is not None:
                 opener = _FallbackFileOpener(primary, FileOpener(legacy.file_key, prefix, peer_id, self._my_id))
             else:

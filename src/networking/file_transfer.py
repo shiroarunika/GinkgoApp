@@ -81,12 +81,12 @@ class FileTransferService:
         return self._offers.request_file(peer_id, transfer_id)
 
     def accept_file_offer(self, peer_id: str, transfer_id: str, save_path: str,
-                          fallback_ip: str = None, auto: bool = False):
+                          auto: bool = False, claim_unique: bool = False):
         return self._offers.accept_file_offer(peer_id, transfer_id, save_path,
-                                              fallback_ip=fallback_ip, auto=auto)
+                                              auto=auto, claim_unique=claim_unique)
 
-    def reject_file_offer(self, peer_id: str, transfer_id: str, fallback_ip: str = None):
-        return self._offers.reject_file_offer(peer_id, transfer_id, fallback_ip=fallback_ip)
+    def reject_file_offer(self, peer_id: str, transfer_id: str):
+        return self._offers.reject_file_offer(peer_id, transfer_id)
 
     # ------------------------------------------------------------------
     # Foto profil
@@ -95,6 +95,9 @@ class FileTransferService:
 
     def request_pp_if_stale(self, peer_id: str):
         self._profile.request_pp_if_stale(peer_id)
+
+    def retry_missing_pp_once(self, peer_id: str) -> bool:
+        return self._profile.retry_missing_pp_once(peer_id)
 
     def broadcast_pp_update(self):
         self._profile.broadcast_pp_update()

@@ -53,6 +53,7 @@ class DiscoveryService:
         self.peers.on_peer_admitted = self._notify_peer_admitted
         self._on_pp_stale = on_pp_stale
         self._drop_log_last = {}   # (alasan, kunci) -> waktu monotonic log terakhir
+        self._drop_log_lock = threading.Lock()
         self._tx = None            # socket UDP khusus kirim
         self._rx = None            # socket UDP listener
         self._rx_gen = 0           # generasi listener: yang lama berhenti kalau generasinya sudah lewat
@@ -68,6 +69,9 @@ class DiscoveryService:
         self._ack_cv = threading.Condition()
         self._ack_heap = []        # (waktu_kirim_monotonic, ip)
         self._ack_pending = set()  # ip yang sudah antre (tidak diantrekan dobel)
+        # IP yang KITA undang sendiri lewat hello_to() (ip -> waktu kadaluarsa monotonic)
+        self._invited_ips = {}
+        self._invited_lock = threading.Lock()
 
     def start(self):
         self._open_tx()
@@ -92,7 +96,19 @@ class DiscoveryService:
             tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             self._tx = tx
+            self._tx_errors = 0
             self.ctx.register_socket(tx)   # ditutup oleh ctx.shutdown()
+
+    def _maybe_reopen_tx(self):
+        with self._sock_lock:
+            if self._tx_errors < 3:
+                return
+            self._close_socket(self._tx)
+            tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self._tx = tx
+            self._tx_errors = 0
+            self.ctx.register_socket(tx)
 
     def _start_listener(self) -> bool:
         with self._sock_lock:
@@ -150,14 +166,15 @@ class DiscoveryService:
         return json.dumps(fields).encode("utf-8")
 
     def _sendto(self, payload: bytes, target_ip: str):
-        tx = self._tx
-        if tx is None:
-            return
-        try:
-            tx.sendto(payload, (target_ip, DISCOVERY_PORT))
-            self._tx_errors = 0
-        except OSError:
-            self._tx_errors += 1
+        with self._sock_lock:
+            tx = self._tx
+            if tx is None:
+                return
+            try:
+                tx.sendto(payload, (target_ip, DISCOVERY_PORT))
+                self._tx_errors = 0
+            except OSError:
+                self._tx_errors += 1
 
     def _source_ip_for(self, target_ip: str) -> str:
         """IP yang BENAR-BENAR jadi sumber paket kita ke `target_ip` (adapter yang dipilih OS: untuk
@@ -173,9 +190,29 @@ class DiscoveryService:
             s.close()
         return ip if is_usable_ip(ip) else self.ctx.local_ip
 
+    def _remember_invited_ip(self, target_ip: str, ttl: float = 600.0):
+        now = time.monotonic()
+        with self._invited_lock:
+            self._invited_ips[target_ip] = now + ttl
+            if len(self._invited_ips) > 256:
+                self._invited_ips = {ip: exp for ip, exp in self._invited_ips.items() if exp > now}
+
+    def _is_locally_invited(self, sender_ip: str, peer_id: str) -> bool:
+        now = time.monotonic()
+        with self._invited_lock:
+            exp = self._invited_ips.get(sender_ip)
+            if exp is not None:
+                if exp >= now:
+                    return True
+                self._invited_ips.pop(sender_ip, None)
+        check_fn = getattr(self.peers, "is_expected_peer", None)
+        return bool(check_fn and check_fn(peer_id))
+
     def hello_to(self, target_ip: str, invited: bool = True):
         """Kirim hello UNICAST ke satu IP (invite token / koneksi langsung, mis. lewat VPN) pada detik
         0 dan 2 supaya tahan paket UDP yang hilang. Tidak memblokir pemanggil."""
+        if invited and target_ip:
+            self._remember_invited_ip(target_ip)
         if self.ctx.running:
             run_async(self._hello_to_run, target_ip, invited)
 
@@ -222,9 +259,7 @@ class DiscoveryService:
             return
         if not self._network_ok():
             return
-        if self._tx_errors >= 3:
-            self._open_tx()   # kirim gagal beruntun: socket lama mungkin basi sesudah kabel putus-sambung
-            self._tx_errors = 0
+        self._maybe_reopen_tx()   # kirim gagal beruntun: socket lama mungkin basi sesudah kabel putus-sambung
         nets = get_local_ipv4_networks()
         if nets:
             # Multi-NIC Windows: kirim terikat (bound) pada setiap adapter LAN agar tidak nyangkut di adapter virtual/VPN.
@@ -248,9 +283,9 @@ class DiscoveryService:
 
     def _unicast_known_peers_hello(self):
         """Kirim hello unicast ke peer VPN yang sedang aktif (broadcast UDP tidak melewati tunnel VPN)."""
-        if not udp_broadcast_enabled() or not self._network_ok():
+        if not self._network_ok():
             return
-        for info in self.peers.view().values():
+        for info in self.peers.snapshot().values():
             ip = info.get("ip")
             if (info.get("is_vpn") and ip and not info.get("blocked")
                     and info.get("status") != "offline"):
@@ -382,13 +417,14 @@ class DiscoveryService:
         """Cetak alasan paket dibuang, maksimal sekali per DROP_LOG_COOLDOWN per (alasan, key)."""
         now = time.monotonic()
         slot = (reason, key)
-        last = self._drop_log_last.get(slot)
-        if last is not None and now - last < DROP_LOG_COOLDOWN:
-            return
-        self._drop_log_last[slot] = now
-        if len(self._drop_log_last) > 256:
-            self._drop_log_last = {k: t for k, t in self._drop_log_last.items()
-                                   if now - t < DROP_LOG_COOLDOWN}
+        with self._drop_log_lock:
+            last = self._drop_log_last.get(slot)
+            if last is not None and now - last < DROP_LOG_COOLDOWN:
+                return
+            self._drop_log_last[slot] = now
+            if len(self._drop_log_last) > 256:
+                self._drop_log_last = {k: t for k, t in self._drop_log_last.items()
+                                       if now - t < DROP_LOG_COOLDOWN}
         userdata.log(message)
 
     def _verified_key(self, packet: dict, peer_id: str, sender_ip: str):
@@ -493,6 +529,16 @@ class DiscoveryService:
         pp_ver = packet.get("pp_ver")
         pp_ver = clean_str(pp_ver, 40) if isinstance(pp_ver, str) else None
 
+        # Jika 'Allow search my peer from broadcast' OFF, JANGAN percaya flag "invited": true dari
+        # pengirim tak dikenal: hanya terima peer yang sudah dikenal atau benar-benar kita undang.
+        locally_invited = self._is_locally_invited(sender_ip, peer_id)
+        already_known = self.peers.get(peer_id) is not None
+        if not allow_broadcast_discovery() and not (already_known or locally_invited):
+            self._log_drop("broadcast_hidden", sender_ip,
+                           f"[INFO] Discovery from unknown peer {peer_id!r} ({sender_ip}) ignored: "
+                           "allow_broadcast_discovery is off.")
+            return
+
         # Blokir -> TOFU -> urutan waktu -> mark_seen, satu operasi atomik di registry.
         invited = (kind == "hello" and packet.get("invited") is True and pk is not None)
         result = self.peers.admit(peer_id, username, sender_ip, pp_ver=pp_ver, pk=pk, ts=ts,
@@ -564,8 +610,8 @@ class DiscoveryService:
         self.peers.publish_admission(peer_id, result)
 
         # hello dibalas ack (berjeda acak); ack TIDAK dibalas.
-        # Jika 'Allow search my peer from broadcast' OFF, hanya balas hello langsung (invited).
-        if kind == "hello" and (allow_broadcast_discovery() or invited):
+        # Jika 'Allow search my peer from broadcast' OFF, hanya balas peer dikenal / yang kita undang.
+        if kind == "hello" and (allow_broadcast_discovery() or already_known or locally_invited):
             self._schedule_ack(sender_ip)
 
         # Foto profil peer berubah (atau belum pernah kita terima)? Minta ulang.

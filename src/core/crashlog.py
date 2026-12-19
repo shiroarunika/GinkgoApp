@@ -51,8 +51,21 @@ def _thread_excepthook(args):
     _chain(_original_hooks.get("thread"), args)
 
 
+def _redact_paths(text: str) -> str:
+    """Replace the OS user's home directory path so exported/written logs do not leak the OS username."""
+    if not text:
+        return text
+    home = os.path.expanduser("~")
+    if home and len(home) > 3 and home != "~":
+        import re as _re
+        variants = {home, home.replace("\\", "/"), home.replace("/", "\\")}
+        pat = _re.compile("|".join(_re.escape(v) for v in variants), _re.IGNORECASE)
+        text = pat.sub("<USER_HOME>", text)
+    return text
+
+
 def _unraisablehook(unraisable):
-    where = repr(unraisable.object) if unraisable.object is not None else "unknown object"
+    where = type(unraisable.object).__name__ if unraisable.object is not None else "unknown object"
     exc = unraisable.exc_value
     if exc is None:
         userdata.log(f"Unraisable exception in {where}: {unraisable.err_msg or 'no details'}", "ERROR")
@@ -149,7 +162,7 @@ def install_qt_logging():
 
 
 def _one_line(text, limit: int = 400) -> str:
-    text = " | ".join(part.strip() for part in str(text).splitlines() if part.strip())
+    text = _redact_paths(" | ".join(part.strip() for part in str(text).splitlines() if part.strip()))
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
@@ -174,8 +187,8 @@ def session_info() -> str:
         lines.append(f"PySide6 {PySide6.__version__}, Qt {qVersion()}")
     except Exception:
         lines.append("PySide6: not importable yet")
-    lines.append(f"Data folder: {userdata.DATA_DIR}")
-    lines.append(f"Save folder: {userdata.DOWNLOAD_DIR}")
+    lines.append(f"Data folder: {_redact_paths(userdata.DATA_DIR)}")
+    lines.append(f"Save folder: {_redact_paths(userdata.DOWNLOAD_DIR)}")
     return "\n".join(lines)
 
 
@@ -233,7 +246,7 @@ def build_export_text() -> str:
                 content = f.read()
         except OSError as e:
             content = f"(could not be read: {type(e).__name__}: {e})\n"
-        parts.append(f"\n===== {title} =====\n{content.rstrip()}\n")
+        parts.append(f"\n===== {title} =====\n{_redact_paths(content).rstrip()}\n")
     return "".join(parts)
 
 

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from appearance import qfont, theme
 from config import reader as configreader
 from core import network_profiles as network_profiles
+from data import userdata
 from networking import ip_reply_presence_enabled
 from ui.pages.settings_widgets import (
     _NetJob, _begin_section, _hint_label, _section_title, _switch_divider, _switch_group,
@@ -96,9 +97,9 @@ class NetworkTabMixin:
         # --- Layer 1: Network adapter profile & discovery sub-page ---
         scroll1, root1 = make_scroll_pane()
         sub_head = QHBoxLayout()
-        btn_sub_back = small_button("← Back")
-        btn_sub_back.clicked.connect(lambda: self._net_stack.setCurrentIndex(0))
-        sub_head.addWidget(btn_sub_back)
+        self.btn_sub_back = small_button("← Back")
+        self.btn_sub_back.clicked.connect(lambda: self._net_stack.setCurrentIndex(0))
+        sub_head.addWidget(self.btn_sub_back)
         self.lbl_net_detail_title = page_title("Network profile")
         sub_head.addWidget(self.lbl_net_detail_title)
         sub_head.addStretch(1)
@@ -144,6 +145,11 @@ class NetworkTabMixin:
     def _refresh_network_tab(self):
         sync_switches([(self.sw_ip_reply, ip_reply_presence_enabled())])
         self._refresh_primary_ip_combo()
+        cfg = configreader.config
+        if hasattr(self, "entry_disc"):
+            self.entry_disc.setText(cfg.get("network", "discovery_port", fallback=str(configreader.discovery_portu1)))
+            self.entry_msg.setText(cfg.get("network", "message_port", fallback=str(configreader.message_portu1)))
+            self.entry_file.setText(cfg.get("network", "file_port", fallback=str(configreader.file_portu1)))
         self._refresh_network_info()
 
     def _refresh_primary_ip_combo(self):
@@ -186,10 +192,17 @@ class NetworkTabMixin:
             return
         ip = combo.currentData() or ""
         try:
-            configreader.set_preferred_ip(ip)
+            self._run_config_setter("network", "preferred_ip", lambda: configreader.set_preferred_ip(ip))
         except Exception as e:
+            self._refresh_primary_ip_combo()
             QMessageBox.critical(self, "Error", f"Failed to save the primary IP setting:\n{e}")
             return
+        net = self._net()
+        if net is not None and hasattr(net, "refresh_network"):
+            try:
+                net.refresh_network()
+            except Exception as exc:
+                userdata.log_ignored("_on_primary_ip_changed.refresh_network", exc)
         self._refresh_network_info()
 
     def _run_net_job(self, fn, on_done):
@@ -197,11 +210,12 @@ class NetworkTabMixin:
         self._net_jobs.add(job)
 
         def _finished(res, err):
-            self._net_jobs.discard(job)
-            job.deleteLater()
-            on_done(res, err)
+            if not getattr(self, "_closing", False):
+                on_done(res, err)
 
         job.done.connect(_finished)
+        job.finished.connect(lambda j=job: self._net_jobs.discard(j))
+        job.finished.connect(job.deleteLater)
         job.start()
 
     def _refresh_network_info(self):
@@ -285,32 +299,47 @@ class NetworkTabMixin:
             btn.clicked.connect(lambda _c=False, e=entry: self._open_network_detail(e))
             self.net_list_box.addWidget(btn)
 
+    def _set_category_radios(self, cat):
+        for rb in (self.rb_net_private, self.rb_net_public):
+            rb.setAutoExclusive(False)
+        self.rb_net_private.setChecked(cat == "Private")
+        self.rb_net_public.setChecked(cat == "Public")
+        for rb in (self.rb_net_private, self.rb_net_public):
+            rb.setAutoExclusive(True)
+
     def _open_network_detail(self, entry: dict):
+        self._net_detail_seq = getattr(self, "_net_detail_seq", 0) + 1
         self._selected_net = dict(entry)
         self.lbl_net_detail_title.setText(entry.get("adapter_name") or "Network")
         ip_txt = entry.get("ip") or "No IPv4"
         self.lbl_net_detail_sub.setText(f"{entry.get('network_name', '')}  ·  {ip_txt}")
         cat = entry.get("category")
-        self.rb_net_private.setChecked(cat == "Private")
-        self.rb_net_public.setChecked(cat == "Public")
+        self._set_category_radios(cat)
         disc_on = bool(entry.get("discovery_enabled"))
         self.lbl_net_action_status.setText(
             f"Current profile: {cat or 'Unknown'}  ·  Network Discovery: {'On' if disc_on else 'Off'}"
         )
+        self._set_net_detail_busy(False)
         self._net_stack.setCurrentIndex(1)
 
     def _set_net_detail_busy(self, busy: bool):
-        for w in (self.rb_net_private, self.rb_net_public, self.btn_net_disc_on, self.btn_net_disc_off):
+        widgets = [self.rb_net_private, self.rb_net_public, self.btn_net_disc_on, self.btn_net_disc_off]
+        if hasattr(self, "btn_sub_back"):
+            widgets.append(self.btn_sub_back)
+        for w in widgets:
             w.setEnabled(not busy)
 
     def _apply_net_category(self, category: str):
         if not self._selected_net:
             return
         idx = self._selected_net.get("interface_index")
+        seq = getattr(self, "_net_detail_seq", 0)
         self._set_net_detail_busy(True)
         self.lbl_net_action_status.setText(f"Updating profile to {category}…")
 
         def _done(res, exc_err):
+            if getattr(self, "_net_detail_seq", 0) != seq:
+                return
             self._set_net_detail_busy(False)
             ok, err = res if isinstance(res, tuple) else (False, exc_err or "Failed to update profile.")
             if ok:
@@ -319,9 +348,7 @@ class NetworkTabMixin:
                 self._request_network_scan(force=True)
             else:
                 self.lbl_net_action_status.setText(err)
-                cat = self._selected_net.get("category")
-                self.rb_net_private.setChecked(cat == "Private")
-                self.rb_net_public.setChecked(cat == "Public")
+                self._set_category_radios(self._selected_net.get("category"))
 
         self._run_net_job(lambda: network_profiles.set_network_category(idx, category), _done)
 
@@ -329,10 +356,13 @@ class NetworkTabMixin:
         if not self._selected_net:
             return
         cat = self._selected_net.get("category") or "Private"
+        seq = getattr(self, "_net_detail_seq", 0)
         self._set_net_detail_busy(True)
         self.lbl_net_action_status.setText(f"Turning Network Discovery {'on' if enabled else 'off'}…")
 
         def _done(res, exc_err):
+            if getattr(self, "_net_detail_seq", 0) != seq:
+                return
             self._set_net_detail_busy(False)
             ok, err = res if isinstance(res, tuple) else (False, exc_err or "Failed to update Network Discovery.")
             if ok:
@@ -356,14 +386,24 @@ class NetworkTabMixin:
         return entry
 
     def _toggle_ip_reply_presence(self, enabled: bool):
+        cfg = configreader.config
+        had_sec = cfg.has_section("network")
+        previous = cfg.get("network", "ip_reply_presence", fallback=None)
         try:
-            cfg = configreader.config
-            if not cfg.has_section("network"):
-                cfg.add_section("network")
-            cfg.set("network", "ip_reply_presence", "true" if enabled else "false")
+            with configreader._config_lock:
+                if not cfg.has_section("network"):
+                    cfg.add_section("network")
+                cfg.set("network", "ip_reply_presence", "true" if enabled else "false")
             configreader.save_config()
             configreader.ip_reply_presence = enabled
         except Exception as e:
+            with configreader._config_lock:
+                if previous is not None:
+                    cfg.set("network", "ip_reply_presence", previous)
+                elif had_sec and cfg.has_section("network"):
+                    cfg.remove_option("network", "ip_reply_presence")
+                elif not had_sec and cfg.has_section("network") and not cfg.options("network"):
+                    cfg.remove_section("network")
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the emergency mode setting:\n{e}")
 
@@ -375,7 +415,7 @@ class NetworkTabMixin:
         file_port = self.entry_file.text().strip()
         ports = [disc, msg, file_port]
 
-        if not all(p.isdigit() for p in ports):
+        if not all(p.isascii() and p.isdigit() for p in ports):
             QMessageBox.critical(self, "Error", "All ports must be numbers.")
             return
         port_values = [int(p) for p in ports]

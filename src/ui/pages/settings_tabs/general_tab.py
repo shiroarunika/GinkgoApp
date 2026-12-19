@@ -2,7 +2,7 @@
 import os
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QFileDialog, QGridLayout, QLabel, QMessageBox, QSlider, QWidget,
 )
@@ -66,8 +66,13 @@ class GeneralTabMixin:
         self.slider_zoom.setPageStep(1)
         self.slider_zoom.setTickPosition(QSlider.TickPosition.TicksBelow)
         self.slider_zoom.setTickInterval(1)
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(250)
+        self._zoom_timer.timeout.connect(self._commit_zoom_level)
         self.slider_zoom.setValue(configreader.ZOOM_LEVELS.index(current_zoom))
         self.slider_zoom.valueChanged.connect(self._on_zoom_changed)
+        self.slider_zoom.sliderReleased.connect(self._commit_zoom_level)
 
         self.lbl_zoom = QLabel(f"{current_zoom}%")
         self.lbl_zoom.setFont(qfont("SemiBold", 10))
@@ -163,9 +168,30 @@ class GeneralTabMixin:
         idx = max(0, min(len(configreader.ZOOM_LEVELS) - 1, int(index)))
         percent = configreader.ZOOM_LEVELS[idx]
         self.lbl_zoom.setText(f"{percent}%")
+        self.btn_zoom_restart.setVisible(percent != configreader.applied_zoom_level)
+        timer = getattr(self, "_zoom_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self._commit_zoom_level()
+
+    def _commit_zoom_level(self):
+        timer = getattr(self, "_zoom_timer", None)
+        if timer is not None:
+            timer.stop()
+        idx = max(0, min(len(configreader.ZOOM_LEVELS) - 1, int(self.slider_zoom.value())))
+        percent = configreader.ZOOM_LEVELS[idx]
+        if percent == configreader.get_zoom_level():
+            return
         try:
-            configreader.set_zoom_level(percent)
+            self._run_config_setter("appearance", "zoom_level", lambda: configreader.set_zoom_level(percent))
         except Exception as e:
+            saved = configreader.get_zoom_level()
+            self.slider_zoom.blockSignals(True)
+            self.slider_zoom.setValue(configreader.ZOOM_LEVELS.index(saved))
+            self.slider_zoom.blockSignals(False)
+            self.lbl_zoom.setText(f"{saved}%")
+            self.btn_zoom_restart.setVisible(saved != configreader.applied_zoom_level)
             QMessageBox.critical(self, "Error", f"Failed to save the zoom level:\n{e}")
             return
         self.btn_zoom_restart.setVisible(percent != configreader.applied_zoom_level)
@@ -175,7 +201,7 @@ class GeneralTabMixin:
 
     def _set_close_to_tray(self, enabled: bool):
         try:
-            configreader.set_close_to_tray(enabled)
+            self._run_config_setter("app", "close_to_tray", lambda: configreader.set_close_to_tray(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the setting:\n{e}")
@@ -189,44 +215,58 @@ class GeneralTabMixin:
             QMessageBox.critical(self, "Error", f"Failed to change the startup setting:\n{e}")
 
     def _set_explorer_menu(self, enabled: bool):
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        err = None
+        note = None
         try:
             note = explorer_menu.set_enabled(enabled)
         except Exception as e:
+            err = e
+        finally:
             QApplication.restoreOverrideCursor()
-            userdata.log_exception("Changing the Explorer menu setting failed", e)
+        if err is not None:
+            userdata.log_exception("Changing the Explorer menu setting failed", err)
             self._refresh_switches()
-            QMessageBox.critical(self, "Error", f"Failed to change the Explorer menu setting:\n{e}")
+            QMessageBox.critical(self, "Error", f"Failed to change the Explorer menu setting:\n{err}")
             return
-        QApplication.restoreOverrideCursor()
         if note:
             QMessageBox.information(self, "Explorer menu", note)
 
     def _set_unc_advanced(self, enabled: bool):
         try:
-            configreader.set_unc_advanced_detection(enabled)
+            self._run_config_setter("paste", "unc_advanced",
+                                    lambda: configreader.set_unc_advanced_detection(enabled))
             configreader.unc_advanced_detection = enabled
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save the paste setting:\n{e}")
             self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the paste setting:\n{e}")
 
     def _set_unc_mode(self, mode: str):
+        if mode == configreader.get_unc_paste_mode():
+            return
         try:
-            configreader.set_unc_paste_mode(mode)
+            self._run_config_setter("paste", "unc_mode", lambda: configreader.set_unc_paste_mode(mode))
             configreader.unc_paste_mode = mode
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save the paste setting:\n{e}")
         for m, chk in self.unc_buttons.items():
+            chk.blockSignals(True)
             chk.setChecked(m == configreader.unc_paste_mode)
+            chk.blockSignals(False)
 
     def _set_quick_reply_mode(self, mode: str):
+        if mode == configreader.get_quick_reply_mode():
+            return
         try:
-            configreader.set_quick_reply_mode(mode)
+            self._run_config_setter("quick_reply", "mode",
+                                    lambda: configreader.set_quick_reply_mode(mode))
             configreader.quick_reply_mode = mode
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save the quick reply setting:\n{e}")
         for m, chk in self.quick_reply_buttons.items():
+            chk.blockSignals(True)
             chk.setChecked(m == configreader.quick_reply_mode)
+            chk.blockSignals(False)
 
     def _export_log(self):
         from core import crashlog

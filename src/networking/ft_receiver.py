@@ -1,6 +1,7 @@
 """Penerima data file & folder terenkripsi lewat TCP (FILE_PORT)."""
 import json
 import os
+import shutil
 import socket
 import threading
 import uuid
@@ -14,8 +15,17 @@ from .ft_helpers import (LISTEN_MAX_ACCEPT_ERRORS, LISTEN_RETRY_MAX, LISTEN_RETR
                          Throttle, claim_unique_path, recv_frame,
                          remove_stale_profile_files)
 from .sanitize import MAX_ID_LEN, clean_str, looks_like_image, looks_like_voicenote, safe_filename
-from .shared import (EPK_RESP_MAGIC, FILE_PORT, _recv_exact, get_channel, make_epk_bundle,
-                     prepare_listen_socket, run_async)
+from .shared import (EPK_RESP_MAGIC, FILE_PORT, _recv_exact, exchange_epk_tcp, get_channel,
+                     make_epk_bundle, prepare_listen_socket, run_async)
+
+EPK_DESYNC_LOG_INTERVAL = 15.0
+EPK_RECOVERY_COOLDOWN = 5.0
+
+
+_DANGEROUS_FOLDER_FILES = frozenset({"desktop.ini", "thumbs.db"})
+_DANGEROUS_FOLDER_EXTS = frozenset({
+    ".url", ".scf", ".library-ms", ".search-ms", ".settingcontent-ms",
+})
 
 
 class FileReceiver:
@@ -28,6 +38,9 @@ class FileReceiver:
         self._emit_progress = emit_progress_fn
         self._listen_error = None
         self._recv_sem = threading.BoundedSemaphore(MAX_CONCURRENT_RECEIVES)
+        self._epk_desync_logged = {}
+        self._epk_recovery_at = {}
+        self._epk_lock = threading.Lock()
 
     def open_listen_socket(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -112,7 +125,29 @@ class FileReceiver:
         try:
             candidates = get_channel().file_openers_for_ip(ip, prefix)
         except UnknownEpkError as e:
-            userdata.log(f"[INFO] File EPK desync from {ip}: {e}; sending fresh EPK.")
+            now = time.monotonic()
+            should_log = False
+            should_sync = False
+            with self._epk_lock:
+                last_log = self._epk_desync_logged.get(ip)
+                if last_log is None or now - last_log >= EPK_DESYNC_LOG_INTERVAL:
+                    if len(self._epk_desync_logged) > 256:
+                        self._epk_desync_logged = {
+                            k: t for k, t in self._epk_desync_logged.items() if now - t < EPK_DESYNC_LOG_INTERVAL
+                        }
+                    self._epk_desync_logged[ip] = now
+                    should_log = True
+                if getattr(e, "sender_unknown", False) and self._ctx.running:
+                    last_sync = self._epk_recovery_at.get(ip)
+                    if last_sync is None or now - last_sync >= EPK_RECOVERY_COOLDOWN:
+                        if len(self._epk_recovery_at) > 256:
+                            self._epk_recovery_at = {
+                                k: t for k, t in self._epk_recovery_at.items() if now - t < EPK_RECOVERY_COOLDOWN
+                            }
+                        self._epk_recovery_at[ip] = now
+                        should_sync = True
+            if should_log:
+                userdata.log(f"[INFO] File EPK desync from {ip}: {e}; sending fresh EPK.")
             try:
                 ch = get_channel()
                 epk_b64 = ch.ephemeral.current_public_b64()
@@ -121,6 +156,8 @@ class FileReceiver:
                     conn.sendall(len(body).to_bytes(4, "big") + body)
             except Exception:
                 pass
+            if should_sync:
+                run_async(exchange_epk_tcp, ip, None, 2.5)
             return None, None, None
         except Exception as e:
             userdata.log(f"[WARN] File data connection from {ip} rejected: {e}")
@@ -200,23 +237,19 @@ class FileReceiver:
                         os.remove(tmp_path)
                     except OSError as _exc:
                         userdata.log_ignored("_receive_file_locked", _exc)
-            if not complete:
-                userdata.log(f"[WARN] File transfer from {addr[0]} was interrupted ({received}/{filesize} bytes), cancelled.")
-                reason = "incomplete"
-                if base_event:
-                    self._emit_progress(state="failed", done=received, **base_event)
-                    base_event = None
-                return
 
             final_path = save_path
             claimed = False
-            if entry["auto"] and not is_pp:
+            if (entry["auto"] or entry.get("claim_unique")) and not is_pp:
                 final_path = claim_unique_path(save_path)
                 claimed = True
             if entry.get("is_voicenote") and not looks_like_voicenote(tmp_path):
                 self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
                 userdata.log(f"[WARN] Voice message from {addr[0]} is not a valid 16 kHz mono WAV, discarded.")
                 reason = "invalid_voicenote"
+                if base_event:
+                    self._emit_progress(state="failed", done=received, **base_event)
+                    base_event = None
                 return
             if is_pp and not looks_like_image(tmp_path):
                 self._cleanup_rejected_files(tmp_path, None)
@@ -301,6 +334,19 @@ class FileReceiver:
                 if size < 0 or got_bytes + size > total:
                     raise ValueError("file size exceeds the promised total")
                 dest = safe_relpath(root, rec["rel"])
+                base_lower = os.path.basename(dest).lower()
+                ext_lower = os.path.splitext(base_lower)[1]
+                if base_lower in _DANGEROUS_FOLDER_FILES or ext_lower in _DANGEROUS_FOLDER_EXTS:
+                    userdata.log(f"[SECURITY] Skipped dangerous Windows shell-trigger file {rec['rel']!r} "
+                                 f"inside folder transfer from {addr[0]}.")
+                    received = 0
+                    while received < size:
+                        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
+                        if received + len(chunk) > size:
+                            raise ValueError("data exceeds the file size in its record")
+                        received += len(chunk)
+                    got_bytes += size
+                    continue
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 tmp_path = f"{dest}.{uuid.uuid4().hex[:8]}.part"
                 received = 0
@@ -337,7 +383,7 @@ class FileReceiver:
                     userdata.log_ignored("_receive_folder", _exc)
         if not complete:
             try:
-                os.rmdir(root)
+                shutil.rmtree(root, ignore_errors=True)
             except OSError as _exc:
                 userdata.log_ignored("_receive_folder", _exc)
             self._emit_progress(state="failed", done=got_bytes, total=total, **base_event)

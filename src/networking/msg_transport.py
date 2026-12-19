@@ -8,14 +8,17 @@ from data import userdata as userdata
 
 from .cipher import ForwardSecrecyRequiredError, NoMatchingKeyError, StaleMessageError, UnknownEpkError
 from .shared import (EPK_REQ_MAGIC, EPK_RESP_MAGIC, MAX_CONNECTIONS_PER_IP, MAX_MESSAGE_SIZE,
-                     MESSAGE_FRAME_DEADLINE, MESSAGE_PORT, allow_ip_roaming, get_channel,
-                     make_epk_bundle, prepare_listen_socket, require_signed_discovery, verify_epk_bundle)
+                     MESSAGE_FRAME_DEADLINE, MESSAGE_PORT, allow_broadcast_discovery,
+                     exchange_epk_tcp, get_channel, ignore_key_change, make_epk_bundle,
+                     prepare_listen_socket, require_signed_discovery, run_async, verify_epk_bundle)
 
 LISTEN_BACKLOG = 128
 LISTEN_RETRY_MIN = 0.5
 LISTEN_RETRY_MAX = 10.0
 LISTEN_MAX_ACCEPT_ERRORS = 5
 STALE_LOG_INTERVAL = 30.0
+EPK_DESYNC_LOG_INTERVAL = 15.0
+EPK_RECOVERY_COOLDOWN = 5.0
 
 ROAMING_MAX_FRAME = 512 * 1024
 ROAMING_MAX_PARALLEL = 4
@@ -57,6 +60,9 @@ class MessageTransport:
         self._conn_lock = threading.Lock()
         self._unknown_logged = {}
         self._stale_logged = {}
+        self._epk_desync_logged = {}
+        self._epk_recovery_at = {}
+        self._log_lock = threading.Lock()
         self._listen_error = None
 
     def open_listen_socket(self):
@@ -142,22 +148,24 @@ class MessageTransport:
 
     def _log_unknown_ip(self, ip: str):
         now = time.monotonic()
-        last = self._unknown_logged.get(ip)
-        if last is not None and now - last < 30.0:
-            return
-        if len(self._unknown_logged) > 256:
-            self._unknown_logged = {k: t for k, t in self._unknown_logged.items() if now - t < 30.0}
-        self._unknown_logged[ip] = now
+        with self._log_lock:
+            last = self._unknown_logged.get(ip)
+            if last is not None and now - last < 30.0:
+                return
+            if len(self._unknown_logged) > 256:
+                self._unknown_logged = {k: t for k, t in self._unknown_logged.items() if now - t < 30.0}
+            self._unknown_logged[ip] = now
         userdata.log(f"[WARN] Message connection from {ip} closed: not a known peer (it needs a key and must not be blocked).")
 
     def _log_stale(self, peer_id: str, error: StaleMessageError):
         now = time.monotonic()
-        last = self._stale_logged.get(peer_id)
-        if last is not None and now - last < STALE_LOG_INTERVAL:
-            return
-        if len(self._stale_logged) > 256:
-            self._stale_logged = {k: t for k, t in self._stale_logged.items() if now - t < STALE_LOG_INTERVAL}
-        self._stale_logged[peer_id] = now
+        with self._log_lock:
+            last = self._stale_logged.get(peer_id)
+            if last is not None and now - last < STALE_LOG_INTERVAL:
+                return
+            if len(self._stale_logged) > 256:
+                self._stale_logged = {k: t for k, t in self._stale_logged.items() if now - t < STALE_LOG_INTERVAL}
+            self._stale_logged[peer_id] = now
         userdata.log(f"[WARN] {error}. Check the Windows clock on both PCs.")
 
     def _roaming_allowed(self, ip: str) -> bool:
@@ -180,6 +188,34 @@ class MessageTransport:
             with self._roaming_lock:
                 self._roaming_fails.append((time.monotonic(), ip))
             raise
+
+    def _log_epk_desync(self, ip: str, error):
+        now = time.monotonic()
+        with self._log_lock:
+            last = self._epk_desync_logged.get(ip)
+            if last is not None and now - last < EPK_DESYNC_LOG_INTERVAL:
+                return
+            if len(self._epk_desync_logged) > 256:
+                self._epk_desync_logged = {
+                    k: t for k, t in self._epk_desync_logged.items() if now - t < EPK_DESYNC_LOG_INTERVAL
+                }
+            self._epk_desync_logged[ip] = now
+        userdata.log(f"[INFO] EPK desync from {ip}: {error}; sending fresh EPK for recovery.")
+
+    def _trigger_epk_sync(self, ip: str):
+        if not self._ctx.running:
+            return
+        now = time.monotonic()
+        with self._log_lock:
+            last = self._epk_recovery_at.get(ip)
+            if last is not None and now - last < EPK_RECOVERY_COOLDOWN:
+                return
+            if len(self._epk_recovery_at) > 256:
+                self._epk_recovery_at = {
+                    k: t for k, t in self._epk_recovery_at.items() if now - t < EPK_RECOVERY_COOLDOWN
+                }
+            self._epk_recovery_at[ip] = now
+        run_async(exchange_epk_tcp, ip, None, 2.5)
 
     def _send_epk_response(self, conn: socket.socket):
         try:
@@ -226,10 +262,21 @@ class MessageTransport:
                 if bundle is None:
                     userdata.log(f"[WARN] Invalid EPK bundle from {ip}, rejected.")
                     return
+                bid = bundle.get("id")
+                get_peer = getattr(self._peers, "get", None)
+                is_expected = getattr(self._peers, "is_expected_peer", None)
+                known_or_invited = bool(
+                    (get_peer and get_peer(bid) is not None)
+                    or (is_expected and is_expected(bid))
+                )
+                if unknown_ip and not known_or_invited and not allow_broadcast_discovery():
+                    self._log_unknown_ip(ip)
+                    return
                 if self._peers.apply_epk_bundle(
                     bundle, ip,
                     require_signed=require_signed_discovery(),
-                    allow_roaming=allow_ip_roaming(),
+                    allow_roaming=self._allow_roaming(),
+                    ignore_key_change=ignore_key_change(),
                 ):
                     self._send_epk_response(conn)
                 return
@@ -239,8 +286,10 @@ class MessageTransport:
             try:
                 authed_id, data = self.open_packet(ip, data)
             except UnknownEpkError as e:
-                userdata.log(f"[INFO] EPK desync from {ip}: {e}; sending fresh EPK for recovery.")
+                self._log_epk_desync(ip, e)
                 self._send_epk_response(conn)
+                if getattr(e, "sender_unknown", False):
+                    self._trigger_epk_sync(ip)
                 return
             except ForwardSecrecyRequiredError as e:
                 userdata.log(f"[WARN] Forward Secrecy policy blocked packet from {ip}: {e}")

@@ -126,9 +126,6 @@ class AttachmentStrip(QWidget):
     def paths(self) -> list:
         return list(self._paths)
 
-    def is_open(self) -> bool:
-        return self._open
-
     def set_paths(self, paths, animate: bool = True):
         paths = list(paths)
         if paths == self._paths and bool(paths) == self._open:

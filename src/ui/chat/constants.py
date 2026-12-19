@@ -14,8 +14,3 @@ INPUT_MIN_HEIGHT = 44
 INPUT_MAX_HEIGHT = 110
 INPUT_FONT_BOOST_PT = 1.5  # tambahan ukuran font kotak ketik (pt)
 INPUT_BAR_PADDING = 28   # tinggi bar input = tinggi kotak ketik + nilai ini
-
-# Panel emoji di bawah kotak ketik.
-EMOJI_COLUMNS = 8
-EMOJIS = ("\U0001F600", "\U0001F602", "\u2764\ufe0f", "\U0001F44D",
-          "\U0001F389", "\U0001F622", "\U0001F62E", "\U0001F525")

@@ -365,9 +365,10 @@ def test_main_window_show_chat_page_switches_page_and_restores_the_window(monkey
     stub = types.SimpleNamespace(
         _show_from_tray=lambda: calls.append("restore"),
         stack=types.SimpleNamespace(setCurrentWidget=lambda w: calls.append(("page", w))),
-        chat_app="CHAT", side_menu=types.SimpleNamespace(hide=lambda: calls.append("menu")))
+        chat_app="CHAT",
+        nav_rail=types.SimpleNamespace(set_active=lambda key: calls.append(("nav", key))))
     main_window.MainWindow.show_chat_page(stub)
-    assert calls == ["restore", ("page", "CHAT"), "menu", "front"]
+    assert calls == ["restore", ("page", "CHAT"), ("nav", "lan_chat"), "front"]
 
 
 # ----------------------------------------------------------------------

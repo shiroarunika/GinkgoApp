@@ -28,7 +28,7 @@ from data import userdata as userdata
 from data.fixed_groups import sanitize_group_settings
 
 from . import shared
-from .sanitize import MAX_GROUP_MEMBERS, clean_group_id, clean_id_list, clean_str
+from .sanitize import MAX_GROUP_MEMBERS, clean_finite_float, clean_group_id, clean_id_list, clean_str
 
 GROUP_CHECK_INTERVAL = 15.0     # detik antar putaran pemeriksaan
 GROUP_ACK_TIMEOUT = 8.0         # detik menunggu group_ack sebelum anggota dianggap tidak di grup
@@ -244,7 +244,7 @@ class GroupService:
             meta["admin_id"] = admin_id
         if isinstance(packet.get("settings"), dict):
             meta["settings"] = sanitize_group_settings(packet.get("settings"))
-        hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+        hb_ts = clean_finite_float(packet.get("admin_hb_ts"))
         hb_sig = clean_str(packet.get("admin_hb_sig"), 256)
         if admin_id and hb_ts and hb_sig and self.verify_heartbeat(gid, admin_id, hb_ts, hb_sig):
             meta["admin_hb_ts"] = hb_ts

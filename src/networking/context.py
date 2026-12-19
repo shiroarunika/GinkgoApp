@@ -71,6 +71,7 @@ class NodeContext:
         self.group_snapshot = None
         self.sockets = []
         self.threads = []
+        self._res_lock = threading.Lock()
         # (jenis, peer_id) -> waktu (monotonic) laporan keamanan terakhir
         self._security_last = {}
         self._security_lock = threading.Lock()
@@ -118,25 +119,33 @@ class NodeContext:
                 userdata.log_exception("Callback on_security_event error", e, "ERROR")
 
     def register_socket(self, sock):
-        self.sockets.append(sock)
+        with self._res_lock:
+            self.sockets.append(sock)
 
     def unregister_socket(self, sock):
         """Lepas socket yang sudah ditutup sendiri oleh pemiliknya (mis. listener yang dibangun ulang)."""
-        try:
-            self.sockets.remove(sock)
-        except ValueError:
-            pass
+        with self._res_lock:
+            try:
+                self.sockets.remove(sock)
+            except ValueError:
+                pass
 
     def spawn(self, target, *args):
         """Jalankan thread latar jangka panjang (listener/loop) dan catat."""
         thread = threading.Thread(target=target, args=args, daemon=True)
         thread.start()
-        self.threads.append(thread)
+        with self._res_lock:
+            self.threads = [t for t in self.threads if t.is_alive()]
+            self.threads.append(thread)
         return thread
 
     def shutdown(self):
         self._stop_event.set()
-        for sock in self.sockets:
+        with self._res_lock:
+            socks = list(self.sockets)
+            self.sockets.clear()
+            self.threads.clear()
+        for sock in socks:
             try:
                 # shutdown dulu: di Linux, close() saja tidak membangunkan
                 # accept() yang sedang menunggu di thread lain.
@@ -147,5 +156,3 @@ class NodeContext:
                 sock.close()
             except OSError:
                 pass
-        self.sockets.clear()
-        self.threads.clear()

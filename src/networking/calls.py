@@ -40,7 +40,6 @@ SIGNAL_TIMEOUT = 5.0
 SIGNAL_ATTEMPTS = 2
 
 _CALL_ID_RE = re.compile(r"[0-9a-f]{32}")
-_SIGNAL_TYPES = ("call_invite", "call_accept", "call_reject", "call_end", "call_report")
 
 
 def _clean_call_id(value) -> str:
@@ -203,20 +202,21 @@ class CallService:
             except OSError as e:
                 return None, f"The audio connection could not be opened: {e}"
             call.udp_port = call.sock.getsockname()[1]
+            call.ring_timer = threading.Timer(RING_TIMEOUT, self._ring_timeout, args=(call.call_id,))
+            call.ring_timer.daemon = True
             self._call = call
+            call.ring_timer.start()
         self._emit_state(call)
         payload = {"type": "call_invite", "call_id": call.call_id,
                    "eph": base64.b64encode(call.eph_public).decode("ascii"), "udp_port": call.udp_port}
         name = self._name(peer_id)
         self._send_signal_async(call, payload, on_fail=lambda: self._end(
             call.call_id, "unreachable", f"Could not reach {name}.", warning=True))
-        call.ring_timer = threading.Timer(RING_TIMEOUT, self._ring_timeout, args=(call.call_id,))
-        call.ring_timer.daemon = True
-        call.ring_timer.start()
         return call.call_id, ""
 
     def accept_call(self, call_id: str):
         """Terima panggilan masuk. -> (True, "") atau (False, alasan)."""
+        setup_failed = False
         with self._lock:
             call = self._call
             if call is None or call.call_id != call_id or call.state != "ringing":
@@ -230,12 +230,15 @@ class CallService:
                 call.sock = self._open_socket()
             except (ValueError, OSError) as e:
                 userdata.log(f"[WARN] Call: could not accept the call: {e}")
-                self._end(call_id, "error", "The call could not be set up securely.", warning=True,
-                          notify="failed")
-                return False, "The call could not be set up securely."
-            call.udp_port = call.sock.getsockname()[1]
-            call.state = "checking"
-            self._start_threads(call)
+                setup_failed = True
+            else:
+                call.udp_port = call.sock.getsockname()[1]
+                call.state = "checking"
+                self._start_threads(call)
+        if setup_failed:
+            self._end(call_id, "error", "The call could not be set up securely.", warning=True,
+                      notify="failed")
+            return False, "The call could not be set up securely."
         self._emit_state(call)
         payload = {"type": "call_accept", "call_id": call.call_id,
                    "eph": base64.b64encode(call.eph_public).decode("ascii"), "udp_port": call.udp_port}
@@ -244,22 +247,25 @@ class CallService:
             call.call_id, "unreachable", f"Could not reach {name}.", warning=True))
         return True, ""
 
-    def reject_call(self, call_id: str):
-        call = self._call
-        if call is not None and call.call_id == call_id and call.state == "ringing":
-            self._end(call_id, "declined", "Call declined.", warning=False, notify="declined")
+    def reject_call(self, call_id: str) -> bool:
+        return self._end(call_id, "declined", "Call declined.", warning=False, notify="declined",
+                         expected_states=("ringing",))
 
     def hang_up(self, call_id=None):
         """Akhiri panggilan (juga membatalkan yang belum diangkat)."""
-        call = self._call
-        if call is None or (call_id and call.call_id != call_id):
-            return
-        if call.state == "ringing":
-            self.reject_call(call.call_id)
-        elif call.state == "calling":
-            self._end(call.call_id, "cancelled", "Call cancelled.", warning=False, notify="cancel")
-        else:
-            self._end(call.call_id, "hangup", "Call ended.", warning=False, notify="hangup")
+        with self._lock:
+            call = self._call
+            if call is None or (call_id and call.call_id != call_id):
+                return
+            cid, state = call.call_id, call.state
+        if state == "ringing":
+            if self.reject_call(cid):
+                return
+        elif state == "calling":
+            if self._end(cid, "cancelled", "Call cancelled.", warning=False, notify="cancel",
+                         expected_states=("calling",)):
+                return
+        self._end(cid, "hangup", "Call ended.", warning=False, notify="hangup")
 
     def set_muted(self, muted: bool):
         call = self._call
@@ -303,6 +309,7 @@ class CallService:
         if info.get("blocked") or not media.AVAILABLE:
             return
         busy = False
+        superseded = None
         with self._lock:
             current = self._call
             if current is not None:
@@ -312,7 +319,12 @@ class CallService:
                     # Saling menelepon bersamaan: id yang lebih besar mengalah dan menerima tawaran lawan.
                     if self._ctx.my_id < peer_id:
                         return                                # lawan yang mengalah; tawaran kita tetap jalan
-                    self._end(current.call_id, "superseded", "", warning=False, notify=None, silent=True)
+                    self._call = None
+                    current.stop.set()
+                    if current.ring_timer:
+                        current.ring_timer.cancel()
+                    old_sock, current.sock = current.sock, None
+                    superseded = (current, old_sock)
                 else:
                     busy = True
             if not busy:
@@ -322,6 +334,18 @@ class CallService:
                 call.ring_timer = threading.Timer(RING_TIMEOUT + 5, self._missed_timeout, args=(call_id,))
                 call.ring_timer.daemon = True
                 call.ring_timer.start()
+        if superseded is not None:
+            old_call, old_sock = superseded
+            if old_sock is not None:
+                try:
+                    old_sock.close()
+                except OSError:
+                    pass
+            old_call.jitter.clear()
+            self._emit({"event": "ended", "call_id": old_call.call_id, "peer_id": old_call.peer_id,
+                        "name": self._name(old_call.peer_id), "reason": "superseded", "message": "",
+                        "warning": False, "duration": 0, "outgoing": old_call.outgoing,
+                        "silent": True, "details": {}})
         if busy:
             run_async(self._send_signal, peer_id, addr[0], {"type": "call_reject", "call_id": call_id,
                                                            "reason": "busy"})
@@ -333,22 +357,26 @@ class CallService:
         eph, port = _decode_key(packet.get("eph")), _clean_port(packet.get("udp_port"))
         if call is None or not call.outgoing or call.state != "calling" or not eph or not port:
             return
+        setup_failed = False
         with self._lock:
-            if call.state != "calling":
+            if self._call is not call or call.state != "calling":
                 return
             try:
                 call.cipher = media.derive_cipher(call.eph_private, eph, call.call_id,
                                                   self._ctx.my_id, call.peer_id, i_am_caller=True)
             except ValueError as e:
                 userdata.log(f"[WARN] Call: {e}")
-                self._end(call.call_id, "error", "The call could not be set up securely.", warning=True,
-                          notify="failed")
-                return
-            if call.ring_timer:
-                call.ring_timer.cancel()
-            call.peer_ip, call.peer_udp_port, call.peer_eph = addr[0], port, eph
-            call.state = "checking"
-            self._start_threads(call)
+                setup_failed = True
+            else:
+                if call.ring_timer:
+                    call.ring_timer.cancel()
+                call.peer_ip, call.peer_udp_port, call.peer_eph = addr[0], port, eph
+                call.state = "checking"
+                self._start_threads(call)
+        if setup_failed:
+            self._end(call.call_id, "error", "The call could not be set up securely.", warning=True,
+                      notify="failed")
+            return
         self._emit_state(call)
 
     def _on_reject(self, packet, addr):
@@ -357,9 +385,11 @@ class CallService:
             return
         name = self._name(call.peer_id)
         if packet.get("reason") == "busy":
-            self._end(call.call_id, "busy", f"{name} is busy on another call.", warning=False)
+            self._end(call.call_id, "busy", f"{name} is busy on another call.", warning=False,
+                      expected_states=("calling",))
         else:
-            self._end(call.call_id, "rejected", f"{name} declined the call.", warning=False)
+            self._end(call.call_id, "rejected", f"{name} declined the call.", warning=False,
+                      expected_states=("calling",))
 
     def _on_end(self, packet, addr):
         call = self._current(packet)
@@ -520,24 +550,34 @@ class CallService:
     # ------------------------------------------------------------------
     # Mengakhiri panggilan
     def _ring_timeout(self, call_id: str):
-        call = self._call
-        if call is not None and call.call_id == call_id and call.state == "calling":
-            name = self._name(call.peer_id)
-            self._end(call_id, "no_answer", f"{name} did not answer.", warning=False, notify="cancel")
+        with self._lock:
+            call = self._call
+            if call is None or call.call_id != call_id or call.state != "calling":
+                return
+            peer_id = call.peer_id
+        name = self._name(peer_id)
+        self._end(call_id, "no_answer", f"{name} did not answer.", warning=False, notify="cancel",
+                  expected_states=("calling",))
 
     def _missed_timeout(self, call_id: str):
-        call = self._call
-        if call is not None and call.call_id == call_id and call.state == "ringing":
-            self._end(call_id, "missed", f"Missed voice call from {self._name(call.peer_id)}.", warning=False)
+        with self._lock:
+            call = self._call
+            if call is None or call.call_id != call_id or call.state != "ringing":
+                return
+            peer_id = call.peer_id
+        self._end(call_id, "missed", f"Missed voice call from {self._name(peer_id)}.", warning=False,
+                  expected_states=("ringing",))
 
     def _end(self, call_id: str, reason: str, message: str, warning: bool, notify=None, silent=False,
-             details=None, sync=False):
+             details=None, sync=False, expected_states=None) -> bool:
         """Akhiri panggilan `call_id` (diam-diam bila sudah berakhir). `notify` = alasan yang dikirim ke
         lawan lewat call_end, atau "declined" (call_reject), atau None (tidak memberi tahu)."""
         with self._lock:
             call = self._call
             if call is None or call.call_id != call_id:
-                return
+                return False
+            if expected_states is not None and call.state not in expected_states:
+                return False
             self._call = None
             call.stop.set()
             if call.ring_timer:
@@ -564,3 +604,4 @@ class CallService:
                     "name": self._name(call.peer_id), "reason": reason, "message": message,
                     "warning": warning, "duration": duration, "outgoing": call.outgoing,
                     "silent": silent, "details": details or {}})
+        return True

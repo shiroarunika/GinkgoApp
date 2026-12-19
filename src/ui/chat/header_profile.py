@@ -38,6 +38,10 @@ class HeaderProfileArea(QWidget):
     def set_clickable(self, on: bool):
         """Hanya chat grup dan pribadi yang punya profil; broadcast tidak."""
         self._clickable = on
+        if not on and self.property("pressed"):
+            self.setProperty("pressed", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
         self.setCursor(Qt.CursorShape.PointingHandCursor if on else Qt.CursorShape.ArrowCursor)
         self.setStyleSheet(self._base_qss() + (self._interactive_qss() if on else ""))
 

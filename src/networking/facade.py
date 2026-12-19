@@ -8,7 +8,6 @@ Class ini TIDAK berisi logika protokol. Tugasnya hanya:
 API publik sama dengan networking.py versi lama, termasuk atribut callback
 (`messenger.on_group_invite = fn`, dst.) yang bisa dipasang SETELAH objek dibuat.
 """
-import os
 import threading
 import time
 
@@ -28,8 +27,7 @@ from .shared import (INVITE_FP_SOURCE, NET_WATCH_INTERVAL, PEERS_FILE, set_chann
                      get_broadcast_addr, get_local_ip, get_netmask,
                      fingerprint_hex, identity_available, identity_error, is_any_local_lan_ip,
                      is_usable_ip, make_invite_token,
-                     my_public_key_b64, parse_fingerprint, parse_invite_token, run_async,
-                     udp_broadcast_enabled)
+                     my_public_key_b64, parse_fingerprint, parse_invite_token, run_async)
 
 from config import reader as configreader
 from data import userdata as userdata
@@ -74,7 +72,6 @@ class LANMessenger:
         self._net_state = None            # IP terakhir yang teramati; None = jaringan mati
         self._net_lock = threading.Lock()
         self._net_changed_at = 0.0        # waktu (epoch) jaringan KITA terakhir putus / kembali / ganti
-        self._background_paused = False
 
         # Listener pesan adalah pintu masuk semua paket kontrol; service lain
         # mendaftarkan tipe paket miliknya ke sana.
@@ -237,7 +234,7 @@ class LANMessenger:
                 return False
             self.ctx.update_network(ip, broadcast)
         self.channel.ephemeral.rotate()
-        if self.discovery.restart_sockets() and udp_broadcast_enabled():
+        if self.discovery.restart_sockets():
             self.discovery.announce()
         return True
 
@@ -261,15 +258,26 @@ class LANMessenger:
 
     def _refresh_discovery(self):
         try:
+            net_changed = False
             with self._net_lock:
                 self._lan_mask = None
                 ip = self._current_ip()
-                if ip != self._net_state:
+                previous, self._net_state = self._net_state, ip
+                if ip != previous:
                     self._net_changed_at = time.time()
-                self._net_state = ip
+                    net_changed = True
+                if previous is not None and ip != previous:
+                    callback = self.callbacks.on_network_lost
+                    if callback:
+                        try:
+                            callback()
+                        except Exception as e:
+                            userdata.log_exception("Callback on_network_lost error", e, "ERROR")
                 if ip is not None:
                     self.ctx.update_network(ip, get_broadcast_addr(ip, get_netmask(ip)))
-            if self.discovery.restart_sockets() and udp_broadcast_enabled():
+            if net_changed and ip is not None:
+                self.channel.ephemeral.rotate()
+            if self.discovery.restart_sockets():
                 self.discovery.announce()
         except Exception as e:
             userdata.log_exception("Discovery refresh failed", e, "WARN")
@@ -517,7 +525,6 @@ class LANMessenger:
 
     def set_presence_paused(self, paused: bool):
         """True saat jendela di-minimize/tray: jeda aktivitas keluar periodik. False: lanjut + cek ulang."""
-        self._background_paused = bool(paused)
         self.presence.set_paused(paused)
         self.groups.set_paused(paused)
 
@@ -604,8 +611,11 @@ class LANMessenger:
     def request_pp(self, peer_id):
         return self.files.request_pp(peer_id)
 
-    def accept_file_offer(self, peer_id, transfer_id, save_path):
-        return self.files.accept_file_offer(peer_id, transfer_id, save_path)
+    def retry_missing_pp_once(self, peer_id) -> bool:
+        return self.files.retry_missing_pp_once(peer_id)
+
+    def accept_file_offer(self, peer_id, transfer_id, save_path, claim_unique: bool = False):
+        return self.files.accept_file_offer(peer_id, transfer_id, save_path, claim_unique=claim_unique)
 
     def reject_file_offer(self, peer_id, transfer_id):
         return self.files.reject_file_offer(peer_id, transfer_id)

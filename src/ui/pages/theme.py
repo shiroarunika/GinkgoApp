@@ -12,14 +12,14 @@ from config import reader as configreader
 from utils import icons as icons
 from appearance import loader
 from appearance.schema import SCHEMA
-from ui.pages.settings import _centered_page_box, _divider, _hint_label, _section_title, restart_application
+from ui.pages.settings_widgets import _centered_page_box, _divider, _hint_label, _section_title, restart_application
 from appearance import qfont, scrollbar_stylesheet, theme
 
 _RGBA = re.compile(r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(\d{1,3}(?:\.\d+)?%?)\s*)?\)$", re.I)
 
 
 def parse_color(text: str):
-    """QColor from '#rrggbb', a color name, or rgb()/rgba() (alpha 0-255 or %). None if invalid."""
+    """QColor from '#rrggbb', a color name, or rgb()/rgba() (alpha 0-255, 0.0-1.0, or %). None if invalid."""
     text = (text or "").strip()
     if not text:
         return None
@@ -31,7 +31,13 @@ def parse_color(text: str):
         a = 255
         if m.group(4):
             raw = m.group(4)
-            a = round(float(raw[:-1]) * 2.55) if raw.endswith("%") else int(float(raw))
+            if raw.endswith("%"):
+                a = round(float(raw[:-1]) * 2.55)
+            elif "." in raw:
+                fv = float(raw)
+                a = round(fv * 255) if 0.0 <= fv <= 1.0 else int(round(fv))
+            else:
+                a = int(raw)
             if not 0 <= a <= 255:
                 return None
         return QColor(r, g, b, a)
@@ -254,22 +260,43 @@ class ThemeUI(QWidget):
             r.set_text(r.default)
 
     def _save(self):
-        bad = [f"{g}.{k}" for (g, k), r in self._rows.items() if not r.is_valid()]
+        bad = [f"{self._edit_mode}.{g}.{k}" for (g, k), r in self._rows.items() if not r.is_valid()]
+        for mode, edits in self._pending.items():
+            for (group, key), text in edits.items():
+                if parse_color(text) is None:
+                    label = f"{mode}.{group}.{key}"
+                    if label not in bad:
+                        bad.append(label)
         if bad:
             QMessageBox.warning(self, "Invalid color",
                                 "These values are not valid colors, so nothing was saved:\n\n"
                                 + "\n".join(bad[:15]) + ("\n..." if len(bad) > 15 else ""))
             return
         cfg = configreader.config
-        for mode, edits in self._pending.items():
-            for (group, key), text in edits.items():
-                sec = loader.section_name(mode, group)
-                if not cfg.has_section(sec):
-                    cfg.add_section(sec)
-                cfg.set(sec, key, text)
+        with configreader._config_lock:
+            prev_sections = set(cfg.sections())
+            prev_values = []
+            for mode, edits in self._pending.items():
+                for (group, key), text in edits.items():
+                    sec = loader.section_name(mode, group)
+                    old_val = cfg.get(sec, key, fallback=None)
+                    prev_values.append((sec, key, old_val))
+                    if not cfg.has_section(sec):
+                        cfg.add_section(sec)
+                    parsed = parse_color(text)
+                    cfg.set(sec, key, format_color(parsed) if parsed is not None else text)
         try:
             configreader.save_config()
         except Exception as e:
+            with configreader._config_lock:
+                for sec, key, old_val in reversed(prev_values):
+                    if old_val is not None:
+                        cfg.set(sec, key, old_val)
+                    elif cfg.has_section(sec):
+                        cfg.remove_option(sec, key)
+                for sec in list(cfg.sections()):
+                    if sec not in prev_sections and not cfg.options(sec):
+                        cfg.remove_section(sec)
             QMessageBox.critical(self, "Error", f"Failed to save config.conf:\n{e}")
             return
         had_changes = any(self._pending.values())
@@ -281,15 +308,28 @@ class ThemeUI(QWidget):
         if mode == configreader.current_theme:
             return
         cfg = configreader.config
-        if not cfg.has_section("theme"):
-            cfg.add_section("theme")
-        cfg.set("theme", "current_theme", mode)
+        with configreader._config_lock:
+            had_section = cfg.has_section("theme")
+            prev = cfg.get("theme", "current_theme", fallback=None)
+            if not had_section:
+                cfg.add_section("theme")
+            cfg.set("theme", "current_theme", mode)
         try:
             configreader.save_config()
         except Exception as e:
+            with configreader._config_lock:
+                if prev is not None:
+                    cfg.set("theme", "current_theme", prev)
+                elif had_section:
+                    cfg.remove_option("theme", "current_theme")
+                else:
+                    cfg.remove_section("theme")
             QMessageBox.critical(self, "Error", f"Failed to save the theme:\n{e}")
-            self._active_buttons[configreader.current_theme].setChecked(True)
+            btn = self._active_buttons.get(configreader.current_theme)
+            if btn is not None:
+                btn.setChecked(True)
             return
+        configreader.current_theme = mode
         if self._ask_restart(f"The theme is set to: {mode.capitalize()}."):
             restart_application()
 

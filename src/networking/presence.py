@@ -14,7 +14,6 @@ Keterbatasan: hanya memeriksa peer yang SUDAH dikenal.
 
 `is_checking(peer_id)` untuk UI ("memeriksa..."): True selama pengecekan peer itu berjalan.
 """
-import socket
 import threading
 import time
 import uuid
@@ -22,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .sanitize import clean_str
 from .shared import (MESSAGE_PORT, PING_TIMEOUT, PRESENCE_ACTIVE_INTERVAL,
-                     PRESENCE_CONNECT_TIMEOUT, PRESENCE_FAIL_THRESHOLD, PRESENCE_INTERVAL,
+                     PRESENCE_FAIL_THRESHOLD, PRESENCE_INTERVAL,
                      PRESENCE_RETRY_DELAY, _send_framed_tcp, ip_reply_presence_enabled,
                      run_async, allow_ip_roaming)
 from data import userdata as userdata
@@ -30,16 +29,6 @@ from data import userdata as userdata
 
 # Fokus kembali: peer aktif tidak dicek ulang kalau pengecekan terakhirnya lebih baru dari ini.
 FOCUS_RECHECK_MIN_AGE = 5.0
-
-
-def ip_replies(ip: str, port: int = MESSAGE_PORT, timeout: float = PRESENCE_CONNECT_TIMEOUT) -> bool:
-    """True kalau IP membalas sambungan TCP. Tidak dipakai lagi oleh PresenceService
-    (diganti ping/pong), dipertahankan supaya impor lama tidak putus."""
-    try:
-        with socket.create_connection((ip, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 class PresenceService:
@@ -193,7 +182,11 @@ class PresenceService:
         info = self.peers.get(peer_id)
         if info is None or info.get("blocked"):
             return   # diblokir sesudah ping berangkat: jangan tandai online
-        _info, _new, was_offline, _changed = self.peers.mark_seen(peer_id, info["username"], info["ip"])
+        username = info.get("username") or peer_id
+        ip = info.get("ip") or ""
+        if not ip:
+            return
+        _info, _new, was_offline, _changed = self.peers.mark_seen(peer_id, username, ip)
         if was_offline:
             self.peers.save()
             if callbacks.on_peer_status_changed:

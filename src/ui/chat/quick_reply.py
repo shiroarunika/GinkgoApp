@@ -139,6 +139,7 @@ class QuickReplyWindow(QWidget):
     ):
         super().__init__(None)
         self.peer_id = peer_id
+        self.peer_name = peer_name or ""
         self._height_anim = None
         self._resizing_edges = None
         self._resize_start_pos = None
@@ -357,9 +358,15 @@ class QuickReplyWindow(QWidget):
             row_layout.addStretch(1)
 
         self.messages_layout.addWidget(row)
+        while self.messages_layout.count() > 50:
+            old_item = self.messages_layout.takeAt(0)
+            old_w = old_item.widget() if old_item is not None else None
+            if old_w is not None:
+                old_w.hide()
+                old_w.deleteLater()
         self.messages_container.adjustSize()
         self._apply_target_height(animate=animate and self.isVisible())
-        QTimer.singleShot(0, self._scroll_to_bottom)
+        QTimer.singleShot(0, self, self._scroll_to_bottom)
 
     def _desired_window_height(self) -> int:
         header_h = self.header.sizeHint().height()
@@ -402,15 +409,20 @@ class QuickReplyWindow(QWidget):
         if start_h == target_h:
             return
         if self._height_anim is not None:
-            self._height_anim.stop()
+            try:
+                self._height_anim.stop()
+            except RuntimeError:
+                pass
+            self._height_anim = None
         anim = QVariantAnimation(self)
         anim.setDuration(160)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         anim.setStartValue(start_h)
         anim.setEndValue(target_h)
         anim.valueChanged.connect(lambda v: self.resize(self.width(), int(v)))
+        anim.finished.connect(lambda a=anim: setattr(self, "_height_anim", None) if self._height_anim is a else None)
         self._height_anim = anim
-        anim.start()
+        anim.start(QVariantAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _edges_at(self, pos: QPoint) -> Qt.Edge:
         rect = self.card.geometry()
@@ -525,8 +537,13 @@ class QuickReplyWindow(QWidget):
 
     def closeEvent(self, event):
         if self._height_anim is not None:
-            self._height_anim.stop()
-        _open_windows.pop(self.peer_id, None)
+            try:
+                self._height_anim.stop()
+            except RuntimeError:
+                pass
+            self._height_anim = None
+        if _open_windows.get(self.peer_id) is self:
+            _open_windows.pop(self.peer_id, None)
         self.closed.emit(self.peer_id)
         super().closeEvent(event)
 
@@ -557,13 +574,30 @@ def open_quick_reply(
     win = _open_windows.get(peer_id)
     if win is not None:
         try:
+            if peer_name and peer_name != getattr(win, "peer_name", ""):
+                win.peer_name = peer_name
+                win.setWindowTitle(peer_name or "Quick Reply")
+                win.name_label.setText(peer_name)
             win.set_avatar(avatar_pixmap)
+            if on_reply is not None:
+                try:
+                    win.reply_sent.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                win.reply_sent.connect(on_reply)
+            if on_maximize is not None:
+                try:
+                    win.maximize_requested.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                win.maximize_requested.connect(on_maximize)
             if initial_text:
                 win.add_message(initial_text, is_me=False, animate=True)
             win.bring_to_front()
             return win
         except RuntimeError:
-            _open_windows.pop(peer_id, None)
+            if _open_windows.get(peer_id) is win:
+                _open_windows.pop(peer_id, None)
 
     cascade_idx = len(_open_windows)
     win = QuickReplyWindow(
@@ -602,7 +636,8 @@ def update_avatar_if_open(peer_id: str, pixmap: QPixmap):
         try:
             win.set_avatar(pixmap)
         except RuntimeError:
-            _open_windows.pop(peer_id, None)
+            if _open_windows.get(peer_id) is win:
+                _open_windows.pop(peer_id, None)
 
 
 def close_quick_reply(peer_id: str):

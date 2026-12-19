@@ -107,21 +107,23 @@ class ToggleSwitch(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.45)
 
         on = self._shown
         radius = TRACK_HEIGHT / 2
 
         # Kapsul pembungkus; terisi warna aksen saat On
-        if self._keyboard_focus and self.hasFocus():
+        if self._keyboard_focus and self.hasFocus() and self.isEnabled():
             border = theme.text.primary
-        elif self._hovered:
+        elif self._hovered and self.isEnabled():
             border = theme.text.secondary
         else:
             border = theme.dialog.input_border
         if on:
-            fill = theme.dialog_button.primary_hover if self._hovered else theme.dialog.input_focus
+            fill = theme.dialog_button.primary_hover if (self._hovered and self.isEnabled()) else theme.dialog.input_focus
         else:
-            fill = theme.settings_button.hover if self._hovered else theme.dialog.input_background
+            fill = theme.settings_button.hover if (self._hovered and self.isEnabled()) else theme.dialog.input_background
         p.setPen(QPen(QColor(border), 1))
         p.setBrush(QColor(fill))
         p.drawRoundedRect(QRectF(0.5, TRACK_TOP + 0.5, self.width() - 1, TRACK_HEIGHT - 1),

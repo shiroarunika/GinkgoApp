@@ -27,12 +27,14 @@ class MemberPickerDialog(_OverlayDialog):
         self._ask_name = ask_name
         self._min_members = min_members
 
-        self._name_entry = QLineEdit()
+        self._name_entry = QLineEdit(self)
         self._name_entry.setMaxLength(MAX_NAME_LEN)
         self._name_entry.setStyleSheet(self._edit_style())
         if ask_name:
             self._layout.addWidget(self._label(name_label))
             self._layout.addWidget(self._name_entry)
+        else:
+            self._name_entry.hide()
         # tanpa nama (mis. Add Person): kotak isian tetap ada tetapi tidak dipasang di tata letak
 
         self._layout.addWidget(self._label("Select members:"))
@@ -72,7 +74,7 @@ class MemberPickerDialog(_OverlayDialog):
         self._count.setStyleSheet(f"background: transparent; color: {self._subtle}; font-size: 11px;")
         self._layout.addWidget(self._count)
 
-        self._save = self._add_buttons(confirm_text)
+        self._add_buttons(confirm_text)
         self._name_entry.textChanged.connect(self._refresh)
         self._name_entry.returnPressed.connect(lambda: self._finish(True))
         self._refresh()
@@ -82,11 +84,8 @@ class MemberPickerDialog(_OverlayDialog):
 
     def _check_style(self, bold: bool = False) -> str:
         weight = " font-weight: 600;" if bold else ""
-        return (f"QCheckBox {{ background: transparent; color: {self._text}; padding: 3px 0;{weight} }}"
-                f"QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px;"
-                f" border: 1px solid {theme.dialog.input_border}; background: {theme.dialog.input_background}; }}"
-                f"QCheckBox::indicator:checked {{ background: {theme.dialog.input_focus};"
-                f" border: 1px solid {theme.dialog.input_focus}; }}")
+        return (checkbox_stylesheet(theme)
+                + f"QCheckBox {{ background: transparent; color: {self._text}; padding: 3px 0;{weight} }}")
 
     def _on_select_all(self, checked: bool):
         for chk in self._checks.values():
@@ -243,8 +242,8 @@ class ListDialog(_OverlayDialog):
                 act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 act_btn.setStyleSheet(_styles.dialog_button(theme, "normal", radius=8, padding="4px 10px"))
                 def _trigger(_checked=False, cb=on_action):
+                    self._pending_action = cb
                     self._finish(False)
-                    cb()
                 act_btn.clicked.connect(_trigger)
                 outer_row.addWidget(act_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -269,6 +268,15 @@ class ListDialog(_OverlayDialog):
 
     def _build_result(self):
         return None
+
+    def exec(self):
+        self._pending_action = None
+        result = super().exec()
+        cb = self._pending_action
+        self._pending_action = None
+        if callable(cb):
+            cb()
+        return result
 
 
 class PeerProfileDialog(_OverlayDialog):

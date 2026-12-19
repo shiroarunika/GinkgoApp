@@ -82,6 +82,7 @@ def restart_application() -> bool:
     env = os.environ.copy()
     env.pop("QT_SCALE_FACTOR", None)
     env.pop("NUITKA_ONEFILE_PARENT", None)
+    env.pop("GINKGO_SETUP_MODE", None)
 
     kwargs = {"cwd": cwd, "env": env, "close_fds": True}
     if os.name == "nt":
@@ -371,7 +372,7 @@ class _SoundCombo(_AudioCombo):
             if name:
                 if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                     self.hidePopup()
-                    QTimer.singleShot(0, lambda n=name: self.delete_requested.emit(n))
+                    QTimer.singleShot(0, self, lambda n=name: self.delete_requested.emit(n))
                 return True
         return super().eventFilter(obj, event)
 

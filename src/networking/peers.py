@@ -4,10 +4,10 @@ import time
 
 from core import vault as vault
 
-from .peer_presence import (IDLE_NEW, IP_EXPIRED, IP_VERIFIED, MAX_REMEMBERED_REMOVALS,
-                            PeerPresenceManager, ip_change_locked, is_idle_new_entry)
-from .peer_store import LOAD_RETRY_SECONDS, SAVE_DEBOUNCE_SECONDS, PeerStore
-from .peer_trust import (GROUP_FP_TTL, MAX_EXPECTED_FP, AdmitResult, PeerTrustManager,
+from .peer_presence import (IDLE_NEW, IP_EXPIRED, IP_VERIFIED,
+                            PeerPresenceManager, ip_change_locked)
+from .peer_store import PeerStore
+from .peer_trust import (GROUP_FP_TTL, AdmitResult, PeerTrustManager,
                          conflict_locked, rejected)
 from .shared import (KEY_CONFLICT_RENOTIFY, MAX_PEERS, NEW_PEERS_GLOBAL, NEW_PEERS_PER_IP,
                      NEW_PEERS_PER_IP_WINDOW, PEERS_FILE)
@@ -16,9 +16,7 @@ EPK_PROBE_COOLDOWN = 60.0
 
 STATUS_ONLINE = "online"
 STATUS_OFFLINE = "offline"
-STATUS_UNKNOWN = "unknown"
 
-_is_idle_new = is_idle_new_entry
 _rejected = rejected
 
 
@@ -106,7 +104,7 @@ class PeerRegistry:
 
     def snapshot(self) -> dict:
         with self.lock:
-            return dict(self.peers)
+            return {pid: dict(info) for pid, info in self.peers.items()}
 
     # ------------------------------------------------------------------
     # Peer lewat VPN & resolusi IP
@@ -137,6 +135,15 @@ class PeerRegistry:
 
     def expect_fingerprints(self, inviter_id: str, mapping, ttl: float = GROUP_FP_TTL) -> list:
         return self._trust.expect_fingerprints(inviter_id, mapping, ttl=ttl)
+
+    def is_expected_peer(self, peer_id: str) -> bool:
+        """True if `peer_id` has an active fingerprint expectation (from an invite token or group)."""
+        if not peer_id:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            entry = self._trust._expected_fp.get(peer_id)
+            return entry is not None and entry[1] >= now
 
     # ------------------------------------------------------------------
     # Dipakai DiscoveryService & PresenceService
@@ -197,8 +204,11 @@ class PeerRegistry:
                     if not ignore_key_change:
                         return conflict_locked(existing, pk, xpk, renotify_cooldown=KEY_CONFLICT_RENOTIFY)
                     # Low security preset: accept new Ed25519 key silently without warning.
-                    for field in ("_pending_pk", "_pending_xpk", "_pending_pk_notified"):
+                    for field in ("_pending_key", "_pending_xpk", "_pending_notified",
+                                  "key_verified", "_last_ts"):
                         existing.pop(field, None)
+                    if xpk is None:
+                        existing.pop("xpk", None)
                 if ip_mismatch:
                     return _rejected("ip_mismatch")
                 if stored is None and not self._trust.fp_expectation_ok_locked(peer_id, pk):
@@ -272,7 +282,7 @@ class PeerRegistry:
                 info.pop("_epk_probe_failed_at", None)
             if pk is not None and ts is not None:
                 info["_last_ts"] = ts
-            return AdmitResult("ok", False, info, is_new, was_offline, changed)
+            return AdmitResult("ok", False, dict(info), is_new, was_offline, changed)
 
     def publish_admission(self, peer_id: str, result: AdmitResult):
         """Simpan perubahan discovery dan laporkan ke UI setelah lock admit dilepas."""
@@ -393,7 +403,8 @@ class PeerRegistry:
                 info.pop("_fs_verify_failed", None)
             return True
 
-    def apply_epk_bundle(self, bundle: dict, ip: str, require_signed: bool = False, allow_roaming: bool = True) -> bool:
+    def apply_epk_bundle(self, bundle: dict, ip: str, require_signed: bool = False,
+                         allow_roaming: bool = True, ignore_key_change: bool = False) -> bool:
         """Admit a peer from a verified TCP epk_bundle and update its RAM-only _epk."""
         if not isinstance(bundle, dict):
             return False
@@ -408,6 +419,7 @@ class PeerRegistry:
             peer_id, None, ip, pk=pk, ts=ts,
             require_signed=require_signed, xpk=xpk,
             roaming=allow_roaming, epk=epk,
+            ignore_key_change=ignore_key_change,
         )
         if res.verdict != "ok":
             return False

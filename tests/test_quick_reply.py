@@ -1,8 +1,13 @@
 """Tests for Quick Reply floating widget, settings, urgent send wire flag, and toast rules."""
 import configparser
+import os
 import types
 
 import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
@@ -37,6 +42,7 @@ def test_quick_reply_mode_get_and_set(monkeypatch):
     cfg = configparser.ConfigParser()
     monkeypatch.setattr(configreader, "config", cfg)
     monkeypatch.setattr(configreader, "save_config", lambda: None)
+    monkeypatch.setattr(configreader, "quick_reply_mode", configreader.quick_reply_mode)
 
     assert configreader.get_quick_reply_mode() == "off"
 
@@ -98,14 +104,16 @@ def _net_stub(qapp):
     pm.fill(QColor("#336699"))
     opened_chats = []
     delivered = []
+    histories = {"ALICE": [{"is_me": False, "type": "text", "content": "latest"}]}
     stub = types.SimpleNamespace(
         window=lambda: top,
         active_peer_id=None,
         isVisible=lambda: True,
         unread_peers=set(),
+        last_notified={},
         active_groups={"GROUP-1": {"name": "Team", "members": ["ME", "ALICE"]}},
         active_broadcasts={},
-        chat_histories={"ALICE": {"messages": [{"is_me": False, "type": "text", "content": "latest"}]}},
+        history=types.SimpleNamespace(cached_messages=lambda tid: list(histories.get(tid, []))),
         _refresh_peer_list=lambda *a, **k: None,
         _toast_avatar_path=lambda tid: None,
         _deliver_text=lambda pid, txt, rep: delivered.append((pid, txt)),

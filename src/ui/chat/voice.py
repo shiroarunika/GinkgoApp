@@ -15,7 +15,7 @@ from array import array
 
 from PySide6.QtCore import (QBuffer, QByteArray, QCoreApplication, QIODevice,
                             QMicrophonePermission, QObject, QTimer, Qt, Signal)
-from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
+from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
 
 from config import reader as configreader
 from data import userdata
@@ -254,6 +254,11 @@ class VoiceRecorder(QObject):
         self.active = False
 
     def start(self, device) -> bool:
+        if self.active or self._source is not None:
+            self.cancel()
+        if device is None or device.isNull():
+            self.failed.emit("No microphone was found. Connect a microphone and try again.")
+            return False
         app = QCoreApplication.instance()
         if app is not None and app.checkPermission(QMicrophonePermission()) != Qt.PermissionStatus.Granted:
             userdata.log("[WARN] Voice: start() blocked because microphone permission is not granted")
@@ -280,7 +285,12 @@ class VoiceRecorder(QObject):
                              f"{device.description()}). Check that no other program is using it "
                              "exclusively and that Windows allows desktop apps to use the microphone.")
             return False
-        self._conv = _PcmConverter(fmt)
+        try:
+            self._conv = _PcmConverter(fmt)
+        except Exception:
+            source.stop()
+            source.deleteLater()
+            raise
         self._source, self._io = source, io
         self._pcm = bytearray()
         self._raw_bytes = 0
@@ -344,8 +354,8 @@ class VoiceRecorder(QObject):
         if len(pcm) // BYTES_PER_MS < MIN_RECORD_MS:
             self.failed.emit("The recording was too short, so it was not sent.")
             return ""
-        samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
-        if max(abs(s) for s in samples) <= SILENCE_PEAK:
+        samples = memoryview(pcm).cast("h")
+        if max((abs(s) for s in samples), default=0) <= SILENCE_PEAK:
             self.failed.emit("No sound was captured, so nothing was sent. Check the microphone selected in "
                              "Settings > Mic, and that it is not muted or blocked in Windows privacy settings.")
             return ""
@@ -371,15 +381,9 @@ class VoicePlayer(QObject):
 
     def __init__(self, path: str, parent=None):
         super().__init__(parent)
+        self._path = path
         self.duration_ms = max(0, voicenote_duration_ms(path))
-        self._pcm = b""
-        if self.duration_ms > 0:
-            try:
-                with open(path, "rb") as f:
-                    f.seek(VOICE_HEADER_BYTES)
-                    self._pcm = f.read()
-            except OSError:
-                self.duration_ms = 0
+        self._pcm = None          # dimuat lazy saat pertama kali diputar (hemat RAM di chat panjang)
         self._buf = None
         self._sink = None
         self._playing = False
@@ -388,6 +392,28 @@ class VoicePlayer(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._on_tick)
+        self.destroyed.connect(self._on_destroyed)
+
+    def _ensure_pcm(self) -> bool:
+        if self._pcm is not None:
+            return bool(self._pcm)
+        if self.duration_ms <= 0 or not self._path:
+            self._pcm = b""
+            return False
+        try:
+            with open(self._path, "rb") as f:
+                f.seek(VOICE_HEADER_BYTES)
+                self._pcm = f.read()
+        except OSError:
+            self._pcm = b""
+            self.duration_ms = 0
+            return False
+        return bool(self._pcm)
+
+    def _on_destroyed(self, *_args):
+        global _current_player
+        if _current_player is self:
+            _current_player = None
 
     @property
     def playable(self) -> bool:
@@ -416,29 +442,49 @@ class VoicePlayer(QObject):
             try:
                 _current_player.pause()
             except RuntimeError:
-                pass        # bubble pemutar lama sudah dibuang (chat dimuat ulang)
-        _current_player = self
+                _current_player = None        # bubble pemutar lama sudah dibuang (chat dimuat ulang)
         if self._pos_ms >= self.duration_ms - 20:
             self._pos_ms = 0
-        self._start_sink(self._pos_ms)
+        if not self._start_sink(self._pos_ms):
+            return
+        _current_player = self
         self._playing = True
         self._timer.start()
         self.state_changed.emit(True)
 
-    def _start_sink(self, from_ms: int):
+    def _start_sink(self, from_ms: int) -> bool:
         self._stop_sink()
+        if not self._ensure_pcm():
+            return False
         device = resolve_device("output")
         if device.isNull():
-            return
+            return False
         self._base_ms = from_ms
         offset = (from_ms * BYTES_PER_MS) & ~1
-        self._buf = QBuffer(self)
-        scaled = apply_mic_volume(self._pcm, configreader.get_speaker_volume())
-        self._buf.setData(QByteArray(scaled))
-        self._buf.open(QIODevice.OpenModeFlag.ReadOnly)
-        self._buf.seek(offset)
-        self._sink = QAudioSink(device, voice_format(), self)
-        self._sink.start(self._buf)
+        # Buat QAudioSink SEBELUM QBuffer agar saat QObject::~QObject() menghancurkan child sesuai
+        # urutan pembuatan, sink dihentikan/dihapus lebih dulu daripada buffer yang dibacanya.
+        sink = QAudioSink(device, voice_format(), self)
+        buf = QBuffer(self)
+        vol_lock = getattr(configreader, "_config_lock", None)
+        if vol_lock is not None:
+            with vol_lock:
+                spk_vol = configreader.get_speaker_volume()
+        else:
+            spk_vol = configreader.get_speaker_volume()
+        scaled = apply_mic_volume(self._pcm, spk_vol)
+        buf.setData(QByteArray(scaled))
+        buf.open(QIODevice.OpenModeFlag.ReadOnly)
+        buf.seek(offset)
+        sink.start(buf)
+        if sink.error().name != "NoError":
+            sink.stop()
+            sink.deleteLater()
+            buf.close()
+            buf.deleteLater()
+            return False
+        self._sink = sink
+        self._buf = buf
+        return True
 
     def _stop_sink(self):
         if self._sink is not None:
@@ -451,36 +497,53 @@ class VoicePlayer(QObject):
             self._buf = None
 
     def pause(self):
+        global _current_player
         if not self._playing:
             return
         self._pos_ms = self.current_ms()
         self._playing = False
         self._timer.stop()
         self._stop_sink()
+        if _current_player is self:
+            _current_player = None
         self.state_changed.emit(False)
         self.position.emit(self._pos_ms)
 
     def stop(self):
         """Berhenti total (mis. bubble dibuang)."""
+        global _current_player
         self._playing = False
         self._timer.stop()
         self._stop_sink()
+        if _current_player is self:
+            _current_player = None
 
     def seek(self, ms: int):
         ms = max(0, min(int(ms), self.duration_ms))
         if self._playing:
-            self._start_sink(ms)
+            if not self._start_sink(ms):
+                self.pause()
+                return
         else:
             self._pos_ms = ms
         self.position.emit(ms)
 
     def _on_tick(self):
+        global _current_player
         ms = self.current_ms()
-        # Sink yang kehabisan data (buffer di ujung) dan posisinya mencapai durasi = selesai.
-        if ms >= self.duration_ms - 30 or self._sink is None:
+        sink_stopped = False
+        if self._sink is not None:
+            err = self._sink.error()
+            st = self._sink.state()
+            if err.name != "NoError" or st == QAudio.State.StoppedState:
+                sink_stopped = True
+        # Sink yang kehabisan data (buffer di ujung), error/tercabut, atau mencapai durasi = selesai.
+        if ms >= self.duration_ms - 30 or self._sink is None or sink_stopped:
             self._playing = False
             self._timer.stop()
             self._stop_sink()
+            if _current_player is self:
+                _current_player = None
             self._pos_ms = 0
             self.state_changed.emit(False)
             self.position.emit(0)
