@@ -11,7 +11,7 @@ persegi (1:1): geser gambar untuk memosisikan, scroll / slider untuk zoom.
 """
 from PySide6.QtCore import QEvent, QEventLoop, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene,
+from PySide6.QtWidgets import (QApplication, QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider,
                                QVBoxLayout, QWidget)
 
@@ -205,24 +205,30 @@ class _OverlayDialog(QWidget):
 
     def __init__(self, host: QWidget, title: str, card_width: int = CARD_WIDTH):
         super().__init__(host)
+        self.hide()   # sembunyikan dulu sebelum host.grab() agar paintEvent tidak terpanggil saat _backdrop belum ada
         self._host = host
         self._result = None
         self._done = False
         self._loop = None
-
-        # Latar: tangkap isi jendela SEBELUM overlay tampil, lalu blur.
-        shot = host.grab().toImage()
-        shot.setDevicePixelRatio(1.0)
-        if shot.width() > 900:
-            shot = shot.scaledToWidth(900, Qt.TransformationMode.SmoothTransformation)
-        avg = _average_color(shot)
-        self._backdrop = QPixmap.fromImage(_blurred(shot, avg))
+        self._backdrop = QPixmap()
 
         # Warna popup dari config.conf: [<tema>.dialog] dan [<tema>.dialog_button].
         d = theme.dialog
         fill, border = QColor(*qcolor_text(d.background)), QColor(*qcolor_text(d.border))
         self._overlay = QColor(*qcolor_text(d.overlay))
         self._text, self._subtle = d.text, d.subtle
+
+        # Latar: tangkap isi jendela SEBELUM overlay tampil, lalu blur.
+        shot = host.grab().toImage() if host is not None else QImage()
+        if shot.isNull() or shot.width() <= 0 or shot.height() <= 0:
+            self._backdrop = QPixmap(1, 1)
+            self._backdrop.fill(fill)
+        else:
+            shot.setDevicePixelRatio(1.0)
+            if shot.width() > 900:
+                shot = shot.scaledToWidth(900, Qt.TransformationMode.SmoothTransformation)
+            avg = _average_color(shot)
+            self._backdrop = QPixmap.fromImage(_blurred(shot, avg))
 
         self._card = _Card(fill, border, self)
         self._card.setFixedWidth(card_width)
@@ -274,6 +280,9 @@ class _OverlayDialog(QWidget):
     # ------------------------------------------------------------------
     def _center_card(self):
         self._card.adjustSize()
+        if self._layout.hasHeightForWidth():
+            w = self._card.width()
+            self._card.resize(w, self._layout.heightForWidth(w))
         x = (self.width() - self._card.width()) // 2
         y = max(8, (self.height() - self._card.height()) // 2)
         self._card.move(x, y)
@@ -292,6 +301,9 @@ class _OverlayDialog(QWidget):
 
     def exec(self):
         """Tampilkan dan tunggu. Return hasil dialog, atau None bila dibatalkan."""
+        if self._host is None:
+            self.deleteLater()
+            return None
         self._host.installEventFilter(self)
         self.setGeometry(self._host.rect())
         self.show()
@@ -300,10 +312,26 @@ class _OverlayDialog(QWidget):
         self.setFocus()
         self._after_show()
 
-        loop = QEventLoop()
-        self._loop = loop
-        self.destroyed.connect(loop.quit)   # jendela utama ditutup saat popup terbuka
-        loop.exec()
+        if not self._done:
+            loop = QEventLoop()
+            self._loop = loop
+            self.destroyed.connect(loop.quit)   # jendela utama ditutup saat popup terbuka
+            app = QApplication.instance()
+            if app is not None:
+                app.aboutToQuit.connect(loop.quit)
+            try:
+                loop.exec()
+            finally:
+                try:
+                    self.destroyed.disconnect(loop.quit)
+                except (RuntimeError, TypeError):
+                    pass
+                if app is not None:
+                    try:
+                        app.aboutToQuit.disconnect(loop.quit)
+                    except (RuntimeError, TypeError):
+                        pass
+                self._loop = None
 
         result = self._result
         try:
@@ -316,26 +344,59 @@ class _OverlayDialog(QWidget):
 
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event):
-        if obj is self._host and event.type() == QEvent.Type.Resize:
-            self.setGeometry(self._host.rect())
-            self._center_card()
+        if obj is self._host:
+            etype = event.type()
+            if etype == QEvent.Type.Resize:
+                self.setGeometry(self._host.rect())
+                self._center_card()
+            elif etype in (QEvent.Type.Hide, QEvent.Type.Close):
+                self._finish(False)
         return False
+
+    def focusNextPrevChild(self, next_child: bool) -> bool:
+        """Jaga fokus Tab tetap di dalam kartu dialog, jangan bocor ke host di belakang."""
+        chain = [w for w in self._card.findChildren(QWidget)
+                 if w.isVisibleTo(self._card) and w.isEnabled()
+                 and (w.focusPolicy() & Qt.FocusPolicy.TabFocus)]
+        if not chain:
+            return False
+        cur = self.focusWidget()
+        if cur in chain:
+            idx = (chain.index(cur) + (1 if next_child else -1)) % len(chain)
+        else:
+            idx = 0 if next_child else len(chain) - 1
+        chain[idx].setFocus(Qt.FocusReason.TabFocusReason)
+        return True
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self._finish(False)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self._finish(True)
+            focused = self.focusWidget()
+            if isinstance(focused, QPushButton):
+                focused.click()
+            else:
+                self._finish(True)
         else:
             super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         event.accept()   # klik di luar kartu tidak tembus ke UI di belakang
 
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
+
+    def wheelEvent(self, event):
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        event.accept()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.drawPixmap(self.rect(), self._backdrop)
+        if not self._backdrop.isNull():
+            p.drawPixmap(self.rect(), self._backdrop)
         p.fillRect(self.rect(), self._overlay)   # lapisan peredam (dialog.overlay)
 
         # Bayangan lembut berlapis di bawah kartu

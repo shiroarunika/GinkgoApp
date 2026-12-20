@@ -55,13 +55,13 @@ class ReplyMixin:
         content = msg.get("content", "")
         preview = content if len(content) <= 60 else content[:57] + "..."
         if msg.get("type") == "image":
-            preview = "[Gambar]"
+            preview = "[Image]"
         elif msg.get("type") == "file":
             preview = f"📎 {msg.get('file_name') or os.path.basename(content)}"
 
         is_me_msg = bool(msg.get("is_me"))
         self.reply_target = {
-            "msg_id": msg.get("msg_id") or uuid.uuid4().hex,
+            "msg_id": msg.get("msg_id") or "",
             "sender": sender,                                   # nama tampilan lokal ("Kamu" / nama peer)
             "preview": preview,
             "sender_id": self.net.my_id if is_me_msg else (msg.get("force_id") or ""),

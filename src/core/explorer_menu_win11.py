@@ -194,7 +194,12 @@ def _solid_png(size: int, rgb=(0x2E, 0x7D, 0x6B)) -> bytes:
 
 
 def render_manifest(exe_name: str) -> str:
-    return _MANIFEST.format(name=PACKAGE_NAME, publisher=PUBLISHER, exe=exe_name, clsid=VERB_CLSID, dll=DLL_NAME)
+    from xml.sax.saxutils import escape as _xml_escape
+    return _MANIFEST.format(
+        name=PACKAGE_NAME, publisher=PUBLISHER,
+        exe=_xml_escape(exe_name, {'"': "&quot;", "'": "&apos;"}),
+        clsid=VERB_CLSID, dll=DLL_NAME,
+    )
 
 
 def _logo_source_dir():
@@ -246,14 +251,26 @@ def _write_package_files(exe_name: str) -> str:
 # ----------------------------------------------------------------------
 # POWERSHELL
 
+_PS_UNICODE_SINGLE_QUOTES = ("\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _powershell_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
 def _ps_quote(value: str) -> str:
+    if any(ch in value for ch in _PS_UNICODE_SINGLE_QUOTES):
+        import base64
+        b64 = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))"
     return "'" + value.replace("'", "''") + "'"
 
 
 def _run_powershell(script: str):
     """(kode keluar, keluaran gabungan). Dipisah supaya bisa diganti saat tes."""
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        [_powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
         capture_output=True, text=True, timeout=120, creationflags=_CREATE_NO_WINDOW)
     return result.returncode, ((result.stdout or "") + (result.stderr or "")).strip()
 

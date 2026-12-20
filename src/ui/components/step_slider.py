@@ -37,9 +37,6 @@ class StepSlider(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def index(self) -> int:
-        return self._index
-
     def set_index(self, index: int):
         """Atur dari program: tidak memancarkan `committed`."""
         self._committed = self._clamp(index)

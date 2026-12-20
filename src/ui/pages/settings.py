@@ -13,31 +13,21 @@ from ui.pages.settings_tabs import (
     GeneralTabMixin, NetworkTabMixin, NotificationAudioTabMixin, PrivacySecurityTabMixin,
 )
 from ui.pages.settings_widgets import (
-    AUDIO_BOX_HEIGHT, AUDIO_BOX_WIDTH, AUDIO_POPUP_MIN_WIDTH, SOUND_DELETE_ZONE, SOUND_ROLE_CUSTOM,
-    _AudioCombo, _NetJob, _SoundCombo, _SoundItemDelegate, _begin_section, _centered_page_box,
-    _centered_scroll_page, _divider, _hint_label, _section_title, _switch_divider, _switch_group,
+    SOUND_ROLE_CUSTOM, _begin_section, _centered_page_box, _centered_scroll_page,
+    _divider, _hint_label, _section_title, _switch_divider, _switch_group,
     make_scroll_pane, page_title, restart_application,
 )
 from utils import icons as icons
 
 __all__ = [
-    "AUDIO_BOX_HEIGHT",
-    "AUDIO_BOX_WIDTH",
-    "AUDIO_POPUP_MIN_WIDTH",
-    "SOUND_DELETE_ZONE",
     "SOUND_ROLE_CUSTOM",
     "SettingUI",
-    "_AudioCombo",
-    "_NetJob",
-    "_SoundCombo",
-    "_SoundItemDelegate",
     "_begin_section",
     "_centered_page_box",
     "_centered_scroll_page",
     "_divider",
     "_hint_label",
     "_section_title",
-    "_switch_divider",
     "_switch_group",
     "restart_application",
 ]
@@ -52,10 +42,18 @@ class SettingUI(
 ):
     """Unified Android One tablet-style Settings with left sidebar and lazy right detail pane."""
 
+    TAB_GENERAL = 0
+    TAB_PRIVACY = 1
+    TAB_NOTIFICATION = 2
+    TAB_AUDIO = 3
+    TAB_NETWORK = 4
+    TAB_SECURITY = 5
+    TAB_DATA = 6
+    _SWITCH_TABS = (TAB_GENERAL, TAB_PRIVACY, TAB_NOTIFICATION, TAB_NETWORK, TAB_SECURITY)
+
     def __init__(self, get_net=None, get_avatar=None, on_peer_changed=None,
                  on_before_export=None, on_retention_changed=None, parent=None):
         super().__init__(parent)
-        self.username = configreader.username
         self._get_net = get_net
         self._get_avatar = get_avatar
         self._on_peer_changed = on_peer_changed
@@ -66,6 +64,7 @@ class SettingUI(
         self._built_tabs = set()
         self._tab_builders = []
         self._net_jobs = set()
+        self._closing = False
         self._net_cache = []
         self._net_cached_at = 0.0
         self._net_scanning = False
@@ -213,7 +212,7 @@ class SettingUI(
         self.detail_stack.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
-        if index == 4 and hasattr(self, "_net_stack"):
+        if index == self.TAB_NETWORK and hasattr(self, "_net_stack"):
             self._net_stack.setCurrentIndex(0)
         self._refresh_tab(index)
 
@@ -225,13 +224,13 @@ class SettingUI(
         if index not in self._built_tabs:
             return
         refreshers = {
-            0: self._refresh_general_tab,
-            1: self._refresh_privacy_tab,
-            2: self._refresh_notification_tab,
-            3: self._refresh_audio_tab,
-            4: self._refresh_network_tab,
-            5: self._refresh_security_tab,
-            6: lambda: self.data_panel._refresh_storage() if hasattr(self, "data_panel") else None,
+            self.TAB_GENERAL: self._refresh_general_tab,
+            self.TAB_PRIVACY: self._refresh_privacy_tab,
+            self.TAB_NOTIFICATION: self._refresh_notification_tab,
+            self.TAB_AUDIO: self._refresh_audio_tab,
+            self.TAB_NETWORK: self._refresh_network_tab,
+            self.TAB_SECURITY: self._refresh_security_tab,
+            self.TAB_DATA: lambda: self.data_panel._refresh_storage() if hasattr(self, "data_panel") else None,
         }
         fn = refreshers.get(index)
         if fn is not None:
@@ -239,5 +238,67 @@ class SettingUI(
 
     def _refresh_switches(self):
         for idx in sorted(self._built_tabs):
-            if idx in (0, 1, 2, 4, 5):
+            if idx in self._SWITCH_TABS:
                 self._refresh_tab(idx)
+
+    def _save_flag(self, section: str, key: str, enabled: bool):
+        cfg = configreader.config
+        with configreader._config_lock:
+            had_sec = cfg.has_section(section)
+            previous = cfg.get(section, key, fallback=None)
+        try:
+            with configreader._config_lock:
+                if not cfg.has_section(section):
+                    cfg.add_section(section)
+                cfg.set(section, key, "true" if enabled else "false")
+            configreader.save_config()
+        except Exception as e:
+            with configreader._config_lock:
+                if previous is not None:
+                    cfg.set(section, key, previous)
+                elif had_sec and cfg.has_section(section):
+                    cfg.remove_option(section, key)
+                elif not had_sec and cfg.has_section(section) and not cfg.options(section):
+                    cfg.remove_section(section)
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the settings:\n{e}")
+
+    def _run_config_setter(self, section: str, key: str, setter):
+        """Jalankan setter configreader dengan rollback otomatis ke configreader.config jika gagal menulis."""
+        cfg = configreader.config
+        with configreader._config_lock:
+            had_sec = cfg.has_section(section)
+            prev = cfg.get(section, key, fallback=None)
+        try:
+            return setter()
+        except Exception:
+            with configreader._config_lock:
+                if prev is not None:
+                    if not cfg.has_section(section):
+                        cfg.add_section(section)
+                    cfg.set(section, key, prev)
+                elif had_sec and cfg.has_section(section):
+                    cfg.remove_option(section, key)
+                elif not had_sec and cfg.has_section(section) and not cfg.options(section):
+                    cfg.remove_section(section)
+            raise
+
+    def stop_background_jobs(self, timeout_ms: int = 5000):
+        self._closing = True
+        for job in list(self._net_jobs):
+            try:
+                if job.isRunning():
+                    job.wait(timeout_ms)
+            except RuntimeError:
+                pass
+        self._net_jobs.clear()
+        data_panel = getattr(self, "data_panel", None)
+        if data_panel is not None and hasattr(data_panel, "stop_jobs"):
+            data_panel.stop_jobs(timeout_ms)
+        peers_panel = getattr(self, "peer_identities", None)
+        if peers_panel is not None and hasattr(peers_panel, "stop_workers"):
+            peers_panel.stop_workers(timeout_ms)
+
+    def closeEvent(self, event):
+        self.stop_background_jobs()
+        super().closeEvent(event)

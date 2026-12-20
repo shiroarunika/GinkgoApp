@@ -2,20 +2,21 @@
 import os
 import time
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
 from utils import notif_helper as notif_helper
-from appearance import theme
 
-from networking.sanitize import MAX_GROUP_MEMBERS
+from networking.sanitize import MAX_GROUP_MEMBERS, MAX_TEXT_LEN
 from data.fixed_groups import sanitize_group_settings
 
 from .. import peer_prefs
 from ..constants import MULTI_TARGET_KINDS
 from ..dialogs import ChoiceDialog
 from ..helpers import classify_target, is_image_file, safe_message_box
+from ..security_dialog import SecurityDialog
+from .sidebar import _groups_guard
 from data import userdata as userdata
 
 
@@ -55,6 +56,7 @@ class NetEventsMixin:
         s.typing_changed.connect(self._handle_typing)
         s.group_check_done.connect(self._handle_group_check_done)
         s.security_event.connect(self._handle_security_event)
+        s.secrecy_verify_done.connect(self._on_secrecy_verify_done)
         s.file_send_done.connect(self._handle_file_send_done)
         s.caption_ready.connect(self._on_caption_ready)
         s.file_progress.connect(self._handle_file_progress)
@@ -84,8 +86,8 @@ class NetEventsMixin:
     def _on_peer_status_changed_threadsafe(self, peer_id, status):
         self.signals.peer_found.emit(peer_id, {"status": status})
 
-    def _on_message_threadsafe(self, sender_id, text, msg_id=None, reply_to=None):
-        self.signals.message_received.emit(sender_id, text, msg_id or "", reply_to)
+    def _on_message_threadsafe(self, sender_id, text, msg_id=None, reply_to=None, urgent=False):
+        self.signals.message_received.emit(sender_id, text, msg_id or "", reply_to, bool(urgent))
 
     def _on_file_received_threadsafe(self, sender_id, filepath):
         self.signals.file_received.emit(sender_id, filepath)
@@ -144,7 +146,7 @@ class NetEventsMixin:
 
     def _handle_peer_found(self, peer_id, info):
         self._refresh_poll_availability(peer_id)
-        self._refresh_peer_list()
+        self._refresh_peer_list(immediate=True)
         self._update_private_header_status(peer_id)  # header chat aktif ikut berubah (offline -> online)
         # Foto peer TIDAK diminta di sini. Jaringan meminta sekali per sesi lewat versi foto di
         # paket discovery, dan peer mendorong sendiri foto barunya saat ia menggantinya.
@@ -153,29 +155,46 @@ class NetEventsMixin:
         self._refresh_poll_availability(peer_id)
         if peer_id in self._typing_in:
             self._handle_typing(peer_id, False)
-        self._refresh_peer_list()
+        self._refresh_peer_list(immediate=True)
         # Cukup ubah status di header chat yang sedang terbuka; tidak ada bubble pemberitahuan.
         self._update_private_header_status(peer_id)
         self._queue_idle_removal(peer_id)   # peer baru tanpa interaksi dihapus (lihat mixins/cleanup.py)
 
-    def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None):
+    def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None, urgent=False):
         sender_name = self._peer_name(sender_id)
         if sender_id in self._typing_in:
             self._handle_typing(sender_id, False)   # pesannya sudah datang: bubble "Typing" hilang
         self._append_message(sender_id, sender_name, "text", text, is_me=False,
                              msg_id=msg_id or None, reply_to=self._localize_reply_to(reply_to))
-        self._notify_new_message(sender_id, sender_name, text)
+        self._notify_new_message(sender_id, sender_name, text, urgent=bool(urgent))
 
     def _handle_file_received(self, sender_id, filepath):
-        sender_name = self._peer_name(sender_id)
+        self._append_received_file(sender_id, sender_id, filepath)
+
+    def _append_received_file(self, sender_id, target_id, filepath, force_sender_id=None):
+        # Biasanya laporan progres "done" sudah memperbarui bubble pada path akhir ini.
+        key = (sender_id, filepath)
+        completions = self._recv_file_paths.pop(key, 0)
+        if completions:
+            if completions > 1:
+                self._recv_file_paths[key] = completions - 1
+            return
         if os.path.isdir(filepath):
-            pass   # folder: bubble-nya dibuat oleh laporan progres/tawaran
-        elif is_image_file(filepath):
-            self._append_message(sender_id, sender_name, "image", filepath, is_me=False)
-        elif filepath not in self._recv_file_paths:
-            # File biasa biasanya sudah punya bubble dari laporan progres; ini hanya cadangan.
-            self._append_message(sender_id, sender_name, "file", filepath, is_me=False,
-                                 extra=self._done_file_extra(filepath))
+            return
+        sender_name = self._peer_name(sender_id)
+        if is_image_file(filepath):
+            self._append_message(target_id, sender_name, "image", filepath, is_me=False,
+                                 force_sender_id=force_sender_id)
+            notif_body = f"🖼️ {os.path.basename(filepath) or 'Image'}"
+        else:
+            extra = self._done_file_extra(filepath)
+            self._append_message(target_id, sender_name, "file", filepath, is_me=False,
+                                 force_sender_id=force_sender_id, extra=extra)
+            notif_body = "🎤 Voice message" if extra.get("is_voice") else f"📎 {os.path.basename(filepath) or 'File'}"
+        display_name = sender_name
+        if classify_target(target_id) == "group" and target_id in self.active_groups:
+            display_name = f"{sender_name} in {self.active_groups[target_id].get('name', 'Group')}"
+        self._notify_new_message(target_id, display_name, notif_body)
 
     def _handle_pp_received(self, sender_id, filepath):
         self.profile.set_peer_photo(sender_id, filepath)
@@ -183,20 +202,15 @@ class NetEventsMixin:
         if self.active_peer_id == sender_id:
             self.chat_header_avatar.setPixmap(self.profile.get_pixmap(sender_id))
             self._render_chat_history(sender_id, keep_loaded=True)
+        from .. import quick_reply
+        quick_reply.update_avatar_if_open(sender_id, self.profile.get_pixmap(sender_id, quick_reply.AVATAR_PX))
 
     def _handle_message_status_changed(self, msg_id, status):
-        target_of_msg = None
-        for target_id, history_data in self.chat_histories.items():
-            for msg in history_data.get("messages", []):
-                if msg.get("msg_id") == msg_id:
-                    target_of_msg = target_id
-                    if classify_target(target_of_msg) in MULTI_TARGET_KINDS and msg_id not in self.status_labels:
-                        return
-                    msg["status"] = status
-                    self._save_history(target_of_msg)
-                    break
-            if target_of_msg:
-                break
+        target_of_msg, msg = self.history.find_cached_message(msg_id)
+        if msg is not None:
+            if classify_target(target_of_msg) in MULTI_TARGET_KINDS and msg_id not in self.status_labels:
+                return
+            self.history.update_message(target_of_msg, msg, {"status": status})
 
         if msg_id in self.status_labels:
             self.status_labels[msg_id].set_status(status)
@@ -288,8 +302,9 @@ class NetEventsMixin:
                         admin_hb_ts=inv.get("admin_hb_ts", 0.0),
                         admin_hb_sig=inv.get("admin_hb_sig", ""),
                     )
-                else:
-                    # Menolak = memberi tahu yang lain bahwa kita tidak di grup itu.
+                elif choice == "decline":
+                    # Menolak eksplisit = memberi tahu yang lain bahwa kita tidak di grup itu.
+                    # Jika dialog ditutup karena aplikasi keluar (choice is None), jangan kirim ke net yang berhenti.
                     self.net.send_leave_group(inv["gid"], inv["members"])
         finally:
             self._invite_dialog_open = False
@@ -303,21 +318,24 @@ class NetEventsMixin:
         is_fixed = group_type == "fixed"
         hb_ts = float(admin_hb_ts or 0.0)
         hb_sig = str(admin_hb_sig or "")
+        hb_failed = False
         if is_fixed and admin_id and hb_ts and hb_sig:
             if not self.net.groups.verify_heartbeat(gid, admin_id, hb_ts, hb_sig):
                 hb_ts, hb_sig = 0.0, ""
-        self.active_groups[gid] = {
-            "name": name,
-            "members": members,
-            "absent": set(),
-            "left": set(),
-            "group_type": "fixed" if is_fixed else "temporary",
-            "admin_id": admin_id if is_fixed else "",
-            "settings": sanitize_group_settings(settings),
-            "admin_hb_ts": hb_ts if hb_ts else (time.time() if is_fixed else 0.0),
-            "admin_hb_sig": hb_sig,
-            "created_at": time.time(),
-        }
+                hb_failed = True
+        with _groups_guard(self):
+            self.active_groups[gid] = {
+                "name": name,
+                "members": members,
+                "absent": set(),
+                "left": set(),
+                "group_type": "fixed" if is_fixed else "temporary",
+                "admin_id": admin_id if is_fixed else "",
+                "settings": sanitize_group_settings(settings),
+                "admin_hb_ts": hb_ts if hb_ts else (0.0 if hb_failed else (time.time() if is_fixed else 0.0)),
+                "admin_hb_sig": hb_sig,
+                "created_at": time.time(),
+            }
         if is_fixed:
             self._save_fixed_groups()
         self._append_message(gid, "System", "text",
@@ -326,16 +344,18 @@ class NetEventsMixin:
         self.net.check_groups_now(gid)
 
     def _delete_group_local(self, gid: str):
-        info = self.active_groups.pop(gid, None)
+        with _groups_guard(self):
+            info = self.active_groups.pop(gid, None)
         if info is None:
             return
+        self.unread_peers.discard(gid)
+        self.__dict__.get("_chat_drafts", {}).pop(gid, None)
+        self._clear_staged_for_target(gid)
         if info.get("group_type") == "fixed":
             self._save_fixed_groups()
         self.history.delete(gid)
         if self.active_peer_id == gid:
-            self.active_peer_id = None
-            self._clear_chat_display()
-            self.chat_header.hide()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
 
     def _sync_fixed_members_from_admin(self, gid: str, incoming: list, packet: dict):
@@ -349,18 +369,20 @@ class NetEventsMixin:
             return
         clean = list(dict.fromkeys(incoming))[:MAX_GROUP_MEMBERS]
         if clean != info["members"]:
-            old_set = set(info["members"])
-            new_set = set(clean)
-            info["members"] = clean
-            info["absent"] = info.get("absent", set()) & new_set
-            for pid in (old_set - new_set):
-                info["left"].add(pid)
-            for pid in (new_set - old_set):
-                info["left"].discard(pid)
+            with _groups_guard(self):
+                old_set = set(info["members"])
+                new_set = set(clean)
+                info["members"] = clean
+                info["absent"] = info.get("absent", set()) & new_set
+                for pid in (old_set - new_set):
+                    info["left"].add(pid)
+                for pid in (new_set - old_set):
+                    info["left"].discard(pid)
             self._refresh_peer_list()
             self._refresh_group_header(gid)
         if isinstance(packet.get("settings"), dict):
-            info["settings"] = sanitize_group_settings(packet.get("settings"))
+            with _groups_guard(self):
+                info["settings"] = sanitize_group_settings(packet.get("settings"))
         self._save_fixed_groups()
 
     def _group_member(self, gid, peer_id):
@@ -373,9 +395,13 @@ class NetEventsMixin:
     def _mark_group_member_present(self, gid: str, peer_id: str):
         """Bukti kehadiran (pesan/file dari anggota): anggota yang tadi dianggap tidak di grup
         dianggap ada lagi."""
-        info = self.active_groups.get(gid)
-        if info is not None and peer_id in info["absent"]:
-            info["absent"].discard(peer_id)
+        changed = False
+        with _groups_guard(self):
+            info = self.active_groups.get(gid)
+            if info is not None and peer_id in info["absent"]:
+                info["absent"].discard(peer_id)
+                changed = True
+        if changed:
             self._refresh_group_header(gid)
 
     def _merge_group_members(self, gid: str, sender_id: str, ids: list, explicit: bool):
@@ -386,16 +412,17 @@ class NetEventsMixin:
         if info is None or sender_id not in info["members"]:
             return
         added = []
-        for pid in ids:
-            if not isinstance(pid, str) or pid == self.net.my_id or pid in info["members"]:
-                continue
-            if not explicit and pid in info["left"]:
-                continue
-            if len(info["members"]) >= MAX_GROUP_MEMBERS:
-                break
-            info["members"].append(pid)
-            info["left"].discard(pid)
-            added.append(pid)
+        with _groups_guard(self):
+            for pid in ids:
+                if not isinstance(pid, str) or pid == self.net.my_id or pid in info["members"]:
+                    continue
+                if not explicit and pid in info["left"]:
+                    continue
+                if len(info["members"]) >= MAX_GROUP_MEMBERS:
+                    break
+                info["members"].append(pid)
+                info["left"].discard(pid)
+                added.append(pid)
         if not added:
             return
         names = ", ".join(self._peer_name(pid) for pid in added)
@@ -412,13 +439,25 @@ class NetEventsMixin:
         incoming = packet.get("members_ids") or []
         info = self.active_groups.get(gid)
         if info is not None and info.get("group_type") == "fixed":
+            if sender_id not in info.get("members", ()):
+                return
             admin_id = info.get("admin_id", "")
-            hb_ts = float(packet.get("admin_hb_ts") or 0.0)
-            hb_sig = str(packet.get("admin_hb_sig") or "")
-            if admin_id and hb_ts > float(info.get("admin_hb_ts") or 0.0) and hb_sig:
-                info["admin_hb_ts"] = hb_ts
-                info["admin_hb_sig"] = hb_sig
-                self._save_fixed_groups()
+            pkt_admin = packet.get("admin_id")
+            if not pkt_admin or pkt_admin == admin_id:
+                try:
+                    hb_ts = float(packet.get("admin_hb_ts") or 0.0)
+                except (TypeError, ValueError):
+                    hb_ts = 0.0
+                hb_sig = str(packet.get("admin_hb_sig") or "")
+                groups_svc = getattr(self.net, "groups", None)
+                if (admin_id and admin_id != self.net.my_id
+                        and hb_ts > float(info.get("admin_hb_ts") or 0.0) and hb_sig
+                        and groups_svc is not None
+                        and groups_svc.verify_heartbeat(gid, admin_id, hb_ts, hb_sig)):
+                    with _groups_guard(self):
+                        info["admin_hb_ts"] = hb_ts
+                        info["admin_hb_sig"] = hb_sig
+                    self._save_fixed_groups()
             if sender_id == admin_id and admin_id != self.net.my_id:
                 self._sync_fixed_members_from_admin(gid, incoming, packet)
             return
@@ -451,16 +490,20 @@ class NetEventsMixin:
 
     def _handle_group_presence(self, packet):
         gid, pid = packet.get("group_id"), packet.get("id")
-        info = self._group_member(gid, pid)
-        if info is None or pid == self.net.my_id:
+        if pid == self.net.my_id:
             return
-        absent = info["absent"]
-        if packet.get("present"):
-            changed = pid in absent
-            absent.discard(pid)
-        else:
-            changed = pid not in absent
-            absent.add(pid)
+        changed = False
+        with _groups_guard(self):
+            info = self._group_member(gid, pid)
+            if info is None:
+                return
+            absent = info["absent"]
+            if packet.get("present"):
+                changed = pid in absent
+                absent.discard(pid)
+            else:
+                changed = pid not in absent
+                absent.add(pid)
         if changed:
             self._refresh_group_header(gid)
 
@@ -482,31 +525,26 @@ class NetEventsMixin:
         self._append_message(gid, sender_name, "text", text, is_me=False, force_sender_id=sender_id,
                              msg_id=packet.get("msg_id"), reply_to=self._localize_reply_to(packet.get("reply_to")))
         group_name = info.get("name", "Group")
-        self._notify_new_message(gid, f"{sender_name} di {group_name}", text)
+        self._notify_new_message(gid, f"{sender_name} in {group_name}", text)
 
     def _handle_group_file(self, sender_id, group_id, filepath):
         if self._group_member(group_id, sender_id) is not None:
             self._mark_group_member_present(group_id, sender_id)
-            sender_name = self._peer_name(sender_id)
-            if os.path.isdir(filepath):
-                pass   # folder: bubble-nya dibuat oleh laporan progres/tawaran
-            elif is_image_file(filepath):
-                self._append_message(group_id, sender_name, "image", filepath, is_me=False, force_sender_id=sender_id)
-            elif filepath not in self._recv_file_paths:
-                self._append_message(group_id, sender_name, "file", filepath, is_me=False,
-                                     force_sender_id=sender_id, extra=self._done_file_extra(filepath))
+            self._append_received_file(sender_id, group_id, filepath, force_sender_id=sender_id)
 
     def _handle_group_leave(self, packet):
         gid = packet.get("group_id")
         leaver_id = packet.get("id")   # id pengirim yang sudah diverifikasi jaringan
-        info = self._group_member(gid, leaver_id)
-        if info is None:
-            return
-        info["members"].remove(leaver_id)
-        info["absent"].discard(leaver_id)
-        info["left"].add(leaver_id)
+        with _groups_guard(self):
+            info = self._group_member(gid, leaver_id)
+            if info is None:
+                return
+            info["members"].remove(leaver_id)
+            info["absent"].discard(leaver_id)
+            info["left"].add(leaver_id)
+            is_fixed = info.get("group_type") == "fixed"
         leaver_name = self._peer_name(leaver_id)
-        if info.get("group_type") == "fixed":
+        if is_fixed:
             self._save_fixed_groups()
         self._append_message(gid, "System", "text", f"{leaver_name} has left the group.", is_me=False)
         self._refresh_peer_list()
@@ -516,16 +554,18 @@ class NetEventsMixin:
         """IP lokal hilang atau berubah: hanya grup sementara yang dihapus; Fixed Group tetap disimpan."""
         if not self.active_groups:
             return
-        temp_ids = [gid for gid, info in self.active_groups.items() if info.get("group_type") != "fixed"]
+        with _groups_guard(self):
+            temp_ids = [gid for gid, info in self.active_groups.items() if info.get("group_type") != "fixed"]
+            for gid in temp_ids:
+                self.active_groups.pop(gid, None)
+            for info in self.active_groups.values():
+                info["absent"] = {m for m in (info.get("members") or ()) if m != self.net.my_id}
         for gid in temp_ids:
-            self.active_groups.pop(gid, None)
+            self.unread_peers.discard(gid)
+            self._clear_staged_for_target(gid)
             self.history.delete(gid)
-        for info in self.active_groups.values():
-            info["absent"] = {m for m in (info.get("members") or ()) if m != self.net.my_id}
         if self.active_peer_id and self.active_peer_id in temp_ids:
-            self.active_peer_id = None
-            self._clear_chat_display()
-            self.chat_header.hide()
+            self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
         if temp_ids:
             self._show_error("Temporary groups removed",
@@ -536,7 +576,7 @@ class NetEventsMixin:
         """Kunci identitas peer yang sudah dikenal berubah (kind == "key_changed").
         Paket dengan kunci BARU dibuang sampai user memutuskan; peer yang masih
         memakai kunci lama tidak terganggu. Jenis kejadian lain hanya jadi toast."""
-        if kind not in ("key_changed", "ip_changed"):
+        if kind not in ("key_changed", "ip_changed", "fs_downgrade"):
             # Jenis lain (mis. "sender_mismatch": paket grup mengaku dari peer lain) bisa
             # datang berulang dan bisa dipicu pihak luar, jadi tidak membuka dialog modal.
             userdata.log(f"[SECURITY] {kind}: peer={peer_id!r}")
@@ -551,12 +591,17 @@ class NetEventsMixin:
                 enabled=configreader.notification_enabled,
             )
             return
+        self._refresh_verify_button()     # tombol Verify muncul sebelum popup dijawab
+        self._queue_security_dialogs((kind, peer_id))
+
+    def _queue_security_dialogs(self, *entries):
+        """Tampilkan popup konfirmasi (kind, peer_id) satu per satu."""
         # Beberapa event bisa datang sementara satu dialog (modal) masih terbuka: antre,
         # jangan membuka dialog kedua. Atribut dibuat lazy karena ini mixin.
         queue = self.__dict__.setdefault("_key_dialog_queue", [])
-        entry = (kind, peer_id)
-        if entry not in queue:
-            queue.append(entry)
+        for entry in entries:
+            if entry not in queue:
+                queue.append(entry)
         if self.__dict__.get("_key_dialog_busy"):
             return
         self._key_dialog_busy = True
@@ -565,10 +610,83 @@ class NetEventsMixin:
                 queued_kind, queued_peer = queue.pop(0)
                 if queued_kind == "ip_changed":
                     self._ask_about_new_ip(queued_peer)
+                elif queued_kind == "fs_downgrade":
+                    self._ask_about_fs_downgrade(queued_peer)
                 else:
                     self._ask_about_new_key(queued_peer)
         finally:
             self._key_dialog_busy = False
+            self._refresh_verify_button()
+
+    def _pending_security_entries(self, peer_id: str) -> list:
+        """Konfirmasi yang belum dijawab untuk peer ini (kunci dulu, lalu IP)."""
+        if not peer_id or classify_target(peer_id) != "private":
+            return []
+        info = self.net.get_key_info(peer_id)
+        if not info or info["blocked"]:
+            return []
+        return [(kind, peer_id) for kind, field in (("key_changed", "pending_fingerprint"),
+                                                    ("ip_changed", "pending_ip"),
+                                                    ("fs_downgrade", "pending_fs_downgrade")) if info.get(field)]
+
+    def _refresh_verify_button(self):
+        """Tombol Verify / Allow chat di header tampil saat ada kunci/IP baru atau Forward Secrecy belum terverifikasi."""
+        button = getattr(self, "btn_verify_peer", None)
+        if button is None:
+            return
+        pid = self.active_peer_id
+        if self._pending_security_entries(pid):
+            button.setText("Verify")
+            button.setToolTip("This peer's ID key or IP changed. Click to review.")
+            button.setVisible(True)
+            return
+        if pid and classify_target(pid) == "private" and hasattr(self.net, "get_peer_security_status"):
+            sec = self.net.get_peer_security_status(pid)
+            if sec.get("fs_unverified"):
+                if sec.get("fs_verify_failed"):
+                    button.setText("Allow chat")
+                    button.setToolTip("Forward Secrecy verification failed. Click to allow chatting without Forward Secrecy for this peer.")
+                else:
+                    button.setText("Verify")
+                    button.setToolTip("Retry Ed25519 and Forward Secrecy verification for this peer.")
+                button.setVisible(True)
+                return
+        button.setVisible(False)
+
+    def _on_verify_peer_clicked(self):
+        """Tangani tombol Verify / Allow chat di header chat."""
+        pid = self.active_peer_id
+        entries = self._pending_security_entries(pid)
+        if entries:
+            self._queue_security_dialogs(*entries)
+            self._refresh_verify_button()
+            return
+        if not pid or classify_target(pid) != "private" or not hasattr(self.net, "get_peer_security_status"):
+            return
+        sec = self.net.get_peer_security_status(pid)
+        if not sec.get("fs_unverified"):
+            self._refresh_verify_button()
+            return
+        if sec.get("fs_verify_failed"):
+            self.net.allow_chat_without_fs(pid)
+            self._refresh_peer_list()
+            self._update_private_header_status(pid)
+            self._refresh_verify_button()
+            return
+        button = getattr(self, "btn_verify_peer", None)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("Verifying…")
+        from networking.shared import run_async
+        run_async(lambda p=pid: self.signals.secrecy_verify_done.emit(p, bool(self.net.verify_peer_secrecy(p))))
+
+    def _on_secrecy_verify_done(self, peer_id: str, ok: bool):
+        button = getattr(self, "btn_verify_peer", None)
+        if button is not None:
+            button.setEnabled(True)
+        self._refresh_peer_list()
+        self._update_private_header_status(peer_id)
+        self._refresh_verify_button()
 
     def _ask_about_new_key(self, peer_id: str):
         """Dialog 'kunci identitas berubah': Percayai / Blokir / Nanti."""
@@ -577,39 +695,27 @@ class NetEventsMixin:
             return   # sudah diputuskan / hilang selagi mengantre
         name = info["username"] or peer_id
         pending_fp = info["pending_fingerprint"]   # yang DITAMPILKAN = yang dipercaya (dicocokkan lagi di jaringan)
-        still_active = (
-            f"\n\nWARNING: {name} with the old key is STILL online right now, so this is most likely "
+        warning = (
+            f"{name} with the old key is STILL online right now, so this is most likely "
             "an impersonation, not a reinstall."
             if info["online"] else ""
         )
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
-            f"A device is using the ID \"{name}\" with an identity key that differs from the stored one.\n\n"
-            f"Old key (trusted):\n{info['fingerprint'] or '-'}\n\n"
-            f"New key (not trusted):\n{pending_fp}\n\n"
-            "This can happen if the app data was reset, but it can also mean that someone else "
-            "is impersonating this peer. Until it is trusted, packets with the new key are discarded."
-            f"{still_active}"
-        )
-        btn_trust = box.addButton("Trust new key", QMessageBox.ButtonRole.AcceptRole)
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
-        box.exec()
-        clicked = box.clickedButton()
+        answer = SecurityDialog(
+            self.window(), "Identity key changed",
+            f"A device is using the ID \"{name}\" with an identity key that differs from the stored one. "
+            "This can happen if the app data was reset, but it can also mean that someone else is "
+            "impersonating this peer. Until it is trusted, packets with the new key are discarded.",
+            old=("Old key (trusted)", info["fingerprint"]), new=("New key (not trusted)", pending_fp),
+            warning=warning, trust_text="Trust new key").exec()
 
-        if clicked is btn_trust:
+        if answer == "trust":
             if not self.net.trust_new_key(peer_id, pending_fp):
-                safe_message_box(
-                    self, QMessageBox.Icon.Information, "Key not trusted",
+                ChoiceDialog(
+                    self.window(), "Key not trusted",
                     "The pending key changed or disappeared after the dialog was opened, "
-                    "so nothing was trusted. You will be notified again if it is still pending."
-                )
-        elif clicked is btn_block:
+                    "so nothing was trusted. You will be notified again if it is still pending.",
+                    [("OK", True, False)]).exec()
+        elif answer == "block":
             self.net.block_peer(peer_id)
         # "Later" (atau dialog ditutup): tidak ada perubahan; diingatkan lagi kalau konflik berlanjut.
         self._refresh_peer_list()
@@ -622,39 +728,51 @@ class NetEventsMixin:
             return   # sudah diputuskan / hilang selagi mengantre
         name = info["username"] or peer_id
         new_ip = info["pending_ip"]
-        still_active = (
-            f"\n\nWARNING: {name} is still marked online at the old IP, so this may be a cloned "
+        warning = (
+            f"{name} is still marked online at the old IP, so this may be a cloned "
             "identity rather than the same device that moved."
             if info["online"] else ""
         )
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
-            f"The ID \"{name}\" is now announcing itself from a different IP address.\n\n"
-            f"Old IP (trusted):\n{info['ip'] or '-'}\n\n"
-            f"New IP (not trusted):\n{new_ip}\n\n"
-            "Its identity key is unchanged, but \"Allow Peer IP Roaming\" is OFF, so the IP is not "
-            "updated automatically. Until you accept it, discovery packets from the new IP are discarded."
-            f"{still_active}"
-        )
-        btn_trust = box.addButton("Accept new IP", QMessageBox.ButtonRole.AcceptRole)
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
-        box.exec()
-        clicked = box.clickedButton()
+        answer = SecurityDialog(
+            self.window(), "IP address changed",
+            f"The ID \"{name}\" is now announcing itself from a different IP address. Its identity key "
+            "is unchanged, but \"Allow Peer IP Roaming\" is OFF. Until you accept the new IP, "
+            "discovery packets from it are discarded.",
+            old=("Old IP (trusted)", info["ip"]), new=("New IP (not trusted)", new_ip),
+            warning=warning, trust_text="Accept new IP").exec()
 
-        if clicked is btn_trust:
+        if answer == "trust":
             if not self.net.trust_new_ip(peer_id, new_ip):
-                safe_message_box(
-                    self, QMessageBox.Icon.Information, "IP not accepted",
+                ChoiceDialog(
+                    self.window(), "IP not accepted",
                     "The pending IP changed or disappeared after the dialog was opened, "
-                    "so nothing was accepted. You will be notified again if it is still pending."
-                )
-        elif clicked is btn_block:
+                    "so nothing was accepted. You will be notified again if it is still pending.",
+                    [("OK", True, False)]).exec()
+        elif answer == "block":
+            self.net.block_peer(peer_id)
+        self._refresh_peer_list()
+        self._update_private_header_status(peer_id)
+
+    def _ask_about_fs_downgrade(self, peer_id: str):
+        """Dialog 'Forward Secrecy downgraded': Allow without FS / Block / Later."""
+        info = self.net.get_key_info(peer_id)
+        if not info or info["blocked"] or not info.get("pending_fs_downgrade"):
+            return
+        name = info["username"] or peer_id
+        answer = SecurityDialog(
+            self.window(), "Forward Secrecy downgraded",
+            f"\"{name}\" previously used Forward Secrecy (epk), but is now announcing itself without "
+            "an ephemeral key while \"Forward Secrecy\" is ON.\n\n"
+            "This can happen if the peer downgraded to an older version, or it could be a downgrade attack. "
+            "Packets from it are discarded until you decide.",
+            old=("Previous status", "Forward Secrecy (epk)"),
+            new=("Current announcement", "No ephemeral key (non-FS)"),
+            warning="Allowing without FS disables Forward Secrecy for this peer until you click Verify Secrecy.",
+            trust_text="Allow without FS",
+        ).exec()
+        if answer == "trust":
+            self.net.allow_fs_downgrade(peer_id)
+        elif answer == "block":
             self.net.block_peer(peer_id)
         self._refresh_peer_list()
         self._update_private_header_status(peer_id)
@@ -676,10 +794,57 @@ class NetEventsMixin:
             "The app will keep running, but chat and discovery may not work."
         )
 
-    def _notify_new_message(self, target_id: str, display_name: str, text: str):
+    def _open_quick_reply_for(self, peer_id: str, text: str = None):
+        """Open (or append to) the floating quick-reply card for a personal peer."""
+        if classify_target(peer_id) != "private":
+            return
+        from .. import quick_reply
+        peer_info = self.net.get_peers().get(peer_id) or {}
+        peer_name = peer_info.get("username") or peer_id
+        peer_ip = peer_info.get("ip") or ""
+        avatar = self.profile.get_pixmap(peer_id, quick_reply.AVATAR_PX)
+
+        if text is None:
+            msgs = self.history.cached_messages(peer_id)
+            if not msgs and hasattr(self.history, "messages"):
+                msgs = self.history.messages(peer_id)
+            for m in reversed(msgs):
+                if not m.get("is_me") and m.get("type", "text") == "text":
+                    text = m.get("content", "")
+                    break
+
+        def _on_reply(pid: str, reply_text: str):
+            if len(reply_text) > MAX_TEXT_LEN:
+                reply_text = reply_text[:MAX_TEXT_LEN]
+            self._deliver_text(pid, reply_text, None)
+            if pid in self.unread_peers:
+                self.unread_peers.discard(pid)
+                self._refresh_peer_list()
+            if not self.unread_peers:
+                notif_helper.flash_taskbar(self.window(), stop=True)
+
+        def _on_maximize(pid: str):
+            win = self.window()
+            if hasattr(win, "show_chat_page"):
+                win.show_chat_page()
+            self._open_chat_with(pid, is_group=False, is_broadcast=False)
+
+        quick_reply.open_quick_reply(
+            peer_id=peer_id,
+            peer_name=peer_name,
+            peer_ip=peer_ip,
+            avatar_pixmap=avatar,
+            initial_text=text,
+            on_reply=_on_reply,
+            on_maximize=_on_maximize,
+        )
+
+    def _notify_new_message(self, target_id: str, display_name: str, text: str, urgent: bool = False):
         # Catat waktunya SEBELUM pengecekan "sedang dilihat": peer yang baru saja mengirim
         # pesan naik ke paling atas daftar, walau chat-nya sedang terbuka dan tanpa notifikasi.
         self.__dict__.setdefault("last_notified", {})[target_id] = time.monotonic()
+        if classify_target(target_id) == "private" and hasattr(self, "_bump_peer_order"):
+            self._bump_peer_order(target_id)
         top_level = self.window()
         # Chat yang sedang terbuka hanya "dibaca" kalau jendelanya benar-benar terlihat dan
         # aktif. Kalau di-minimize, tertutup aplikasi lain, atau halaman Settings yang tampil,
@@ -689,19 +854,41 @@ class NetEventsMixin:
         if watching:
             self._refresh_peer_list()
             return
-        if target_id != self.active_peer_id:
-            self.unread_peers.add(target_id)
-            self._refresh_peer_list()
+        self.unread_peers.add(target_id)
+        self._refresh_peer_list()
         # Pengaturan per kontak (hanya chat pribadi):
         #   Show Notification mati  = tanpa toast dan tanpa kedip taskbar (badge belum dibaca tetap ada)
         #   Hide Windows Toast aktif = tanpa toast, kedip taskbar tetap
         #   Notification sound mati = tanpa suara
         flash = show_popup = play_sound = True
-        if classify_target(target_id) == "private":
+        is_private = classify_target(target_id) == "private"
+        if is_private:
             prefs = peer_prefs.get(target_id)
             flash = prefs["notify"]
             show_popup = prefs["notify"] and not prefs["hide_toast"]
             play_sound = prefs["sound"]
+
+            mode = configreader.quick_reply_mode
+            try:
+                show_context = configreader.get_show_notification_context()
+            except Exception:
+                show_context = False
+            peer_quick_reply = bool(prefs.get("quick_reply", True))
+            can_quick_reply = bool(
+                configreader.notification_enabled
+                and show_popup
+                and show_context
+                and peer_quick_reply
+            )
+            if mode != "off" and can_quick_reply:
+                from .. import quick_reply
+                app_focused = bool(top_level.isActiveWindow() and not top_level.isMinimized())
+                if quick_reply.append_if_open(target_id, text, is_me=False):
+                    show_popup = False
+                elif not app_focused and (mode == "always" or (mode == "urgent" and urgent)):
+                    self._open_quick_reply_for(target_id, text)
+                    show_popup = False
+
         if flash:
             notif_helper.flash_taskbar(top_level, stop=False)
 
@@ -745,6 +932,11 @@ class NetEventsMixin:
         if kind == "group" and target_id not in self.active_groups:
             return                                   # grup sudah dihapus / ditinggalkan sejak toast muncul
         if kind == "broadcast_custom" and target_id not in self.active_broadcasts:
+            return
+        if (kind == "private"
+                and configreader.quick_reply_mode == "toast"
+                and peer_prefs.get(target_id).get("quick_reply", True)):
+            self._open_quick_reply_for(target_id, None)
             return
         win = self.window()
         if hasattr(win, "show_chat_page"):

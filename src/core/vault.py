@@ -72,17 +72,23 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
     blob_in, _keep_in = blob_of(data)
     blob_ent, _keep_ent = blob_of(_ENTROPY)
     blob_out = DATA_BLOB()
-    if protect:
-        ok = crypt32.CryptProtectData(ctypes.byref(blob_in), "GinkgoApp", ctypes.byref(blob_ent),
-                                      None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
-    else:
-        ok = crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent),
-                                        None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+    try:
+        if protect:
+            ok = crypt32.CryptProtectData(ctypes.byref(blob_in), "GinkgoApp", ctypes.byref(blob_ent),
+                                          None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+        else:
+            ok = crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent),
+                                            None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+    finally:
+        if len(_keep_in):
+            ctypes.memset(_keep_in, 0, len(_keep_in))
     if not ok:
         raise VaultError(f"Windows DPAPI failed (error {ctypes.get_last_error()}).")
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
+        if blob_out.pbData and blob_out.cbData:
+            ctypes.memset(blob_out.pbData, 0, blob_out.cbData)
         kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
@@ -99,6 +105,8 @@ def _unprotect(blob: bytes) -> bytes:
             raise VaultError("vault.dat was created with Windows DPAPI and cannot be opened on this system.")
         return _dpapi(blob[len(_DPAPI_TAG):], False)
     if blob.startswith(_PLAIN_TAG):
+        if os.name == "nt":
+            raise VaultError("Unprotected PLAIN1 vault.dat is not allowed on Windows.")
         return blob[len(_PLAIN_TAG):]
     raise VaultError("vault.dat has an unknown format.")
 
@@ -230,15 +238,18 @@ def decrypt(token: bytes) -> bytes:
         raise VaultError("Data could not be decrypted with the current key.") from e
 
 
-def decode_stored(raw: bytes):
+def decode_stored(raw: bytes, *, allow_plaintext: bool = True):
     """Buka isi file simpanan. Return (data, perlu_dienkripsi_ulang).
 
     - token Fernet kunci data      -> (data, False)
     - token Fernet kunci lama      -> (data, True)   [migrasi dari versi sebelumnya]
-    - bukan token (JSON polos lama) -> (raw, True)    [migrasi dari versi sebelumnya]
-    Raise VaultError bila itu token tetapi tidak ada kunci yang cocok."""
+    - bukan token (JSON polos lama) -> (raw, True)   [hanya bila allow_plaintext=True]
+    Raise VaultError bila itu token tetapi tidak ada kunci yang cocok, atau bila plaintext
+    ditolak (allow_plaintext=False)."""
     stripped = raw.lstrip()
     if not stripped.startswith(_TOKEN_PREFIX):
+        if not allow_plaintext:
+            raise VaultError("Expected encrypted vault data; plaintext file rejected.")
         return raw, True
     try:
         return _get().decrypt(stripped), False
@@ -257,11 +268,11 @@ def write_file(path: str, data: bytes):
     userdata.atomic_write_bytes(path, encrypt(data))
 
 
-def read_file(path: str):
+def read_file(path: str, *, allow_plaintext: bool = True):
     """Baca file simpanan. FileNotFoundError/OSError diteruskan. Return (data, perlu_dienkripsi_ulang)."""
     with open(path, "rb") as f:
         raw = f.read()
-    return decode_stored(raw)
+    return decode_stored(raw, allow_plaintext=allow_plaintext)
 
 
 def reencrypt_legacy_files() -> int:

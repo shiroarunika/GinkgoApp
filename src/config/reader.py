@@ -118,8 +118,12 @@ def _parse_text(text: str) -> ConfigParser:
 
 
 def _wipe_legacy_secrets():
-    """Delete the old secrets.conf and .bak (they hold secrets in plain text)."""
-    for path in (_legacy_secrets_file, _legacy_secrets_backup):
+    """Delete the old secrets.conf and .bak (both copied and original FwPyTools plaintext)."""
+    paths = [_legacy_secrets_file, _legacy_secrets_backup]
+    if _appdata and not os.environ.get('GINKGO_DATA_DIR'):
+        old_fw = os.path.join(_appdata, 'FwPyTools', 'secrets.conf')
+        paths.extend([old_fw, old_fw + '.bak'])
+    for path in paths:
         try:
             if os.path.exists(path):
                 size = os.path.getsize(path)
@@ -150,7 +154,7 @@ def _read_secrets_file():
     deadline = time.monotonic() + SECRETS_RETRY_SECONDS
     while True:
         try:
-            data, _legacy = vault.read_file(_secrets_file)
+            data, _legacy = vault.read_file(_secrets_file, allow_plaintext=False)
             return data
         except FileNotFoundError:
             return None
@@ -181,7 +185,8 @@ def _load_secrets() -> ConfigParser:
     except SecretsUnavailableError:
         raise
     except Exception as e:
-        moved = userdata.quarantine_corrupt(_secrets_file, f'{type(e).__name__}: {e}')
+        # Never log str(e) for configparser errors: it can include raw private key lines.
+        moved = userdata.quarantine_corrupt(_secrets_file, type(e).__name__)
         userdata.add_notice(
             "secrets.dat could not be opened"
             + (f" (saved as {os.path.basename(moved)})" if moved else "")
@@ -199,7 +204,7 @@ def _load_secrets() -> ConfigParser:
                 parser = _parse_ini(candidate)
                 break
             except Exception as e:
-                userdata.log(f"[WARN] Old {os.path.basename(candidate)} could not be read: {type(e).__name__}: {e}")
+                userdata.log(f"[WARN] Old {os.path.basename(candidate)} could not be read ({type(e).__name__}).")
         if parser is not None:
             if not parser.has_section('secrets'):
                 parser.add_section('secrets')
@@ -325,13 +330,39 @@ import socket as _socket
 username = config.get('rootacc', 'username', fallback='').strip() or _socket.gethostname()
 
 
+def _is_within_dir(path: str, base_dir: str) -> bool:
+    try:
+        p = os.path.normcase(os.path.abspath(path))
+        b = os.path.normcase(os.path.abspath(base_dir))
+        return os.path.commonpath([p, b]) == b
+    except ValueError:
+        return False
+
+
 def _resolve_my_pp_path() -> str:
     """Our profile photo. Stored in userdata/profile; a photo in the old location (supportfile in the
-    install folder) is copied there ONCE. A path that no longer exists (e.g. a developer
-    machine path that was carried along) is dropped from the config, and the default image is used."""
+    install folder) is copied there ONCE. UNC paths and arbitrary external paths are rejected to
+    prevent outbound SMB auth leaks and arbitrary local file copies."""
     default = resource_path('assets/icons/icon_logo.png')
-    stored = config.get('rootacc', 'pp_path', fallback='')
+    stored = config.get('rootacc', 'pp_path', fallback='').strip()
     if not stored:
+        return default
+    # Reject UNC / network paths BEFORE touching the filesystem (prevents outbound SMB/NTLM leak).
+    if stored.startswith("\\\\") or stored.startswith("//"):
+        config.remove_option('rootacc', 'pp_path')
+        try:
+            save_config()
+        except OSError as _exc:
+            userdata.log_ignored("_resolve_my_pp_path", _exc)
+        return default
+    inside_profile = _is_within_dir(stored, userdata.MY_PROFILE_DIR)
+    inside_install = _is_within_dir(stored, resource_path(''))
+    if not inside_profile and not inside_install:
+        config.remove_option('rootacc', 'pp_path')
+        try:
+            save_config()
+        except OSError as _exc:
+            userdata.log_ignored("_resolve_my_pp_path", _exc)
         return default
     if not os.path.isfile(stored):
         config.remove_option('rootacc', 'pp_path')
@@ -340,9 +371,7 @@ def _resolve_my_pp_path() -> str:
         except OSError as _exc:
             userdata.log_ignored("_resolve_my_pp_path", _exc)
         return default
-    inside = os.path.normcase(os.path.abspath(stored)).startswith(
-        os.path.normcase(os.path.abspath(userdata.MY_PROFILE_DIR)) + os.sep)
-    if inside:
+    if inside_profile:
         return stored
     ext = os.path.splitext(stored)[1].lower()
     if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
@@ -355,7 +384,7 @@ def _resolve_my_pp_path() -> str:
         return target
     except OSError as e:
         userdata.log(f"[WARN] The profile photo could not be moved to the data folder: {type(e).__name__}: {e}")
-        return stored
+        return default
 
 
 my_pp_path = _resolve_my_pp_path()
@@ -372,8 +401,10 @@ if config.has_option('rootacc', 'uuid'):
     config.remove_option('rootacc', 'uuid')
     save_config()
 
+_defer_secrets = os.environ.get("GINKGO_SETUP_MODE") == "1"
+
 my_uuid = _get_secret('uuid')
-if not my_uuid:
+if not my_uuid and not _defer_secrets:
     my_uuid = _migrated_uuid or _uuid_module.uuid4().hex
     _set_secret('uuid', my_uuid)
 
@@ -393,6 +424,7 @@ if _legacy_history_key:
 _failed = vault.reencrypt_legacy_files()
 if _legacy_history_key and _failed == 0:
     _remove_secret('legacy_history_key')
+    vault.set_legacy_key('')
 elif _failed:
     userdata.log(f"[WARN] {_failed} old file(s) could not be re-encrypted yet; the old key is kept.")
 
@@ -423,7 +455,46 @@ def _load_or_create_identity_key() -> str:
     _set_secret('ed25519_private_key', value)
     return value
 
-ed25519_private_key = _load_or_create_identity_key()
+ed25519_private_key = _get_secret('ed25519_private_key') if _defer_secrets else _load_or_create_identity_key()
+
+
+def _load_or_create_x25519_key() -> str:
+    """Independent static X25519 private key (32 bytes base64 in secrets.dat), NOT derived from Ed25519."""
+    stored = _get_secret('x25519_private_key')
+    if stored:
+        return stored
+    if not _fernet_available:
+        return ""
+    try:
+        import base64 as _base64
+        from cryptography.hazmat.primitives import serialization as _serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey as _X25519PrivateKey
+        raw = _X25519PrivateKey.generate().private_bytes(
+            _serialization.Encoding.Raw,
+            _serialization.PrivateFormat.Raw,
+            _serialization.NoEncryption(),
+        )
+    except Exception as e:
+        userdata.log(f"[WARN] Failed to create the X25519 static key: {type(e).__name__}: {e}")
+        return ""
+    value = _base64.b64encode(raw).decode("ascii")
+    _set_secret('x25519_private_key', value)
+    return value
+
+
+x25519_private_key = _get_secret('x25519_private_key') if _defer_secrets else _load_or_create_x25519_key()
+
+
+def ensure_identity_secrets():
+    """Create and persist uuid, Ed25519, and X25519 keys into secrets.dat if deferred during first-run setup."""
+    global my_uuid, ed25519_private_key, x25519_private_key
+    if not my_uuid:
+        my_uuid = _migrated_uuid or _uuid_module.uuid4().hex
+        _set_secret('uuid', my_uuid)
+    if not ed25519_private_key:
+        ed25519_private_key = _load_or_create_identity_key()
+    if not x25519_private_key:
+        x25519_private_key = _load_or_create_x25519_key()
 
 # Port
 discovery_portu1 = config['network']['discovery_port']
@@ -572,10 +643,13 @@ def get_notification_enabled() -> bool:
         return True  # default on if the setting does not exist yet
 
 def set_notification_enabled(enabled: bool):
-    if not config.has_section('notification'):
-        config.add_section('notification')
-    config.set('notification', 'windows_notification_enabled', str(enabled).lower())
+    global notification_enabled
+    with _config_lock:
+        if not config.has_section('notification'):
+            config.add_section('notification')
+        config.set('notification', 'windows_notification_enabled', str(enabled).lower())
     save_config()
+    notification_enabled = bool(enabled)
 
 notification_enabled = get_notification_enabled()
 
@@ -674,10 +748,13 @@ def get_typing_indicator_enabled() -> bool:
         return True
 
 def set_typing_indicator_enabled(enabled: bool):
-    if not config.has_section('privacy'):
-        config.add_section('privacy')
-    config.set('privacy', 'send_typing_indicator', str(enabled).lower())
+    global typing_indicator_enabled
+    with _config_lock:
+        if not config.has_section('privacy'):
+            config.add_section('privacy')
+        config.set('privacy', 'send_typing_indicator', str(enabled).lower())
     save_config()
+    typing_indicator_enabled = bool(enabled)
 
 typing_indicator_enabled = get_typing_indicator_enabled()
 
@@ -693,12 +770,15 @@ def get_group_invite_mode() -> str:
     return mode if mode in ("ask", "auto") else "ask"
 
 def set_group_invite_mode(mode: str):
+    global group_invite_mode
     if mode not in ("ask", "auto"):
         raise ValueError(f"invalid invite mode: {mode!r}")
-    if not config.has_section('groups'):
-        config.add_section('groups')
-    config.set('groups', 'invite_mode', mode)
+    with _config_lock:
+        if not config.has_section('groups'):
+            config.add_section('groups')
+        config.set('groups', 'invite_mode', mode)
     save_config()
+    group_invite_mode = mode
 
 group_invite_mode = get_group_invite_mode()
 
@@ -716,12 +796,15 @@ def get_unc_paste_mode() -> str:
     return mode if mode in UNC_PASTE_MODES else "ask"
 
 def set_unc_paste_mode(mode: str):
+    global unc_paste_mode
     if mode not in UNC_PASTE_MODES:
         raise ValueError(f"invalid unc paste mode: {mode!r}")
-    if not config.has_section('paste'):
-        config.add_section('paste')
-    config.set('paste', 'unc_mode', mode)
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_mode', mode)
     save_config()
+    unc_paste_mode = mode
 
 unc_paste_mode = get_unc_paste_mode()
 
@@ -735,12 +818,38 @@ def get_unc_advanced_detection() -> bool:
         return False
 
 def set_unc_advanced_detection(enabled: bool):
-    if not config.has_section('paste'):
-        config.add_section('paste')
-    config.set('paste', 'unc_advanced', 'true' if enabled else 'false')
+    global unc_advanced_detection
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_advanced', 'true' if enabled else 'false')
     save_config()
+    unc_advanced_detection = bool(enabled)
 
 unc_advanced_detection = get_unc_advanced_detection()
+
+
+def get_open_unc_new_window() -> bool:
+    try:
+        return config.getboolean('app', 'open_unc_new_window', fallback=True)
+    except Exception:
+        return True
+
+
+def get_unc_use_device_name() -> bool:
+    """True = gunakan nama perangkat (hostname) alih-alih alamat IP saat membuat link UNC."""
+    try:
+        return config.getboolean('paste', 'unc_use_device_name', fallback=False)
+    except Exception:
+        return False
+
+
+def set_unc_use_device_name(enabled: bool):
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_use_device_name', 'true' if enabled else 'false')
+    save_config()
 
 
 # --- UDP BROADCAST (Security: on/off; default True) ---
@@ -754,6 +863,21 @@ def set_udp_broadcast_enabled(enabled: bool):
     if not config.has_section('network'):
         config.add_section('network')
     config.set('network', 'udp_broadcast_enabled', 'true' if enabled else 'false')
+    save_config()
+
+
+# --- FORWARD SECRECY (Security: strict mode on/off; default False) ---
+def get_forward_secrecy_enabled() -> bool:
+    try:
+        return config.getboolean('security', 'forward_secrecy', fallback=False)
+    except Exception:
+        return False
+
+
+def set_forward_secrecy_enabled(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'forward_secrecy', 'true' if enabled else 'false')
     save_config()
 
 
@@ -825,4 +949,115 @@ def set_zoom_level(percent: int):
     if not config.has_section('appearance'):
         config.add_section('appearance')
     config.set('appearance', 'zoom_level', str(val))
+    save_config()
+
+
+# --- QUICK REPLY ---
+QUICK_REPLY_MODES = ("off", "always", "urgent", "toast")
+DEFAULT_QUICK_REPLY_MODE = "urgent"
+
+
+def get_quick_reply_mode() -> str:
+    try:
+        mode = config.get('quick_reply', 'mode').strip().lower()
+    except Exception:
+        return DEFAULT_QUICK_REPLY_MODE
+    return mode if mode in QUICK_REPLY_MODES else DEFAULT_QUICK_REPLY_MODE
+
+
+def set_quick_reply_mode(mode: str):
+    global quick_reply_mode
+    if mode not in QUICK_REPLY_MODES:
+        raise ValueError(f"invalid quick reply mode: {mode!r}")
+    with _config_lock:
+        if not config.has_section('quick_reply'):
+            config.add_section('quick_reply')
+        config.set('quick_reply', 'mode', mode)
+    save_config()
+    quick_reply_mode = mode
+
+
+quick_reply_mode = get_quick_reply_mode()
+
+
+# --- SETUP / SECURITY / NETWORK EXTENSIONS ---
+def get_allow_broadcast_discovery() -> bool:
+    """True = reply to UDP broadcast discovery from other peers; False = hidden from broadcast search."""
+    try:
+        return config.getboolean('security', 'allow_broadcast_discovery', fallback=True)
+    except Exception:
+        return True
+
+
+def set_allow_broadcast_discovery(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'allow_broadcast_discovery', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_ignore_key_change() -> bool:
+    """True (Low security preset) = auto-accept Ed25519 key changes without security warning."""
+    try:
+        return config.getboolean('security', 'ignore_key_change', fallback=False)
+    except Exception:
+        return False
+
+
+def set_ignore_key_change(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'ignore_key_change', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_open_unc_confirmation() -> bool:
+    """True = show confirmation dialog before opening UNC network paths (\\server\\share)."""
+    try:
+        return config.getboolean('security', 'open_unc_confirmation', fallback=False)
+    except Exception:
+        return False
+
+
+def set_open_unc_confirmation(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'open_unc_confirmation', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_preferred_ip() -> str:
+    """Preferred primary local IPv4 address (empty = automatic)."""
+    try:
+        return config.get('network', 'preferred_ip', fallback='').strip()
+    except Exception:
+        return ''
+
+
+def set_preferred_ip(ip: str):
+    if not config.has_section('network'):
+        config.add_section('network')
+    config.set('network', 'preferred_ip', (ip or '').strip())
+    save_config()
+
+
+def set_username(name: str):
+    global username
+    clean = (name or '').strip()
+    if not clean:
+        return
+    if not config.has_section('rootacc'):
+        config.add_section('rootacc')
+    config.set('rootacc', 'username', clean)
+    username = clean
+    save_config()
+
+
+def set_theme(theme_name: str):
+    global current_theme
+    val = 'white' if (theme_name or '').strip().lower() == 'white' else 'dark'
+    if not config.has_section('theme'):
+        config.add_section('theme')
+    config.set('theme', 'current_theme', val)
+    current_theme = val
     save_config()

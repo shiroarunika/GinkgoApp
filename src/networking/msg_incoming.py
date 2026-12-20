@@ -7,7 +7,8 @@ from data import userdata as userdata
 from data.fixed_groups import sanitize_group_settings
 
 from .sanitize import (MAX_GROUP_MEMBERS, MAX_ID_LEN, MAX_NAME_LEN, MAX_TEXT_LEN,
-                       clean_group_id, clean_id_list, clean_str, clean_text, sanitize_reply_to)
+                       clean_finite_float, clean_group_id, clean_id_list, clean_str, clean_text,
+                       sanitize_reply_to)
 
 INCOMING_DEDUP_SECONDS = 1800.0
 INCOMING_DEDUP_MAX = 8192
@@ -66,6 +67,7 @@ class IncomingRouter:
         self.incoming_seen = OrderedDict()
         self._incoming_lock = threading.Lock()
         self._typing_last = {}
+        self._typing_lock = threading.Lock()
 
     def register_handler(self, msg_type: str, handler):
         if msg_type in self.handlers:
@@ -137,6 +139,8 @@ class IncomingRouter:
             packet["id"] = sender_id
             if field == "sender_id":
                 packet["sender_id"] = sender_id
+            if msg_type not in ("message_ack", "call_end", "call_reject"):
+                self._ctx.note_peer_activity(sender_id)
             if msg_type in INTERACTION_TYPES and not (msg_type == "file_offer" and packet.get("is_pp")):
                 self._peers.mark_engaged([sender_id])
         handler(packet, addr)
@@ -193,11 +197,12 @@ class IncomingRouter:
             return
         msg_id = clean_str(packet.get("msg_id"), MAX_ID_LEN) or None
         reply_to = sanitize_reply_to(packet.get("reply_to"))
+        urgent = bool(packet.get("urgent"))
 
         def deliver():
             callback = self._ctx.callbacks.on_message
             if callback:
-                callback(sender_id, text, msg_id=msg_id, reply_to=reply_to)
+                callback(sender_id, text, msg_id=msg_id, reply_to=reply_to, urgent=urgent)
 
         self.deliver_incoming(sender_id, msg_id, addr[0], deliver)
 
@@ -213,13 +218,14 @@ class IncomingRouter:
         if callback is None or state not in ("start", "stop"):
             return
         sender_id = packet["id"]
-        if state == "start":
-            now = time.monotonic()
-            if now - self._typing_last.get(sender_id, -TYPING_MIN_INTERVAL) < TYPING_MIN_INTERVAL:
-                return
-            self._typing_last[sender_id] = now
-        else:
-            self._typing_last.pop(sender_id, None)
+        with self._typing_lock:
+            if state == "start":
+                now = time.monotonic()
+                if now - self._typing_last.get(sender_id, -TYPING_MIN_INTERVAL) < TYPING_MIN_INTERVAL:
+                    return
+                self._typing_last[sender_id] = now
+            else:
+                self._typing_last.pop(sender_id, None)
         callback(sender_id, state == "start")
 
     def on_group_invite(self, packet, addr):
@@ -252,7 +258,7 @@ class IncomingRouter:
                 "group_type": group_type,
                 "admin_id": admin_id,
                 "settings": sanitize_group_settings(packet.get("settings")),
-                "admin_hb_ts": float(packet.get("admin_hb_ts") or 0.0),
+                "admin_hb_ts": clean_finite_float(packet.get("admin_hb_ts")),
                 "admin_hb_sig": clean_str(packet.get("admin_hb_sig"), 256),
             })
 

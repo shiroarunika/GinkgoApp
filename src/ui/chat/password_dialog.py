@@ -60,7 +60,7 @@ class PasswordDialog(_OverlayDialog):
         self._notice.setVisible(bool(error))
         self._layout.addWidget(self._notice)
 
-        self._confirm_btn = self._add_buttons("Confirm")
+        self._add_buttons("Confirm")
         self._on_eye(False)
 
         self._pw.returnPressed.connect(self._enter_in_first)

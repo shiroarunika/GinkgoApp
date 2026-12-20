@@ -18,7 +18,7 @@ from appearance import scrollbar_stylesheet, theme, qfont
 
 from ..helpers import AVATAR_SIZE
 from ..scroll import ChatScrollBar, ScrollManager
-from ..constants import (EMOJI_COLUMNS, EMOJIS, INPUT_BAR_PADDING, INPUT_MIN_HEIGHT,
+from ..constants import (INPUT_BAR_PADDING, INPUT_MIN_HEIGHT,
                          SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH)
 from ..attachment_strip import AttachmentStrip
 from ..chat_input import ChatInput
@@ -39,8 +39,6 @@ HEADER_TEXT_LINE_PAD = 4
 INPUT_ICON_SIZE = 22
 
 # Kartu profil di atas sidebar.
-PROFILE_CARD_HEIGHT = 75
-PROFILE_PHOTO_CARD_WIDTH = 88
 PROFILE_AVATAR_SIZE = 36
 
 
@@ -159,7 +157,7 @@ class BuildUIMixin:
 
         self.peer_search = QLineEdit()
         self.peer_search.setPlaceholderText("Search contact...")
-        self.peer_search.textChanged.connect(self._refresh_peer_list)
+        self.peer_search.textChanged.connect(lambda _text: self._refresh_peer_list())
         self.peer_search.setFixedHeight(SIDEBAR_CONTROL_HEIGHT)
         self.peer_search.setStyleSheet(f"""
             QLineEdit {{
@@ -211,10 +209,11 @@ class BuildUIMixin:
         return sidebar
 
     def _refresh_peers_clicked(self):
-        """Tembak ulang discovery seperti saat app baru menyala (hello pada detik 0, 1, 3).
+        """Tembak ulang discovery seperti saat app baru menyala (hello pada detik 0 dan 2).
         Tombol dikunci sebentar supaya klik berulang tidak membanjiri jaringan besar."""
         self.btn_refresh_peers.setEnabled(False)
-        QTimer.singleShot(REFRESH_PEERS_COOLDOWN_MS, lambda: self.btn_refresh_peers.setEnabled(True))
+        QTimer.singleShot(REFRESH_PEERS_COOLDOWN_MS, self.btn_refresh_peers,
+                          lambda: self.btn_refresh_peers.setEnabled(True))
         # IP dihitung ulang + socket discovery dibuat ulang (kabel putus-sambung) + hello.
         self.net.refresh_discovery()
 
@@ -281,6 +280,21 @@ class BuildUIMixin:
         header_text_layout.addLayout(header_name_row)
         header_text_layout.addWidget(self.chat_header_status)
         self.chat_header_profile.body.addLayout(header_text_layout)
+        # Buka ulang konfirmasi ID/IP yang berubah, tepat di sebelah profil. Tampil hanya selama masih
+        # ada yang menunggu keputusan (lihat _refresh_verify_button di mixins/net_events.py).
+        self.btn_verify_peer = QPushButton("Verify")
+        self.btn_verify_peer.setFixedHeight(22)
+        self.btn_verify_peer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_verify_peer.setToolTip("This peer's ID key or IP changed. Click to review.")
+        self.btn_verify_peer.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 6px; padding: 0 8px; font-size: 7pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+        )
+        self.btn_verify_peer.clicked.connect(self._on_verify_peer_clicked)
+        self.btn_verify_peer.hide()
+        self.chat_header_layout.addWidget(self.btn_verify_peer, 0, Qt.AlignmentFlag.AlignVCenter)
         self.chat_header_layout.addStretch(1)
 
         # Telepon suara: kotak seukuran tombol header lain (sudut 4 px, warna bubble_button). Ikon:
@@ -317,9 +331,14 @@ class BuildUIMixin:
         layout.addWidget(self.chat_header)
 
         self.chat_scroll = QScrollArea()
-        self.chat_scroll.setVerticalScrollBar(ChatScrollBar(self.chat_scroll))
+        chat_bar = ChatScrollBar(self.chat_scroll)
+        self.chat_scroll.setVerticalScrollBar(chat_bar)
+        chat_bar.attach_proximity(self.chat_scroll)
         self.chat_scroll.setWidgetResizable(True)
-        simple_scrollbar = scrollbar_stylesheet()
+        simple_scrollbar = scrollbar_stylesheet() + (
+            f"\nQScrollBar#chatScrollBar:vertical {{"
+            f" border: 0px; background: transparent; width: {ChatScrollBar.BAR_WIDTH}px; margin: 0px; }}"
+        )
         self.chat_scroll.setStyleSheet(theme.stylesheet_for("chat_display") + simple_scrollbar)
         self.chat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # Scroll mentok ke atas -> otomatis muat pesan lama (pelengkap tombol
@@ -336,8 +355,8 @@ class BuildUIMixin:
         self.chat_container = QWidget()
         self.chat_container.setObjectName("chatContainer")
         self.chat_layout = QVBoxLayout(self.chat_container)
-        self.chat_layout.setContentsMargins(10, 10, 10, 10)
-        self.chat_layout.setSpacing(2)
+        self.chat_layout.setContentsMargins(10, 10, 4, 10)
+        self.chat_layout.setSpacing(1)
         self.load_more_row = self._make_load_more_row()
         self.chat_layout.addWidget(self.load_more_row)
         self.chat_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -548,6 +567,8 @@ class BuildUIMixin:
             f"QPushButton:pressed {{ background-color: {theme.composer.send_pressed}; }}"
         )
         self.btn_send.clicked.connect(self._on_send_button_clicked)
+        self.btn_send.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_send.customContextMenuRequested.connect(self._on_send_button_right_clicked)
         right_layout.addWidget(self.btn_send)
         layout.addWidget(right, 0, Qt.AlignmentFlag.AlignBottom)
         self._voice_init()      # tombol kirim <-> mic (pesan suara)
@@ -555,7 +576,7 @@ class BuildUIMixin:
         wrapper_layout.addWidget(bar)
 
         # --- Panel emoji (di bawah bar; saat terbuka, bar terangkat ke atas) ---
-        self.emoji_panel = EmojiPanel(EMOJIS, EMOJI_COLUMNS)
+        self.emoji_panel = EmojiPanel()
         self.emoji_panel.emoji_selected.connect(self._insert_emoji)
         wrapper_layout.addWidget(self.emoji_panel)
         return wrapper
@@ -581,13 +602,6 @@ class BuildUIMixin:
             btn.setIconSize(QSize(size, size))
         else:
             btn.setText(fallback_text)
-
-    def _divider(self) -> QFrame:
-        f = QFrame()
-        f.setFrameShape(QFrame.Shape.NoFrame)
-        f.setFixedHeight(1)
-        f.setStyleSheet(f"background-color: {theme.border.divider}; border: none;")
-        return f
 
     # ------------------------------------------------------------------
     # TOMBOL "MUAT PESAN LAMA"

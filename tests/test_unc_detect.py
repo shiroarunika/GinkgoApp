@@ -252,8 +252,8 @@ def test_results_always_satisfy_the_real_link_pattern():
 
 def _composer_stub(peers=None):
     from ui.chat.mixins.composer import ComposerMixin
-    import threading
-    net = types.SimpleNamespace(peers=peers or {}, peers_lock=threading.RLock(), local_ip="192.168.1.5")
+    peer_map = peers or {}
+    net = types.SimpleNamespace(get_peers=lambda: peer_map, local_ip="192.168.1.5")
     stub = types.SimpleNamespace(net=net)
     stub._peer_ips = lambda: ComposerMixin._peer_ips(stub)
     return ComposerMixin, stub
@@ -276,9 +276,14 @@ def test_composer_uses_the_detector_only_when_the_switch_is_on(monkeypatch):
 def test_composer_passes_peer_ips_and_survives_a_broken_peer_list(monkeypatch):
     pytest.importorskip("PySide6")
     from config import reader
-    mixin, stub = _composer_stub(peers={"1": {"ip": "93.184.216.34"}, "2": {"ip": ""}, "3": "bad"})
+    mixin, stub = _composer_stub(peers={
+        "1": {"ip": "93.184.216.34", "key_state": "trusted"},
+        "2": {"ip": "", "key_state": "trusted"},
+        "3": "bad",
+        "4": {"ip": "10.0.0.99", "key_state": None},   # unverified peer ditolak
+    })
     assert stub._peer_ips() == {"93.184.216.34"}
-    stub.net.peers_lock = None
+    stub.net.get_peers = lambda: (_ for _ in ()).throw(RuntimeError("net down"))
     assert stub._peer_ips() == set()
     monkeypatch.setattr(reader, "unc_advanced_detection", False)               # jalur lama tidak terganggu
     assert mixin._convert_paste_to_unc(stub, "hello") is None

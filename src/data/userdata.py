@@ -135,9 +135,105 @@ _ALL_DIRS = (DATA_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DOWNLOAD_DIR
              CLIPBOARD_DIR, VOICE_DIR, NOTIF_SOUND_DIR, CALL_RINGTONE_DIR, LOG_DIR)
 
 
+def _win_current_user_sid() -> str:
+    """Return the current Windows user's SID string (e.g. 'S-1-5-21-...'), or ''."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+
+    TOKEN_QUERY = 0x0008
+    TokenUser = 1
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        return ""
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return ""
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, TokenUser, buf, needed.value, ctypes.byref(needed)):
+            return ""
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        sid_str = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)):
+            return ""
+        try:
+            return sid_str.value or ""
+        finally:
+            kernel32.LocalFree(sid_str)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def restrict_dir_permissions(path: str) -> bool:
+    """Restrict `path` to owner-only access (0o700 on POSIX; User + SYSTEM protected DACL on Windows)."""
+    if not path or not os.path.isdir(path):
+        return False
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        sid = _win_current_user_sid()
+        if not sid:
+            return False
+        sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)
+        ]
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)
+        ]
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+            return False
+        try:
+            present = wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            defaulted = wintypes.BOOL()
+            if not advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+                return False
+            SE_FILE_OBJECT = 1
+            DACL_SECURITY_INFORMATION = 0x00000004
+            PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+            rc = advapi32.SetNamedSecurityInfoW(
+                path, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, dacl, None,
+            )
+            return rc == 0
+        finally:
+            kernel32.LocalFree(sd)
+    except Exception:
+        return False
+
+
 def ensure_dirs():
     for d in _ALL_DIRS:
         os.makedirs(d, exist_ok=True)
+    restrict_dir_permissions(DATA_DIR)
 
 
 ensure_dirs()
@@ -180,7 +276,7 @@ def _rotate_locked():
 def _write_locked(level: str, message: str, when: float):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)) + f".{int(when * 1000) % 1000:03d}"
     thread = threading.current_thread().name
-    body = message.replace("\r\n", "\n").replace("\n", "\n    ")      # keep multi-line entries together
+    body = message.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")      # keep multi-line entries together
     line = f"{stamp} [{level}] ({thread}) {body}\n"
     os.makedirs(LOG_DIR, exist_ok=True)
     _rotate_locked()
@@ -351,14 +447,22 @@ def unique_path(path: str) -> str:
 def remove_stale_tmp(max_age_seconds: float = 86400):
     """Hapus sisa file sementara penulisan atomik yang gagal (mis. proses di-kill)."""
     now = time.time()
-    # DOWNLOAD_DIR: sisa '<nama>.<id>.part' dari transfer yang terputus (proses di-kill)
-    for folder in (DATA_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DOWNLOAD_DIR):
+    part_dirs = (DOWNLOAD_DIR, VOICE_DIR, PEER_PHOTO_DIR)
+    all_dirs = (
+        DATA_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DOWNLOAD_DIR,
+        CLIPBOARD_DIR, VOICE_DIR, LOG_DIR,
+        os.path.join(DATA_DIR, "thumbs"),
+        os.path.join(DATA_DIR, "import_pending"),
+        os.path.join(tempfile.gettempdir(), APP_DIR_NAME),
+    )
+    for folder in all_dirs:
         try:
             names = os.listdir(folder)
         except OSError:
             continue
+        allow_part = folder in part_dirs
         for name in names:
-            if not (name.endswith(".tmp") or (folder == DOWNLOAD_DIR and name.endswith(".part"))):
+            if not (name.endswith(".tmp") or (allow_part and name.endswith(".part"))):
                 continue
             full = os.path.join(folder, name)
             try:
@@ -366,6 +470,22 @@ def remove_stale_tmp(max_age_seconds: float = 86400):
                     os.remove(full)
             except OSError:
                 pass
+    # Also clean stale .part files left inside folder-transfer subdirectories of DOWNLOAD_DIR
+    try:
+        for dirpath, _dirnames, filenames in os.walk(DOWNLOAD_DIR, followlinks=False):
+            if os.path.abspath(dirpath) == os.path.abspath(DOWNLOAD_DIR):
+                continue
+            for name in filenames:
+                if not name.endswith(".part"):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    if os.path.isfile(full) and now - os.path.getmtime(full) > max_age_seconds:
+                        os.remove(full)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 # ----------------------------------------------------------------------
@@ -425,7 +545,8 @@ def migrate_legacy(resource_base: str, legacy_secrets_dirs=()):
     if os.path.exists(MIGRATION_MARKER):
         return
     exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else None
-    bases = _unique_dirs([os.getcwd(), exe_dir, resource_base])
+    # Never include os.getcwd(): launching from Downloads or a shared folder must not import untrusted data.
+    bases = _unique_dirs([exe_dir, resource_base])
     moved = []
 
     for folder in _unique_dirs(legacy_secrets_dirs):

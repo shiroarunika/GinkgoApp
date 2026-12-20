@@ -37,6 +37,16 @@ except ImportError:                       # paket 'cryptography' tidak terpasang
     AVAILABLE = False
 
 LABEL_CALL = b"ginkgo-call-v1"
+LABEL_CALL_SCREEN = b"ginkgo-call-screen-v1"
+
+# --- Screen Share ---
+SCREEN_KIND_H264 = 1
+SCREEN_KIND_JPEG = 2
+SCREEN_KIND_AUDIO = 3
+SCREEN_FLAG_KEYFRAME = 1
+SCREEN_FLAG_AUDIO_MONO_24K = 2
+SCREEN_HEADER_LEN = 18       # >BBHH4sQ: kind, flags, width, height, call_tag, seq
+SCREEN_MAX_FRAME = 2 * 1024 * 1024
 
 # --- Audio ---
 FRAME_MS = 20
@@ -102,7 +112,10 @@ class ReplayWindow:
         """True kalau `seq` baru (dan mencatatnya); False kalau duplikat atau di luar jendela."""
         if seq > self._highest:
             shift = seq - self._highest
-            self._seen = ((self._seen << shift) | 1) & ((1 << self._size) - 1) if self._highest >= 0 else 1
+            if self._highest < 0 or shift >= self._size:
+                self._seen = 1
+            else:
+                self._seen = ((self._seen << shift) | 1) & ((1 << self._size) - 1)
             self._highest = seq
             return True
         offset = self._highest - seq
@@ -166,13 +179,18 @@ def call_tag_of(call_id: str) -> bytes:
     return bytes.fromhex(call_id)[:CALL_TAG_LEN]
 
 
+def exchange_secret(private, peer_public: bytes) -> bytes:
+    """Shared secret X25519 mentah. ValueError kalau kunci publik lawan tidak sah."""
+    try:
+        return private.exchange(X25519PublicKey.from_public_bytes(peer_public))
+    except Exception as e:                      # noqa: BLE001 - panjang/titik tidak sah
+        raise ValueError(f"the peer's call key is invalid: {e}") from e
+
+
 def derive_cipher(private, peer_public: bytes, call_id: str, caller_id: str, callee_id: str,
                   i_am_caller: bool) -> CallCipher:
     """Kunci per arah dari shared secret X25519. ValueError kalau kunci publik lawan tidak sah."""
-    try:
-        secret = private.exchange(X25519PublicKey.from_public_bytes(peer_public))
-    except Exception as e:                      # noqa: BLE001 - panjang/titik tidak sah
-        raise ValueError(f"the peer's call key is invalid: {e}") from e
+    secret = exchange_secret(private, peer_public)
     salt = bytes.fromhex(call_id)
     ids = b"|" + caller_id.encode("utf-8") + b"|" + callee_id.encode("utf-8")
     to_callee = _hkdf(secret, salt, LABEL_CALL + b"|caller->callee" + ids)
@@ -180,6 +198,76 @@ def derive_cipher(private, peer_public: bytes, call_id: str, caller_id: str, cal
     if i_am_caller:
         return CallCipher(to_callee, to_caller, 0, 1, call_tag_of(call_id))
     return CallCipher(to_caller, to_callee, 1, 0, call_tag_of(call_id))
+
+
+class ScreenCipher:
+    """Enkripsi/dekripsi satu stream screen-share TCP (1 kunci unik per sesi stream via HKDF).
+    Nonce (12 byte) = [3 byte nol][1 byte arah (2/3)][8 byte seq monotonik ketat]."""
+
+    def __init__(self, key: bytes, direction: int, call_tag: bytes):
+        self._aead = ChaCha20Poly1305(key)
+        self._dir = int(direction)
+        self.call_tag = call_tag
+        self._send_seq = 0
+        self._recv_seq = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _nonce(direction: int, seq: int) -> bytes:
+        return b"\x00\x00\x00" + bytes([direction]) + struct.pack(">Q", seq)
+
+    def seal_frame(self, kind: int, flags: int, width: int, height: int, payload: bytes) -> bytes:
+        """-> [4 byte total_len][18 byte header AAD][ciphertext + 16 byte tag]."""
+        if kind not in (SCREEN_KIND_H264, SCREEN_KIND_JPEG, SCREEN_KIND_AUDIO):
+            raise ValueError("unknown screen frame kind")
+        if len(payload) > SCREEN_MAX_FRAME:
+            raise ValueError("screen frame is too large")
+        with self._lock:
+            seq = self._send_seq
+            self._send_seq += 1
+        header = struct.pack(
+            ">BBHH4sQ",
+            kind, flags & 0xFF, max(0, min(65535, int(width))),
+            max(0, min(65535, int(height))), self.call_tag, seq,
+        )
+        ct = self._aead.encrypt(self._nonce(self._dir, seq), payload, header)
+        body = header + ct
+        return struct.pack(">I", len(body)) + body
+
+    def open_frame(self, body: bytes):
+        """-> (kind, flags, width, height, seq, payload). Raise CallPacketError jika tidak sah."""
+        if len(body) < SCREEN_HEADER_LEN + TAG_LEN:
+            raise MalformedPacket("screen frame is too short")
+        header = body[:SCREEN_HEADER_LEN]
+        kind, flags, width, height, tag, seq = struct.unpack(">BBHH4sQ", header)
+        if tag != self.call_tag:
+            raise ForeignCall("screen call tag does not match")
+        if kind not in (SCREEN_KIND_H264, SCREEN_KIND_JPEG, SCREEN_KIND_AUDIO):
+            raise MalformedPacket("unknown screen frame kind")
+        with self._lock:
+            if seq != self._recv_seq:
+                raise ReplayedPacket("out-of-order or replayed screen frame")
+            try:
+                payload = self._aead.decrypt(self._nonce(self._dir, seq), body[SCREEN_HEADER_LEN:], header)
+            except InvalidTag as e:
+                raise AuthFailed("screen authentication failed") from e
+            self._recv_seq += 1
+        return kind, flags, width, height, seq, payload
+
+
+def derive_screen_cipher(secret: bytes, call_id: str, stream_id: str, caller_id: str,
+                         callee_id: str, sender_is_caller: bool) -> ScreenCipher:
+    """Kunci ChaCha20-Poly1305 unik per sesi stream screen share (domain & stream_id terpisah)."""
+    salt = bytes.fromhex(call_id) + bytes.fromhex(stream_id)
+    ids = b"|" + caller_id.encode("utf-8") + b"|" + callee_id.encode("utf-8")
+    direction_label = b"|caller->callee" if sender_is_caller else b"|callee->caller"
+    direction_byte = 2 if sender_is_caller else 3
+    key = _hkdf(secret, salt, LABEL_CALL_SCREEN + direction_label + ids)
+    return ScreenCipher(key, direction_byte, call_tag_of(call_id))
+
+
+def new_stream_id() -> str:
+    return os.urandom(16).hex()
 
 
 def new_call_id() -> str:

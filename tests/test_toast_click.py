@@ -74,6 +74,8 @@ def toast_env(monkeypatch, tmp_path):
     monkeypatch.setattr(nh, "_live", [])
     monkeypatch.setattr(nh, "_warned", set())
     monkeypatch.setattr(nh, "_CLICK_TTL", 3600.0)          # timer tidak boleh berjalan selama tes
+    monkeypatch.setattr(nh, "TOAST_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(nh, "_last_toast_at", 0.0)
 
     class SyncThread:                                       # thread toast dijalankan langsung
         def __init__(self, target=None, args=(), daemon=None, **kw):
@@ -267,6 +269,27 @@ def test_toast_slot_is_released_even_when_the_toast_fails(toast_env, monkeypatch
     assert toast_env.shown == ["ok"]
 
 
+def test_toast_is_rate_limited_to_once_per_5_seconds(toast_env, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(nh, "TOAST_COOLDOWN_SECONDS", 5.0)
+    monkeypatch.setattr(nh, "_last_toast_at", 0.0)
+    monkeypatch.setattr(nh.time, "monotonic", lambda: clock[0])
+
+    nh.show_toast("t1", "first", target_id="p1")
+    clock[0] = 102.0
+    nh.show_toast("t2", "flood", target_id="p2")        # dalam 5 detik: dibuang
+    clock[0] = 104.9
+    nh.show_toast("t3", "still flood", target_id="p3")  # masih < 5 detik: dibuang
+    clock[0] = 105.0
+    nh.show_toast("t4", "allowed", target_id="p4")      # >= 5 detik: tampil lagi
+
+    assert [t for t, _b, _kw in toast_env.shown] == ["t1", "t4"]
+    # popup=False (mis. Quick Reply / Hide Windows Toast) tidak diblokir cooldown toast
+    clock[0] = 105.5
+    nh.show_toast("t5", "sound only", popup=False)
+    assert toast_env.played == ["system"]
+
+
 # ----------------------------------------------------------------------
 # sisi UI: klik toast membuka percakapan
 
@@ -365,9 +388,10 @@ def test_main_window_show_chat_page_switches_page_and_restores_the_window(monkey
     stub = types.SimpleNamespace(
         _show_from_tray=lambda: calls.append("restore"),
         stack=types.SimpleNamespace(setCurrentWidget=lambda w: calls.append(("page", w))),
-        chat_app="CHAT", side_menu=types.SimpleNamespace(hide=lambda: calls.append("menu")))
+        chat_app="CHAT",
+        nav_rail=types.SimpleNamespace(set_active=lambda key: calls.append(("nav", key))))
     main_window.MainWindow.show_chat_page(stub)
-    assert calls == ["restore", ("page", "CHAT"), "menu", "front"]
+    assert calls == ["restore", ("page", "CHAT"), ("nav", "lan_chat"), "front"]
 
 
 # ----------------------------------------------------------------------

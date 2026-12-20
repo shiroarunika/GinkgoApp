@@ -32,19 +32,16 @@ class ReactionMixin:
                 view.setdefault(emoji, []).append(name)
         return view
 
-    def _find_message(self, target_id, msg_id):
-        for msg in self.history.messages(target_id):
-            if msg.get("msg_id") == msg_id:
-                return msg
-        return None
-
     def _redraw_reactions(self, target_id, msg_id):
         if self.active_peer_id != target_id:
             return
         bubble = self.bubble_by_msg_id.get(msg_id)
-        msg = self._find_message(target_id, msg_id)
+        msg = self.history.find_message(target_id, msg_id)
         if bubble is not None and msg is not None:
-            bubble.set_reactions(self._reaction_view(target_id, msg))
+            try:
+                bubble.set_reactions(self._reaction_view(target_id, msg))
+            except RuntimeError:
+                self.bubble_by_msg_id.pop(msg_id, None)
 
     # ---- UI
     def _open_reaction_picker(self, msg, anchor):
@@ -57,7 +54,7 @@ class ReactionMixin:
             panel.picked.connect(lambda e: self._react(target_id, msg, e))
             panel.popup_at(anchor)
 
-        pill.expand.connect(lambda: QTimer.singleShot(0, open_panel))
+        pill.expand.connect(lambda: QTimer.singleShot(0, self, open_panel))
         pill.popup_at(anchor)
 
     def _reaction_route(self, target_id, msg):
@@ -67,10 +64,16 @@ class ReactionMixin:
         if kind == "private":
             return [target_id], "", {target_id}
         if kind == "group":
+            if target_id not in self.active_groups:
+                return [], "", set()
             to = [p for p in self._members_for(kind, target_id) if p != self.net.my_id]
             author = msg.get("force_id")
-            # Pesan orang lain: pembuatnya yang harus ACK. Pesan sendiri: cukup salah satu anggota.
-            return to, target_id, set(to) if msg.get("is_me") else {author}
+            # Pesan orang lain: pembuatnya yang harus ACK (bila masih hadir di grup); kalau tidak hadir,
+            # cukup salah satu anggota aktif agar tidak menunggu timeout 5 detik sia-sia.
+            confirmers = set(to) if (msg.get("is_me") or author not in to) else {author}
+            return to, target_id, confirmers
+        if kind == "broadcast_custom" and target_id not in self.active_broadcasts:
+            return [], "", set()
         members = set(self._members_for(kind, target_id))        # broadcast menyimpan IP
         to = [pid for pid, p in peers.items() if pid in members or p.get("ip") in members]
         return to, "", set(to)
@@ -88,7 +91,7 @@ class ReactionMixin:
         req = uuid.uuid4().hex
         self._pending_reactions()[req] = {"target": target_id, "msg_id": msg_id, "emoji": new, "old": old,
                                           "to": to, "group_id": group_id, "confirmers": confirmers}
-        QTimer.singleShot(REACTION_ACK_TIMEOUT_MS, lambda: self._reaction_timeout(req))
+        QTimer.singleShot(REACTION_ACK_TIMEOUT_MS, self, lambda r=req: self._reaction_timeout(r))
         self.net.send_reaction(to, {"group_id": group_id, "msg_id": msg_id, "emoji": new, "req": req})
         self._redraw_reactions(target_id, msg_id)
 
@@ -109,30 +112,41 @@ class ReactionMixin:
 
     # ---- paket masuk
     def _handle_reaction(self, packet):
-        sender = packet["id"]
-        if packet["ack"]:
-            item = self._pending_reactions().get(packet["ack"])
+        if not isinstance(packet, dict):
+            return
+        sender = packet.get("id")
+        if not sender:
+            return
+        ack = packet.get("ack")
+        if ack:
+            item = self._pending_reactions().get(ack)
             if item and sender in item["confirmers"]:
-                del self._pending_reactions()[packet["ack"]]
-                msg = self._find_message(item["target"], item["msg_id"])
+                del self._pending_reactions()[ack]
+                msg = self.history.find_message(item["target"], item["msg_id"])
                 if msg is not None:
                     self._set_reaction(item["target"], msg, self.net.my_id, item["emoji"])
             return
-        emoji, msg_id, group_id = packet["emoji"], packet["msg_id"], packet["group_id"]
-        if not msg_id or (emoji and not is_known_emoji(emoji)):
+        emoji = packet.get("emoji", "")
+        msg_id = packet.get("msg_id", "")
+        group_id = packet.get("group_id", "")
+        req = packet.get("req", "")
+        if not msg_id or not isinstance(emoji, str) or (emoji and not is_known_emoji(emoji)):
             return
         if group_id:
             if self._group_member(group_id, sender) is None:
                 return
-            candidates = [group_id]
-        else:   # chat privat, atau balasan atas broadcast yang kita kirim
-            candidates = [sender, "BROADCAST-ALL", *self.active_broadcasts]
-        for target_id in candidates:
-            msg = self._find_message(target_id, msg_id)
+            candidates = [(group_id, True)]
+        else:   # chat privat, atau balasan atas broadcast yang kita kirim (broadcast hanya cek cache RAM)
+            candidates = [(sender, True)] + [(bid, False) for bid in self.active_broadcasts]
+        for target_id, allow_disk in candidates:
+            if allow_disk:
+                msg = self.history.find_message(target_id, msg_id)
+            else:
+                msg = next((m for m in self.history.cached_messages(target_id) if m.get("msg_id") == msg_id), None)
             if msg is not None:
                 self._set_reaction(target_id, msg, sender, emoji)
-                if packet["req"]:
-                    self.net.send_reaction([sender], {"ack": packet["req"]})
+                if req:
+                    self.net.send_reaction([sender], {"ack": req})
                 return
 
     def _set_reaction(self, target_id, msg, peer_id, emoji):
@@ -140,6 +154,5 @@ class ReactionMixin:
         reactions.pop(peer_id, None)
         if emoji:
             reactions[peer_id] = emoji
-        msg["reactions"] = reactions
-        self._save_history(target_id)
+        self.history.update_message(target_id, msg, {"reactions": reactions})
         self._redraw_reactions(target_id, msg["msg_id"])

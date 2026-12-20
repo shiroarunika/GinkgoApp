@@ -45,6 +45,7 @@ class DeliveryTracker:
         self._config = config_fn
         self._lane_done_cb = lane_done_cb
         self._offline_until = {}
+        self._offline_lock = threading.Lock()
         self.pending_acks = {}
         self.late_failed = OrderedDict()
         self._ack_lock = threading.Lock()
@@ -65,13 +66,14 @@ class DeliveryTracker:
                 userdata.log_exception("Callback on_message_status error", e, "ERROR")
 
     def is_backed_off(self, ip: str, now: float) -> bool:
-        until = self._offline_until.get(ip)
-        if until is None:
-            return False
-        if now >= until:
-            self._offline_until.pop(ip, None)
-            return False
-        return True
+        with self._offline_lock:
+            until = self._offline_until.get(ip)
+            if until is None:
+                return False
+            if now >= until:
+                self._offline_until.pop(ip, None)
+                return False
+            return True
 
     def enqueue(self, peer_id: str, item: Outgoing) -> bool:
         first = None
@@ -81,23 +83,29 @@ class DeliveryTracker:
             if lane["active"] is None:
                 first = lane["active"] = lane["queue"].popleft()
         if first is not None and not self._submit(self.pool_for(first), self.attempt, peer_id, first):
-            with self._lane_lock:
-                self._lanes.pop(peer_id, None)
+            self.lane_done(peer_id, first)
             return False
         return True
 
     def lane_done(self, peer_id: str, item: Outgoing):
-        nxt = None
-        with self._lane_lock:
-            lane = self._lanes.get(peer_id)
-            if lane is None or lane["active"] is not item:
+        while True:
+            nxt = None
+            with self._lane_lock:
+                lane = self._lanes.get(peer_id)
+                if lane is None or lane["active"] is not item:
+                    return
+                if lane["queue"]:
+                    nxt = lane["active"] = lane["queue"].popleft()
+                else:
+                    del self._lanes[peer_id]
+                    return
+            if self._submit(self.pool_for(nxt), self.attempt, peer_id, nxt):
                 return
-            if lane["queue"]:
-                nxt = lane["active"] = lane["queue"].popleft()
+            if nxt.kind == "private":
+                self.report_status(nxt.msg_id, "failed")
             else:
-                del self._lanes[peer_id]
-        if nxt is not None:
-            self._submit(self.pool_for(nxt), self.attempt, peer_id, nxt)
+                self.group_member_result(nxt.msg_id, peer_id, "failed", "submit_failed")
+            item = nxt
 
     def settle(self, peer_id: str, item: Outgoing, status: str, reason: str = ""):
         try:
@@ -121,18 +129,23 @@ class DeliveryTracker:
         if item.kind == "multi" and item.attempt == 0 and self.is_backed_off(ip, time.monotonic()):
             self.settle(peer_id, item, "failed", "offline")
             return
-        item.attempt += 1
         key = (item.msg_id, peer_id)
+        pending = PendingAck(ip, time.monotonic(), item)
         with self._ack_lock:
-            self.pending_acks[key] = PendingAck(ip, time.monotonic(), item)
+            item.attempt += 1
+            self.pending_acks[key] = pending
         if _send_framed_tcp(ip, MESSAGE_PORT, item.payload, peer_id=peer_id):
-            self._offline_until.pop(ip, None)
+            with self._offline_lock:
+                self._offline_until.pop(ip, None)
             return
         _, _, _, backoff_secs, _ = self._config()
         if item.kind == "multi" and backoff_secs > 0:
-            self._offline_until[ip] = time.monotonic() + backoff_secs
+            with self._offline_lock:
+                self._offline_until[ip] = time.monotonic() + backoff_secs
         with self._ack_lock:
-            owned = self.pending_acks.pop(key, None) is not None
+            owned = self.pending_acks.get(key) is pending
+            if owned:
+                del self.pending_acks[key]
         if owned:
             self.settle(peer_id, item, "failed", "send_failed")
 
@@ -159,8 +172,10 @@ class DeliveryTracker:
                     return
                 del self.late_failed[key]
         if entry is not None:
+            self._ctx.note_peer_activity(peer_id)
             self.settle(peer_id, entry.item, "delivered")
         else:
+            self._ctx.note_peer_activity(peer_id)
             self.apply_late_delivery(peer_id, late[2])
 
     def apply_late_delivery(self, peer_id: str, item: Outgoing):
@@ -196,8 +211,8 @@ class DeliveryTracker:
         item = pending.item
         _, max_attempts, _, _, _ = self._config()
         if item.attempt < max_attempts:
-            self._submit(self.pool_for(item), self.attempt, peer_id, item)
-            return
+            if self._submit(self.pool_for(item), self.attempt, peer_id, item):
+                return
         with self._ack_lock:
             self.late_failed[(item.msg_id, peer_id)] = (pending.ip, now, item)
         self.settle(peer_id, item, "failed", "no_ack")
@@ -283,11 +298,11 @@ class DeliveryTracker:
             all_failed = not runnable
             if all_failed:
                 rec["agg"] = "failed"
-        self._submit(self._fanout_pool, self.report_status, msg_id, "pending")
+        self.report_status(msg_id, "pending")
         for event in events:
             self._emit_delivery(event)
         if all_failed:
-            self._submit(self._fanout_pool, self.report_status, msg_id, "failed")
+            self.report_status(msg_id, "failed")
             return
         for pid in runnable:
             item = Outgoing(msg_id, payload, "multi")
@@ -297,10 +312,11 @@ class DeliveryTracker:
     def send_one(self, peer_id: str, ip: str, payload: dict):
         ok = _send_framed_tcp(ip, MESSAGE_PORT, payload, peer_id=peer_id)
         _, _, _, backoff_secs, _ = self._config()
-        if ok:
-            self._offline_until.pop(ip, None)
-        elif backoff_secs > 0:
-            self._offline_until[ip] = time.monotonic() + backoff_secs
+        with self._offline_lock:
+            if ok:
+                self._offline_until.pop(ip, None)
+            elif backoff_secs > 0:
+                self._offline_until[ip] = time.monotonic() + backoff_secs
 
     def send_control(self, member_ids, payload: dict):
         pairs, missing = self._peers.resolve_targets(member_ids, exclude_id=self._ctx.my_id)

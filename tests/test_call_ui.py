@@ -249,13 +249,59 @@ def chat(qapp, monkeypatch):
 def test_call_button_is_a_square_that_only_shows_in_private_chats(chat):
     button = chat.btn_call
     assert (button.width(), button.height()) == (32, 32) and button.isHidden()
-    assert button.toolTip() == "Voice call" and "border-radius: 4px" in button.styleSheet()
+    assert button.toolTip() == "Voice call" and "border-radius: 8px" in button.styleSheet()
     chat._open_chat_with("PEER1")
     assert not button.isHidden()
     chat._open_chat_with("GROUP-1", is_group=True)
     assert button.isHidden() and not chat.btn_add_person.isHidden()
     chat._open_chat_with("BROADCAST-ALL", is_broadcast=True)
     assert button.isHidden()
+
+
+@pytest.mark.parametrize("action, target_id, args", [
+    ("_close_active_chat", "PEER1", ()),
+    ("_remove_peer", "PEER1", ("PEER1",)),
+    ("_leave_group", "GROUP-1", ("GROUP-1",)),
+    ("_delete_group_local", "GROUP-1", ("GROUP-1",)),
+    ("_handle_network_lost", "GROUP-1", ()),
+    ("_remove_broadcast", "BCAST-1", ("BCAST-1",)),
+])
+def test_closing_active_chat_resets_selection_and_header(chat, monkeypatch, action, target_id, args):
+    from ui.chat.mixins import sidebar
+
+    chat.active_groups["GROUP-1"] = {
+        "name": "Test group", "members": ["PEER1"], "group_type": "temporary",
+    }
+    chat.active_broadcasts["BCAST-1"] = {"name": "Test broadcast", "members": ["PEER1"]}
+    monkeypatch.setattr(sidebar, "ChoiceDialog", lambda *a, **kw: types.SimpleNamespace(exec=lambda: "peer"))
+    monkeypatch.setattr(chat, "_show_error", mock.Mock())
+    chat._open_chat_with(target_id)
+    chat._start_reply({"msg_id": "message", "sender": "Alice", "content": "Hello"})
+    chat._set_folder_mode(True)
+    chat._typing_target = target_id
+
+    getattr(chat, action)(*args)
+
+    assert chat.active_peer_id is None
+    assert chat.reply_target is None
+    assert not chat._folder_mode
+    assert chat.chat_header.isHidden()
+    assert chat.btn_call.isHidden()
+    chat.net.set_active_peer.assert_called_with(None)
+    chat.net.send_typing.assert_called_with(target_id, False)
+
+
+def test_escape_closes_emoji_panel_before_active_chat(chat, monkeypatch):
+    chat._open_chat_with("PEER1")
+    monkeypatch.setattr(chat.emoji_panel, "isVisible", lambda: True)
+    toggle = mock.Mock()
+    monkeypatch.setattr(chat.emoji_panel, "toggle", toggle)
+
+    chat._close_active_chat()
+
+    toggle.assert_called_once()
+    assert chat.active_peer_id == "PEER1"
+    assert not chat.chat_header.isHidden()
 
 
 def test_call_button_falls_back_to_an_emoji_without_phone_png(chat):

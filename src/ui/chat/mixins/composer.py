@@ -2,6 +2,7 @@
 import time
 import uuid
 
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
@@ -25,7 +26,24 @@ class ComposerMixin:
     # ------------------------------------------------------------------
     # KIRIM PESAN
 
-    def _send_current_message(self):
+    def _check_group_slow_mode(self, target_id: str) -> bool:
+        if classify_target(target_id) != "group":
+            return True
+        g_info = self.active_groups.get(target_id) or {}
+        if (g_info.get("settings") or {}).get("slow_mode"):
+            now = time.monotonic()
+            elapsed = now - self._slow_mode_last.get(target_id, 0.0)
+            if elapsed < SLOW_MODE_COOLDOWN:
+                wait_s = max(1, int(SLOW_MODE_COOLDOWN - elapsed + 0.999))
+                QMessageBox.information(
+                    self, "Slow mode",
+                    f"Slow mode is enabled. Please wait {wait_s}s before sending another message.",
+                )
+                return False
+            self._slow_mode_last[target_id] = now
+        return True
+
+    def _send_current_message(self, urgent: bool = False):
         if not self.active_peer_id:
             return
         text = self.text_input.toPlainText().strip()
@@ -40,28 +58,35 @@ class ComposerMixin:
                              "Shorten it, split it into several messages, or send it as a file.")
             return
         target_id = self.active_peer_id
-        if classify_target(target_id) == "group":
-            g_info = self.active_groups.get(target_id) or {}
-            if (g_info.get("settings") or {}).get("slow_mode"):
-                now = time.monotonic()
-                elapsed = now - self._slow_mode_last.get(target_id, 0.0)
-                if elapsed < SLOW_MODE_COOLDOWN:
-                    wait_s = max(1, int(SLOW_MODE_COOLDOWN - elapsed + 0.999))
-                    QMessageBox.information(
-                        self, "Slow mode",
-                        f"Slow mode is enabled. Please wait {wait_s}s before sending another message.",
-                    )
-                    return
-                self._slow_mode_last[target_id] = now
+        if not self._check_group_slow_mode(target_id):
+            return
         if staged:      # ada gambar di pratinjau: teks menjadi caption-nya
             self._send_staged_images(target_id, text)
             return
         reply_snapshot = self.reply_target  # simpan sebelum di-clear
-        self._deliver_text(target_id, text, reply_snapshot)
+        self._deliver_text(target_id, text, reply_snapshot, urgent=urgent)
         self.text_input.clear()
         self._cancel_reply()
 
-    def _deliver_text(self, target_id: str, text: str, reply_snapshot):
+    def _on_send_button_right_clicked(self, _pos):
+        """Show the orange urgent-send button above the send button on right-click (private text only)."""
+        if not self.active_peer_id or classify_target(self.active_peer_id) != "private":
+            return
+        if getattr(self, "_send_mode", "send") != "send" or getattr(self, "_voice_recording", False):
+            return
+        if self._staged_images.get(self.active_peer_id):
+            return
+        if not self.text_input.toPlainText().strip():
+            return
+        from ..quick_reply import UrgentSendPopup
+        popup = getattr(self, "_urgent_send_popup", None)
+        if popup is None:
+            popup = UrgentSendPopup(self)
+            popup.urgent_send_clicked.connect(lambda: self._send_current_message(urgent=True))
+            self._urgent_send_popup = popup
+        popup.show_above(self.btn_send)
+
+    def _deliver_text(self, target_id: str, text: str, reply_snapshot, urgent: bool = False):
         """Kirim satu pesan teks ke target (pribadi / grup / broadcast) dan tampilkan bubble-nya."""
         kind = classify_target(target_id)
         reply_wire = self._reply_to_wire(reply_snapshot)
@@ -80,7 +105,7 @@ class ComposerMixin:
             if msg_id:
                 self._append_message(target_id, self.username, "text", text, is_me=True,
                                      msg_id=msg_id, reply_to=reply_snapshot)
-                self.net.send_message(target_id, text, msg_id=msg_id, reply_to=reply_wire)
+                self.net.send_message(target_id, text, msg_id=msg_id, reply_to=reply_wire, urgent=urgent)
             else:
                 self._append_message(target_id, "System", "text", "Message not delivered", is_me=False)
 
@@ -93,10 +118,20 @@ class ComposerMixin:
         self.text_input.setFocus()
 
     def _peer_ips(self) -> set:
-        """IP semua peer yang dikenal: host yang boleh dicek oleh deteksi UNC lanjutan."""
+        """IP peer LAN yang dipercaya & tidak diblokir: host yang boleh dicek oleh deteksi UNC lanjutan."""
         try:
-            with self.net.peers_lock:
-                return {str(info["ip"]) for info in self.net.peers.values() if isinstance(info, dict) and info.get("ip")}
+            peers = self.net.get_peers()
+            return {
+                str(info["ip"])
+                for info in peers.values()
+                if isinstance(info, dict)
+                and info.get("ip")
+                and not info.get("blocked")
+                and not info.get("is_vpn")
+                and not info.get("vpn")
+                and info.get("key_state") == "trusted"
+                and info.get("ip_state") != "expired"
+            }
         except Exception:      # noqa: BLE001 - daftar peer tak tersedia: hanya aturan IP privat / nama pendek
             return set()
 
@@ -110,7 +145,11 @@ class ComposerMixin:
         mode = configreader.unc_paste_mode
         if mode == "off" or not unc_paths.looks_like_drive_path(text):
             return None
-        unc = unc_paths.to_unc(text, self.net.local_ip)
+        host = unc_paths.unc_host(
+            self.net.local_ip,
+            use_device_name=configreader.get_unc_use_device_name(),
+        )
+        unc = unc_paths.to_unc(text, host)
         if not unc:
             return None
         if mode == "always":
@@ -120,6 +159,10 @@ class ComposerMixin:
             f"UNC found for this folder:\n\n{unc.strip('`')}\n\nPaste the UNC link instead?",
             [("Paste UNC", "unc", False), ("Keep original", "orig", False)],
         ).exec()
+        box = getattr(self, "text_input", None)
+        if box is not None and hasattr(box, "setFocus"):
+            box.setFocus(Qt.FocusReason.OtherFocusReason)
+            QTimer.singleShot(0, box, box.setFocus)
         return unc if choice == "unc" else None
 
     def _insert_emoji(self, emoji: str):

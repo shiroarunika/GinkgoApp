@@ -253,6 +253,8 @@ def toast_sound(monkeypatch):
     monkeypatch.setattr(nh, "_sound_plan", lambda sound: plan["value"] if sound else None)
     monkeypatch.setattr(nh, "_sound_backend", custom.append)
     monkeypatch.setattr(nh, "_warned", set())
+    monkeypatch.setattr(nh, "TOAST_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(nh, "_last_toast_at", 0.0)
 
     class Sync:
         def __init__(self, target=None, args=(), daemon=None, **kw):
@@ -420,7 +422,7 @@ def test_preload_loads_once_and_none_clears_it(qapp, tmp_path):
     player = NotificationSoundPlayer()
     wav = make_wav(tmp_path / "p.wav", 1)
     player.preload(wav)
-    assert player._loaded == wav and player._player.source().toLocalFile() == wav
+    assert player._loaded == wav and os.path.normpath(player._player.source().toLocalFile()) == os.path.normpath(wav)
     player.preload(None)
     assert player._loaded == "" and player._player.source().isEmpty()
 
@@ -450,10 +452,17 @@ def settings(qapp, sound_env, monkeypatch):
     played = []
     monkeypatch.setattr(nh, "_play_system_sound", lambda: played.append("windows"))
     page = settings_mod.SettingUI()
+    page._select_category(2)  # tab Notification dibangun lazy saat dipilih
     monkeypatch.setattr(page._sound_player, "preview", lambda path: played.append(path))
     page.show()
     qapp.processEvents()
-    return types.SimpleNamespace(page=page, mod=settings_mod, msgs=shown, played=played, env=sound_env)
+    try:
+        yield types.SimpleNamespace(page=page, mod=settings_mod, msgs=shown, played=played, env=sound_env)
+    finally:
+        sound_player.stop_all()
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
 
 
 def _pick_file(monkeypatch, settings, path):
@@ -461,11 +470,9 @@ def _pick_file(monkeypatch, settings, path):
     monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (path, "")))
 
 
-def test_switch_is_the_first_one_at_the_top_and_defaults_to_on(settings):
+def test_notif_sound_switch_defaults_to_on_and_persists_toggle(settings):
     page = settings.page
     assert page.sw_notif_sound.isChecked() is True
-    top = lambda w: w.mapTo(page, w.rect().topLeft()).y()            # noqa: E731 - posisi relatif terhadap halaman
-    assert top(page.sw_notif_sound) < top(page.sw_close_tray) < top(page.sw_autostart)    # paling atas
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     QTest.mouseClick(page.sw_notif_sound, Qt.MouseButton.LeftButton)       # klik pengguna (setChecked tidak memancarkan sinyal)
@@ -483,10 +490,9 @@ def test_switch_shows_the_saved_state_when_the_page_opens(settings, qapp):
     assert settings.page.sw_notif_sound.isChecked() is False
 
 
-def test_dropdown_sits_below_the_ask_me_checkbox_with_the_import_button_to_its_right(settings):
+def test_sound_dropdown_aligns_with_import_button_on_notification_tab(settings):
     page = settings.page
-    combo, button, ask = page.combo_sound, page.btn_import_sound, page.chk_group_ask
-    assert combo.mapTo(page, combo.rect().topLeft()).y() > ask.mapTo(page, ask.rect().bottomLeft()).y() - 1
+    combo, button = page.combo_sound, page.btn_import_sound
     assert button.x() > combo.x() + combo.width() - 1
     assert abs(button.y() + button.height() / 2 - (combo.y() + combo.height() / 2)) <= 2   # sebaris
     assert [combo.itemText(i) for i in range(combo.count())] == ["Windows default"]
@@ -553,7 +559,7 @@ def test_delete_cross_removes_the_sound_and_falls_back_to_windows(settings):
     name = notif_sound.import_sound(make_wav(settings.env.tmp / "gone.wav", 1))
     configreader.set_notification_sound_choice(name)
     page._refresh_sound_combo()
-    page._on_sound_delete(name)
+    page._on_sound_delete("message", name)
     assert notif_sound.list_sounds() == [] and configreader.get_notification_sound_choice() == "windows"
     assert [page.combo_sound.itemText(i) for i in range(page.combo_sound.count())] == ["Windows default"]
     assert page.combo_sound.currentText() == "Windows default"
@@ -611,4 +617,5 @@ def test_without_a_player_import_is_disabled_but_windows_default_still_works(qap
     from ui.pages import settings as settings_mod
     monkeypatch.setattr(sound_player, "ensure_player", lambda: None)
     page = settings_mod.SettingUI()
+    page._select_category(2)
     assert page.btn_import_sound.isEnabled() is False and page.combo_sound.count() == 1

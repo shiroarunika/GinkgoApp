@@ -7,13 +7,16 @@ rem  Build Ginkgo App (Nuitka, mode standalone / folder)
 rem    Nuitka_build.bat            -> build biasa (tanpa jendela konsol)
 rem    Nuitka_build.bat console    -> build dengan konsol (untuk melihat error saat uji)
 rem    Nuitka_build.bat clean      -> hapus .venv, build_nuitka, dist_nuitka lalu build ulang
+rem    (bisa digabung: Nuitka_build.bat clean console)
 rem ============================================================
 
-set APP_NAME=GinkgoApp
-set CONSOLE_MODE=--windows-console-mode=disable
-set FRESH=0
-if /i "%~1"=="console" set CONSOLE_MODE=--windows-console-mode=force
-if /i "%~1"=="clean"   set FRESH=1
+set "APP_NAME=GinkgoApp"
+set "CONSOLE_MODE=--windows-console-mode=disable"
+set "FRESH=0"
+for %%A in (%*) do (
+    if /i "%%~A"=="console" set "CONSOLE_MODE=--windows-console-mode=force"
+    if /i "%%~A"=="clean"   set "FRESH=1"
+)
 
 echo.
 echo [1/5] Memeriksa file yang dibutuhkan...
@@ -23,7 +26,7 @@ if not exist config\config.conf   ( echo [ERROR] config\config.conf tidak ada.  
 if not exist assets\icons\icon.ico ( echo [ERROR] assets\icons\icon.ico tidak ada. & goto :fail )
 
 rem Ikon opsional: kalau tidak ada, aplikasi memakai cadangan (emoji / teks) -> hanya peringatan.
-for %%F in (exit_setting grub_profile theme settings chat send refresh) do (
+for %%F in (exit_setting grub_profile theme settings chat send refresh phone close_phone screen disable_screen) do (
     if not exist "assets\icons\%%F.png" echo [INFO] assets\icons\%%F.png tidak ada ^(dipakai ikon cadangan^).
 )
 
@@ -33,40 +36,83 @@ if not exist assets\fonts (
 
 if "%FRESH%"=="1" (
     echo [INFO] Mode clean: menghapus .venv, build_nuitka, dist_nuitka...
-    if exist .venv rmdir /s /q .venv
-    if exist build_nuitka rmdir /s /q build_nuitka
-    if exist dist_nuitka  rmdir /s /q dist_nuitka
+    if exist .venv        ( echo [INFO]   menghapus .venv...        & rmdir /s /q .venv )
+    if exist build_nuitka ( echo [INFO]   menghapus build_nuitka... & rmdir /s /q build_nuitka )
+    if exist dist_nuitka  ( echo [INFO]   menghapus dist_nuitka...  & rmdir /s /q dist_nuitka )
+    if exist .venv (
+        echo [ERROR] Gagal menghapus .venv sepenuhnya. Pastikan tidak ada GinkgoApp/python.exe yang masih berjalan.
+        goto :fail
+    )
 )
 
 echo.
 echo [2/5] Menyiapkan virtual environment...
-if not exist .venv\Scripts\python.exe (
-    where py >nul 2>nul
-    if not errorlevel 1 (
-        py -3 -m venv .venv || goto :fail
-    ) else (
-        python -m venv .venv || goto :fail
+set "VENV_PY=%CD%\.venv\Scripts\python.exe"
+if exist "%VENV_PY%" (
+    echo [INFO] Menggunakan .venv yang sudah ada: "%VENV_PY%"
+    "%VENV_PY%" --version || (
+        echo [PERINGATAN] .venv rusak/tidak bisa dijalankan, membuat ulang .venv...
+        rmdir /s /q .venv
     )
 )
-call .venv\Scripts\activate.bat || goto :fail
+
+if not exist "%VENV_PY%" (
+    call :find_base_python
+    if not defined BASE_PY (
+        echo [ERROR] Python 3 tidak ditemukan ^(atau hanya alias Microsoft Store^).
+        echo [ERROR] Install Python 3.10+ dari python.org atau pastikan ada di PATH.
+        goto :fail
+    )
+    echo [INFO] Menggunakan base Python: "%BASE_PY%"
+    "%BASE_PY%" --version
+    echo [INFO] Membuat .venv baru ^(proses venv + ensurepip biasanya 10-60 detik, mohon tunggu^)...
+    "%BASE_PY%" -m venv .venv || (
+        echo [ERROR] Gagal membuat virtual environment di .venv.
+        goto :fail
+    )
+    if not exist "%VENV_PY%" (
+        echo [ERROR] .venv selesai tanpa menghasilkan "%VENV_PY%".
+        goto :fail
+    )
+    echo [INFO] Virtual environment berhasil dibuat.
+)
+
+rem Tambahkan .venv\Scripts ke awal PATH (tanpa activate.bat yang rentan error di path ber-# / spasi).
+set "VIRTUAL_ENV=%CD%\.venv"
+set "PATH=%CD%\.venv\Scripts;%PATH%"
+echo [INFO] Python aktif:
+"%VENV_PY%" -c "import sys; print('       ', sys.executable, '-', sys.version.split()[0])" || goto :fail
 
 echo.
-echo [3/5] Memasang dependensi & Nuitka...
-python -m pip install --upgrade pip >nul
-python -m pip install -r requirements.txt || goto :fail
-python -m pip install nuitka zstandard ordered-set || goto :fail
+echo [3/5] Memasang dependensi ^& Nuitka...
+echo [3a] Memeriksa pip...
+"%VENV_PY%" -m pip install --disable-pip-version-check --upgrade pip || goto :fail
+echo [3b] Memasang paket dari requirements.txt...
+"%VENV_PY%" -m pip install --disable-pip-version-check -r requirements.txt || goto :fail
+echo [3c] Memasang nuitka, zstandard, ordered-set...
+"%VENV_PY%" -m pip install --disable-pip-version-check nuitka zstandard ordered-set || goto :fail
 
 echo.
 echo [4/5] Mengompilasi %APP_NAME% dengan Nuitka...
-echo [INFO] Proses compile C pertama kali memakan waktu 5-15 menit. Harap tunggu...
+echo [4a] Mengompilasi ekstensi C audio panggilan ^(_call_audio_native^)...
+"%VENV_PY%" scripts\build_call_audio.py --bootstrap || goto :fail
+echo [4b] Mengompilasi ekstensi C++ screen sharing ^(_screen_share_native^)...
+"%VENV_PY%" scripts\build_screen_share.py --bootstrap || goto :fail
+echo [4c] Membersihkan output dist_nuitka\main.dist sebelumnya...
 if exist dist_nuitka\main.dist rmdir /s /q dist_nuitka\main.dist
 
 rem --standalone         : setara dengan --onedir di PyInstaller (menghasilkan folder .dist)
+rem --jobs               : pakai seluruh logical CPU core untuk compile C paralel
+rem --lto=no             : matikan LTO agar tahap linking tidak bottleneck di 1-2 core
 rem --enable-plugin=pyside6 : plugin resmi Nuitka untuk membungkus DLL & style Qt6 secara utuh
-rem --assume-yes-for-downloads : otomatis mengunduh MinGW64 C compiler jika belum terpasang
-set PYTHONPATH=%CD%\src
-python -m nuitka ^
+rem --assume-yes-for-downloads : otomatis mengunduh MinGW64 C compiler & ccache jika belum terpasang
+set "PYTHONPATH=%CD%\src"
+echo [4d] Menjalankan Nuitka dengan %NUMBER_OF_PROCESSORS% CPU thread ^(LTO OFF^)...
+echo [INFO] Fase awal ^(analisis Python -^> C^) memang 1 core; fase compile C berikutnya pakai semua core.
+"%VENV_PY%" -m nuitka ^
     --standalone ^
+    --jobs=%NUMBER_OF_PROCESSORS% ^
+    --lto=no ^
     --assume-yes-for-downloads ^
     %CONSOLE_MODE% ^
     --enable-plugin=pyside6 ^
@@ -82,6 +128,8 @@ python -m nuitka ^
     --include-package=appearance ^
     --include-package=networking ^
     --include-package=ui ^
+    --include-module=ui.chat._call_audio_native ^
+    --include-module=ui.chat._screen_share_native ^
     --include-package=utils ^
     --include-package=win11toast ^
     --include-package=cryptography ^
@@ -93,7 +141,7 @@ python -m nuitka ^
 
 echo.
 echo [5/5] Memeriksa hasil build Nuitka...
-set OUT_DIR=dist_nuitka\main.dist
+set "OUT_DIR=dist_nuitka\main.dist"
 if not exist "%OUT_DIR%\%APP_NAME%.exe" ( echo [ERROR] %APP_NAME%.exe tidak terbentuk di %OUT_DIR%. & goto :fail )
 if not exist "%OUT_DIR%\config\config.conf"     echo [PERINGATAN] config\config.conf tidak ada di hasil build.
 if not exist "%OUT_DIR%\assets\icons\icon.ico"  echo [PERINGATAN] folder assets tidak ikut terbawa.
@@ -106,6 +154,39 @@ echo  Kirim/pindahkan SELURUH folder %OUT_DIR% ke PC lain.
 echo  Data pengguna tetap aman tersimpan di AppData\GinkgoApp.
 echo ============================================================
 pause
+exit /b 0
+
+:find_base_python
+set "BASE_PY="
+rem 1. Coba py launcher dulu
+where py >nul 2>nul
+if not errorlevel 1 (
+    for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
+        if not defined BASE_PY if exist "%%~P" (
+            "%%~P" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+            if not errorlevel 1 set "BASE_PY=%%~P"
+        )
+    )
+)
+if defined BASE_PY exit /b 0
+
+rem 2. Cari python.exe di PATH sambil mengabaikan alias Microsoft Store (WindowsApps)
+for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
+    echo "%%~P" | findstr /i "WindowsApps" >nul
+    if errorlevel 1 (
+        if not defined BASE_PY if exist "%%~P" (
+            "%%~P" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+            if not errorlevel 1 set "BASE_PY=%%~P"
+        )
+    )
+)
+if defined BASE_PY exit /b 0
+
+rem 3. Fallback ke lokasi instalasi standar python.org per-user / system
+for %%V in (Python310 Python311 Python312 Python313) do (
+    if not defined BASE_PY if exist "%LOCALAPPDATA%\Programs\Python\%%V\python.exe" set "BASE_PY=%LOCALAPPDATA%\Programs\Python\%%V\python.exe"
+    if not defined BASE_PY if exist "C:\%%V\python.exe" set "BASE_PY=C:\%%V\python.exe"
+)
 exit /b 0
 
 :fail

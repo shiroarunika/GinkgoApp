@@ -1,10 +1,11 @@
 """Widget kecil yang dipakai LanChatUI."""
+import functools
 import time
 from collections import OrderedDict
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QKeyEvent, QPainter, QPixmap, QTextDocument
-from PySide6.QtWidgets import (QAbstractScrollArea, QFrame, QGridLayout, QHBoxLayout, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QAbstractScrollArea, QFrame, QHBoxLayout, QPushButton, QSizePolicy,
                                QTextEdit, QVBoxLayout, QWidget)
 
 from appearance import scrollbar_stylesheet, theme
@@ -93,6 +94,7 @@ class MultilineInput(QTextEdit):
                 replacement = None
             if replacement:
                 self.insertPlainText(replacement)
+                self.setFocus()
                 return
         if not source.hasText() and source.hasHtml():
             # Sumber langka yang hanya menaruh HTML di clipboard: jadikan teks biasa, bukan paste kosong.
@@ -430,6 +432,10 @@ class _TonePopup(QFrame):
         """Tampil di atas kursor (di bawahnya kalau tidak muat), tetap di dalam layar."""
         self.adjustSize()
         screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.move(global_pos)
+            self.show()
+            return
         avail = screen.availableGeometry()
         w, h = self.width(), self.height()
         x = min(max(avail.left(), global_pos.x() - w // 2), avail.right() - w + 1)
@@ -452,12 +458,11 @@ class EmojiPanel(QWidget):
     MAX_ROWS = 4
     BAR_HEIGHT = 34
 
-    def __init__(self, emojis=None, columns: int = 8, parent=None):
-        # `emojis` dan `columns` dipertahankan agar pemanggil lama tetap jalan; kolom mengikuti lebar.
+    def __init__(self, parent=None):
         super().__init__(parent)
         self._groups, self._tones = _load_emoji_groups()
         cats = [c for c in _CATEGORIES if c[0] in self._groups]
-        self._cat = cats[0][0]
+        self._cat = cats[0][0] if cats else ""
         self._tone = 0
         self._open = False
 
@@ -535,9 +540,6 @@ class EmojiPanel(QWidget):
         self._tone = n
         self._grid.set_tone(n)
 
-    def is_open(self) -> bool:
-        return self._open
-
     def toggle(self):
         self.set_open(not self._open)
 
@@ -557,6 +559,7 @@ class EmojiPanel(QWidget):
             self.hide()
 
 
+@functools.lru_cache(maxsize=1)
 def _load_emoji_groups():
     """-> ({kategori: [emoji dasar berurutan]}, {emoji_dasar: {1..5: varian_warna_kulit}})."""
     import re
@@ -587,10 +590,3 @@ def _load_emoji_groups():
         if b is not None and len(mods) == 1:
             tones.setdefault(b, {})[mods.pop()] = text
     return groups, tones
-
-
-def _load_emoji_data():
-    """-> (daftar emoji dasar berurutan, {emoji_dasar: {1..5: varian_warna_kulit}}). Dipertahankan
-    untuk pemanggil lama; panel memakai _load_emoji_groups."""
-    groups, tones = _load_emoji_groups()
-    return [e for items in groups.values() for e in items], tones

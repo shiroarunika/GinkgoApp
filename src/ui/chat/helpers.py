@@ -8,6 +8,7 @@ import re
 from html import escape as _html_escape
 
 from data import userdata as userdata
+from networking.sanitize import IMAGE_EXTENSIONS
 from utils import icons as icons
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap, QPainter, QPainterPath
@@ -18,10 +19,15 @@ from PySide6.QtWidgets import QLabel, QMessageBox
 # (akan jadi impor melingkar).
 AVATAR_SIZE = 36
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
-# File yang bisa dijalankan sebagai program: minta konfirmasi dulu sebelum dibuka.
-RISKY_EXTENSIONS = (".exe", ".bat", ".cmd", ".com", ".scr", ".msi", ".ps1", ".vbs", ".vbe",
-                    ".js", ".jse", ".wsf", ".jar", ".lnk", ".hta", ".reg", ".dll")
+# File yang bisa dijalankan sebagai program / skrip / pemicu SMB: minta konfirmasi dulu sebelum dibuka.
+RISKY_EXTENSIONS = (
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".msi", ".msp", ".mst", ".msix", ".appx",
+    ".application", ".appref-ms", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".wsc", ".sct", ".jar", ".lnk", ".url", ".scf", ".pif", ".cpl", ".msc",
+    ".hta", ".reg", ".dll", ".inf", ".chm", ".diagcab", ".search-ms", ".library-ms",
+    ".settingcontent-ms", ".iso", ".img", ".vhd", ".vhdx", ".docm", ".xlsm", ".pptm",
+    ".xll", ".slk", ".iqy", ".py", ".pyw", ".html", ".htm", ".mht", ".mhtml", ".svg",
+)
 
 
 def plain_label(text: str = "") -> QLabel:
@@ -124,6 +130,12 @@ def linkify_text(text: str, link_color: str) -> str:
     for part in parts:
         if _LINK_PATTERN.fullmatch(part or ""):
             path = part.strip("` ")            # buang pembungkus backtick dan spasi di tepi
+            if path.startswith("\\\\"):
+                host = path[2:].split("\\", 1)[0]
+                from utils import unc_detect
+                if not unc_detect.host_allowed(host):
+                    html_parts.append(escape(_break_long_words(part)))
+                    continue
             escaped = escape(path)
             # Ikon link di kanan teks link (di dalam <a>, jadi ikut bisa diklik).
             icon_html = icons.html_img("link", 12, tint=link_color)
@@ -164,8 +176,9 @@ def is_image_file(path) -> bool:
 def is_voice_path(path) -> bool:
     """True untuk file WAV di folder pesan suara aplikasi (rekaman kita atau yang kita terima)."""
     try:
-        p = os.path.abspath(path)
-        return p.lower().endswith(".wav") and os.path.dirname(p) == os.path.abspath(userdata.VOICE_DIR)
+        p = os.path.normcase(os.path.abspath(path))
+        voice_dir = os.path.normcase(os.path.abspath(userdata.VOICE_DIR))
+        return p.endswith(".wav") and os.path.dirname(p) == voice_dir
     except (TypeError, ValueError):
         return False
 

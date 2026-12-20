@@ -27,9 +27,8 @@ def _command() -> str:
         return f'"{sys.executable}"'
     script = os.path.abspath(sys.argv[0])
     if "__compiled__" in globals():                      # Nuitka: sys.frozen TIDAK di-set
-        # argv[0] bisa berupa nama tanpa folder (dijalankan dari cmd), sys.executable bisa berbeda antar
-        # versi Nuitka: pakai yang pertama berupa .exe yang benar-benar ada.
-        for candidate in (script, sys.executable):
+        # Utamakan sys.executable (dari GetModuleFileNameW) dibanding sys.argv[0] agar tidak dapat di-spoof.
+        for candidate in (sys.executable, script):
             if candidate and candidate.lower().endswith(".exe") and os.path.isfile(candidate):
                 return f'"{os.path.abspath(candidate)}"'
         return f'"{script}"'

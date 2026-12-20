@@ -113,7 +113,8 @@ def test_ack_saying_not_in_group_reports_absence_without_members(grp):
     grp._on_ack({"id": "ALICE", "group_id": "GROUP-1", "nonce": "n", "in_group": False,
                  "members_ids": ["EVIL"]}, ("x", 1))
     assert grp.events["presence"] == [{"group_id": "GROUP-1", "id": "ALICE", "present": False}]
-    assert grp.events["members"] == []
+    assert grp.events["members"] == [{"group_id": "GROUP-1", "id": "ALICE",
+                                      "members_ids": [], "explicit": False, "not_in_group": True}]
 
 
 # ---------------------------------------------------------------- group_update

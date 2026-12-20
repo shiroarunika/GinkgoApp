@@ -55,6 +55,7 @@ class PeerPresenceManager:
         self._auto_removed = {}
         self._invited_pending = {}
         self.lan_provider = None
+        self.all_lan_provider = None
 
     def lan_info(self):
         """Ambil (local_ip, netmask) saat ini dari lan_provider."""
@@ -68,14 +69,26 @@ class PeerPresenceManager:
             userdata.log_ignored("lan_provider", e)
             return "", ""
 
+    def _is_on_lan(self, ip, local_ip: str, netmask: str) -> bool:
+        if is_lan_ip(ip, local_ip, netmask):
+            return True
+        provider = self.all_lan_provider
+        if provider is not None and ip:
+            try:
+                return bool(provider(ip))
+            except Exception:
+                return False
+        return False
+
     def observe_ip_locked(self, info: dict) -> bool:
         """Perbarui klasifikasi VPN peer. Pemanggil memegang lock."""
         local_ip, netmask = self.lan_info()
         ip, invite_ip = info.get("ip"), info.get("invite_ip")
-        if invite_ip and ip and ip != invite_ip and is_lan_ip(ip, local_ip, netmask):
+        if self._is_on_lan(ip, local_ip, netmask):
             info.pop("invite_ip", None)
-            invite_ip = None
-        vpn = bool(invite_ip) or is_vpn_ip(ip, local_ip, netmask)
+            vpn = False
+        else:
+            vpn = bool(invite_ip) or is_vpn_ip(ip, local_ip, netmask)
         changed = bool(info.get("vpn")) != vpn
         info["vpn"] = vpn
         return changed
@@ -101,7 +114,9 @@ class PeerPresenceManager:
             out = {}
             for pid, info in self._peers.items():
                 item = dict(info)
-                if info.get("status") == STATUS_ONLINE:
+                if self._is_on_lan(info.get("ip"), local_ip, netmask):
+                    item["is_vpn"] = False
+                elif info.get("status") == STATUS_ONLINE:
                     item["is_vpn"] = bool(info.get("invite_ip")) or is_vpn_ip(info.get("ip"), local_ip, netmask)
                 else:
                     item["is_vpn"] = bool(info.get("vpn"))
@@ -192,7 +207,8 @@ class PeerPresenceManager:
                 return {}, False, False, False
             if existing is not None and (existing.get("blocked") or existing.get("ip_state") == IP_EXPIRED):
                 return dict(existing), False, False, False
-            return self.mark_seen_locked(peer_id, username, ip, pp_ver)
+            info, is_new, was_offline, changed = self.mark_seen_locked(peer_id, username, ip, pp_ver)
+            return dict(info), is_new, was_offline, changed
 
     def allow_new_peer_locked(self, ip: str, max_peers: int = MAX_PEERS,
                               new_global: int = NEW_PEERS_GLOBAL,
@@ -222,10 +238,13 @@ class PeerPresenceManager:
             info = self._peers.get(peer_id)
             if info is None or info.get("blocked"):
                 return False
-            if info.get("ip") == ip and info.get("ip_state") != IP_EXPIRED:
+            had_pending = "_pending_ip" in info
+            if info.get("ip") == ip and info.get("ip_state") != IP_EXPIRED and not had_pending:
                 return False
             info["ip"] = ip
             info["ip_state"] = IP_VERIFIED
+            info.pop("_pending_ip", None)
+            info.pop("_pending_ip_notified", None)
             self.observe_ip_locked(info)
             self.expire_ip_holders_locked(peer_id, ip)
         return True

@@ -5,11 +5,14 @@ from datetime import datetime
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from config import reader as configreader
 from utils import notif_helper as notif_helper
+from utils import unc_paths
 from appearance import theme
 from networking.shared import require_signed_discovery
 
 from ..helpers import RISKY_EXTENSIONS, classify_target, safe_message_box
+from ..security_dialog import SecurityDialog
 from ..bubble import ChatBubble, MIN_BUBBLE_WIDTH
 from ..datechip import DateChip, day_label, day_of
 from ..constants import BUBBLE_MAX_WIDTH_RATIO, GROUP_GAP_SECONDS, MULTI_TARGET_KINDS
@@ -27,20 +30,71 @@ class ChatViewMixin:
     # ------------------------------------------------------------------
     # BUKA CHAT & HEADER
 
+    def _save_chat_draft(self, target_id: str | None):
+        if not target_id or not hasattr(self, "text_input"):
+            return
+        drafts = self.__dict__.setdefault("_chat_drafts", {})
+        text = self.text_input.toPlainText()
+        if text:
+            drafts[target_id] = text
+        else:
+            drafts.pop(target_id, None)
+
+    def _restore_chat_draft(self, target_id: str | None):
+        if not hasattr(self, "text_input"):
+            return
+        drafts = self.__dict__.setdefault("_chat_drafts", {})
+        text = drafts.get(target_id, "") if target_id else ""
+        if self.text_input.toPlainText() != text:
+            self.text_input.blockSignals(True)
+            try:
+                self.text_input.setPlainText(text)
+                if text:
+                    cursor = self.text_input.textCursor()
+                    cursor.movePosition(cursor.MoveOperation.End)
+                    self.text_input.setTextCursor(cursor)
+            finally:
+                self.text_input.blockSignals(False)
+            if hasattr(self.text_input, "_fit_height"):
+                self.text_input._fit_height()
+            self._update_send_button()  # textChanged diblokir saat memulihkan draft.
+
     def _open_chat_with(self, target_id: str, is_group: bool = False, is_broadcast: bool = False):
+        prev_id = getattr(self, "active_peer_id", None)
+        switching = prev_id != target_id
+        if switching and getattr(self, "_voice_recording", False) and hasattr(self, "_cancel_voice"):
+            self._cancel_voice()
+        if switching:
+            self._save_chat_draft(prev_id)
         self._typing_stop()          # beri tahu chat sebelumnya bahwa kita berhenti mengetik
         self._set_folder_mode(False)  # tombol folder kembali jadi tombol emoji
+        from .. import quick_reply
+        quick_reply.close_quick_reply(target_id)
         self.active_peer_id = target_id
+        if switching:
+            self._restore_chat_draft(target_id)
         self._sync_polls(target_id)
         self._sync_active_sidebar_row()
         self.chat_header.show()
         kind = classify_target(target_id)
         # Hanya chat privat yang dicek presence-nya (grup/broadcast: None).
         self.net.set_active_peer(target_id if kind == "private" else None)
+        if hasattr(self.net, "set_active_group"):
+            self.net.set_active_group(target_id if kind == "group" else None)
+        checking_timer = getattr(self, "_checking_timer", None)
+        if checking_timer is not None:
+            if kind == "private":
+                if not checking_timer.isActive():
+                    checking_timer.start()
+            elif checking_timer.isActive():
+                checking_timer.stop()
 
         header_text = target_id
         status_text = ""
         header_vpn = False
+        # Reset avatar & warna status sebelum diisi chat baru agar tidak terbawa dari chat sebelumnya.
+        self.chat_header_avatar.clear()
+        self.chat_header_status.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
         if kind == "group":
             info = self.active_groups.get(target_id)
             if info:
@@ -64,7 +118,7 @@ class ChatViewMixin:
                 header_vpn = bool(peer_info.get("is_vpn"))
                 status_text, status_color = self._private_status(target_id, peer_info)
                 self.chat_header_status.setStyleSheet(f"color: {status_color}; background: transparent;")
-                self.chat_header_avatar.setPixmap(self.profile.get_pixmap(target_id))
+            self.chat_header_avatar.setPixmap(self.profile.get_pixmap(target_id))
 
         # Nama grup/peer berasal dari jaringan: jangan sampai dirender sebagai HTML.
         self.chat_header_name.setTextFormat(Qt.TextFormat.PlainText)
@@ -81,6 +135,7 @@ class ChatViewMixin:
             self.btn_add_person.setVisible(False)
         self.btn_call.setVisible(kind == "private")
         self._refresh_call_button()
+        self._refresh_verify_button()
         self.chat_header_profile.set_clickable(kind in ("group", "private"))
 
         if target_id in self.unread_peers:
@@ -95,7 +150,7 @@ class ChatViewMixin:
         self._refresh_attachment_strip()      # gambar yang menunggu di chat ini (draf per chat)
         if kind == "private" and self._is_rejected_unverified(target_id):
             # Sesudah klik selesai diproses: baris daftar yang diklik boleh dibangun ulang selagi dialog terbuka.
-            QTimer.singleShot(0, lambda pid=target_id: self._warn_unverified_peer(pid))
+            QTimer.singleShot(0, self, lambda pid=target_id: self._warn_unverified_peer(pid))
 
     # ------------------------------------------------------------------
     # PEER TANPA TANDA TANGAN
@@ -112,25 +167,17 @@ class ChatViewMixin:
         if self.active_peer_id != peer_id or not self._is_rejected_unverified(peer_id):
             return
         name = self._peer_name(peer_id)
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Security Warning")
-        box.setTextFormat(Qt.TextFormat.PlainText)   # nama peer berasal dari jaringan
-        box.setText(
+        dialog = SecurityDialog(
+            self.window(), "Peer not verified",
             f"\"{name}\" has no identity key, so it is not verified.\n\n"
             "While \"Require Signed Discovery\" is on, everything from this peer is rejected. "
-            "Messages and files are only exchanged encrypted and signed, so you cannot chat with it."
-        )
-        btn_block = box.addButton("Block", QMessageBox.ButtonRole.DestructiveRole)
-        btn_later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(btn_later)
-        box.setEscapeButton(btn_later)
+            "Messages and files are only exchanged encrypted and signed, so you cannot chat with it.")
         self._unverified_dialog_busy = True
         try:
-            box.exec()
+            answer = dialog.exec()
         finally:
             self._unverified_dialog_busy = False
-        if box.clickedButton() is btn_block:
+        if answer == "block":
             self.net.block_peer(peer_id)
             self._refresh_peer_list()
             self._update_private_header_status(peer_id)
@@ -150,12 +197,25 @@ class ChatViewMixin:
         else:
             text, color = "Status unknown", self._status_color("unknown")
         # "trusted" = kunci Ed25519 peer tersimpan (TOFU). Field "verified" tidak pernah ada di registry.
-        text += " · verified" if peer_info.get("key_state") == "trusted" else " · not verified"
+        if hasattr(self.net, "get_peer_security_status"):
+            sec = self.net.get_peer_security_status(peer_id)
+            missing = []
+            if not sec.get("ed25519"):
+                missing.append("Ed25519")
+            if sec.get("fs_unverified"):
+                missing.append("EPK")
+            if not sec.get("e2e_ip_id"):
+                missing.append("E2E IPID")
+            text += (" · Unverified " + ", ".join(missing)) if missing else " · verified"
+        else:
+            text += " · verified" if peer_info.get("key_state") == "trusted" else " · Unverified Ed25519"
         return text, color
 
     def _update_private_header_status(self, peer_id: str):
         """Segarkan status Online/Offline di header SEKARANG juga kalau chat dengan
         peer ini sedang terbuka (tanpa perlu membuka ulang chat)."""
+        if self.active_peer_id == peer_id:
+            self._refresh_verify_button()
         if self.active_peer_id != peer_id or classify_target(peer_id) != "private":
             return
         peer_info = self.net.get_peers().get(peer_id)
@@ -167,11 +227,15 @@ class ChatViewMixin:
         self.chat_header_vpn.setVisible(bool(peer_info.get("is_vpn")))
         self.chat_header_status.setText(text)
         self.chat_header_status.setStyleSheet(f"color: {color}; background: transparent;")
+        if hasattr(self, "_sync_peer_dot"):
+            self._sync_peer_dot(peer_id, peer_info.get("status") or "unknown")
 
     def _poll_header_checking(self):
         """Dipanggil timer: segarkan header saat status "Checking…" mulai/selesai.
         Tidak ada callback dari presence untuk ini, jadi cukup tanya (murah: satu lock)."""
         peer_id = self.active_peer_id
+        # Keputusan bisa juga diambil dari halaman Security, tanpa callback ke sini.
+        self._refresh_verify_button()
         if not peer_id or classify_target(peer_id) != "private":
             self._header_checking = False
             return
@@ -180,20 +244,44 @@ class ChatViewMixin:
             self._header_checking = checking
             self._update_private_header_status(peer_id)
 
-    def _clear_chat_display(self):
+    def _deactivate_chat(self):
+        """Kosongkan chat aktif beserta state jaringan dan tampilan terkait."""
+        if getattr(self, "_voice_recording", False) and hasattr(self, "_cancel_voice"):
+            self._cancel_voice()
+        self._save_chat_draft(getattr(self, "active_peer_id", None))
+        self.active_peer_id = None
+        self.is_loading_older = False
+        if hasattr(self, "load_more_btn"):
+            self.load_more_btn.setEnabled(True)
+            self.load_more_btn.setText("Load older messages")
+        self._restore_chat_draft(None)
+        checking_timer = getattr(self, "_checking_timer", None)
+        if checking_timer is not None and checking_timer.isActive():
+            checking_timer.stop()
         self._typing_stop()
+        if hasattr(self, "_cancel_reply"):
+            self._cancel_reply()
+        if hasattr(self, "_set_folder_mode"):
+            self._set_folder_mode(False)
         self._sync_active_sidebar_row()
         self.net.set_active_peer(None)
+        if hasattr(self.net, "set_active_group"):
+            self.net.set_active_group(None)
         self._clear_bubbles()
         self.empty_state_label.show()
+        self.chat_header_avatar.clear()
         self.chat_header_name.setText("Select a contact to start chatting")
         self.chat_header_vpn.hide()
         self.chat_header_status.setText("")
+        self.chat_header_status.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
         self.btn_add_person.hide()
         self.btn_call.hide()
+        self._refresh_verify_button()
         self.chat_header.hide()
         self.attachment_strip.set_paths([], animate=False)
         self.text_input.setPlaceholderText("Message...")
+        if hasattr(self, "_update_send_button"):
+            self._update_send_button()
 
     def _on_profile_clicked(self):
         """Klik area profil di header (foto/nama/status)."""
@@ -213,9 +301,7 @@ class ChatViewMixin:
         if panel is not None and panel.isVisible():
             panel.toggle()          # Esc pertama menutup panel emoji dulu
             return
-        self.active_peer_id = None
-        self._cancel_reply()
-        self._clear_chat_display()
+        self._deactivate_chat()
 
     # ------------------------------------------------------------------
     # RENDER BUBBLE
@@ -225,6 +311,8 @@ class ChatViewMixin:
             item = self.chat_layout.takeAt(self.BUBBLE_START_INDEX)
             w = item.widget()
             if w:
+                if hasattr(w, "stop_media"):
+                    w.stop_media()
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
@@ -232,11 +320,7 @@ class ChatViewMixin:
         self.load_more_row.hide()
         self.status_labels.clear()
         self.bubble_by_msg_id.clear()
-
-    def _iter_with_show_name(self, msgs, target_id: str):
-        """Hasilkan (pesan, show_name) dengan aturan pengelompokan bubble yang sama."""
-        for msg, show_name, _day in self._iter_with_days(msgs, target_id):
-            yield msg, show_name
+        self.chat_images.clear()
 
     def _iter_with_days(self, msgs, target_id: str):
         """Hasilkan (pesan, show_name, label_hari).
@@ -272,7 +356,7 @@ class ChatViewMixin:
         self._clear_bubbles()
         self.empty_state_label.hide()
 
-        messages = self.chat_histories.get(target_id, {"messages": []}).get("messages", [])
+        messages = self.history.cached_messages(target_id)
         total = len(messages)
         count = self.BATCH_SIZE
         if keep_loaded:
@@ -312,12 +396,19 @@ class ChatViewMixin:
         if extra:
             msg_data.update(extra)
 
-        history_list = self.history.append(target_id, msg_data)
+        prev = self.history.append(target_id, msg_data)
+        if classify_target(target_id) == "group" and hasattr(self.net, "note_group_activity"):
+            self.net.note_group_activity(target_id)
+
+        if sender != "System" and classify_target(target_id) == "private":
+            if hasattr(self, "_bump_peer_order"):
+                self._bump_peer_order(target_id)
+            if hasattr(self, "_refresh_peer_list"):
+                self._refresh_peer_list()
 
         if self.active_peer_id == target_id:
             self.empty_state_label.hide()
             show_name = True
-            prev = history_list[-2] if len(history_list) > 1 else None
             if prev is not None:
                 same_sender = (prev.get("is_me") == is_me) and (prev.get("sender") == sender)
                 gap_too_long = (now.timestamp() - prev.get("epoch", 0)) > GROUP_GAP_SECONDS
@@ -409,36 +500,65 @@ class ChatViewMixin:
             import webbrowser
             webbrowser.open(href)
         else:
-            # UNC path (\\server\folder) atau local path (C:\folder) -
-            # os.startfile membuka File Explorer ke path itu di Windows.
-            if not href or not os.path.exists(href):
-                QMessageBox.warning(self, "File not found", "This file has been moved or deleted.")
+            if not href:
+                return
+            # UNC network path (\\server\share): when Open UNC confirmation is enabled in
+            # Security settings, ask confirmation BEFORE calling os.path.exists() or os.startfile(),
+            # because either call triggers an outbound Windows SMB connection.
+            is_unc = href.startswith(("\\\\", "//"))
+            host = href.lstrip("\\/").split("\\", 1)[0].split("/", 1)[0] if is_unc else ""
+            if is_unc and configreader.get_open_unc_confirmation():
+                answer = safe_message_box(
+                    self, QMessageBox.Icon.Question, "Open network path?",
+                    f"This link points to a Windows network share on \"{host}\":\n\n{href}\n\n"
+                    "Opening it connects to that host over SMB file sharing. "
+                    "Only continue if you trust the sender and host.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            # \\host menampilkan daftar share di Explorer meski os.path.exists() bisa False.
+            if is_unc:
+                href = unc_paths.normalize_unc_path(href)
+            is_host = bool(host) and href.strip("\\/") == host
+            if is_host:
+                href = "\\\\" + host
+            elif not os.path.exists(href):
+                safe_message_box(self, QMessageBox.Icon.Warning, "File not found",
+                                 "This file has been moved or deleted.")
                 return
             if os.path.splitext(href)[1].lower() in RISKY_EXTENSIONS:
                 answer = safe_message_box(
                     self, QMessageBox.Icon.Question, "Open file?",
-                    f"{os.path.basename(href)} is an executable file that can run as a program.\n\n"
+                    f"{os.path.basename(href)} is a potentially executable or dangerous file type.\n\n"
                     "Only open it if you know and trust the sender. Open it anyway?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
                 if answer != QMessageBox.StandardButton.Yes:
                     return
+            folder = is_host or (is_unc and os.path.isdir(href))
             try:
-                os.startfile(href)
+                if folder:
+                    unc_paths.open_unc_folder(href, new_window=configreader.get_open_unc_new_window())
+                else:
+                    os.startfile(href)
             except Exception as e:
-                safe_message_box(self, QMessageBox.Icon.Warning, "Failed to open the file", str(e))
+                title = "Failed to open network path" if folder else "Failed to open the file"
+                safe_message_box(self, QMessageBox.Icon.Warning, title, str(e))
 
     def _open_local_file(self, path: str):
         """Buka file lokal dengan program bawaan. File yang bisa dijalankan sebagai
         program (.exe, .bat, dst.) butuh konfirmasi dulu karena bisa datang dari peer."""
         if not path or not os.path.exists(path):
-            QMessageBox.warning(self, "File not found", "This file has been moved or deleted.")
+            safe_message_box(self, QMessageBox.Icon.Warning, "File not found",
+                             "This file has been moved or deleted.")
             return
         if not os.path.isdir(path) and os.path.splitext(path)[1].lower() in RISKY_EXTENSIONS:
             answer = safe_message_box(
                 self, QMessageBox.Icon.Question, "Open file?",
-                f"{os.path.basename(path)} is an executable file that can run as a program.\n\n"
+                f"{os.path.basename(path)} is a potentially executable or dangerous file type.\n\n"
                 "Only open it if you know and trust the sender. Open it anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -469,19 +589,17 @@ class ChatViewMixin:
         self.history.load(target_id)
         changed = False
         for m in self.history.messages(target_id):
-            if m.get("type") != "file" or m.get("transfer_id") in self._file_transfers:
+            if "file_state" not in m or m.get("transfer_id") in self._file_transfers:
                 continue
             state = m.get("file_state")
-            if state in ("waiting", "transferring"):
-                m["file_state"] = "failed"  # transfernya terputus (aplikasi ditutup di tengah jalan)
+            if state in ("queued", "waiting", "transferring"):
+                changes = {"file_state": "failed"}  # transfer terputus saat aplikasi ditutup
                 if m.get("status") == "pending":
-                    m["status"] = "failed"
+                    changes["status"] = "failed"
+                self.history.update_message(target_id, m, changes, persist=False)
                 changed = True
             elif state == "offered":
-                m["file_state"] = "expired"  # pengirim sudah berhenti menunggu
+                self.history.update_message(target_id, m, {"file_state": "expired"}, persist=False)
                 changed = True
         if changed:
             self.history.save(target_id)
-
-    def _save_history(self, target_id: str):
-        self.history.save(target_id)

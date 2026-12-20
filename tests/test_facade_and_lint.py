@@ -184,3 +184,36 @@ def test_cipher_stays_a_leaf_module():
     net_dir = os.path.join(SRC, "networking")
     for node in _toplevel_imports(_parse(os.path.join(net_dir, "cipher.py"))):
         assert not (isinstance(node, ast.ImportFrom) and node.level >= 1), ast.dump(node)
+
+
+def test_ui_pages_do_not_import_each_other_in_a_cycle():
+    """Halaman di src/ui/pages/ tidak boleh memiliki siklus impor top-level (helper bersama ada di settings_widgets.py)."""
+    pages_dir = os.path.join(SRC, "ui", "pages")
+    modules = {n[:-3] for n in os.listdir(pages_dir) if n.endswith(".py") and n != "__init__.py"}
+    graph = {}
+    for module in modules:
+        deps = set()
+        for node in _toplevel_imports(_parse(os.path.join(pages_dir, module + ".py"))):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if node.level == 1:
+                    if mod:
+                        deps.add(mod.split(".")[0])
+                    else:
+                        deps.update(alias.name for alias in node.names)
+                elif node.level == 0 and mod.startswith("ui.pages."):
+                    deps.add(mod.split(".")[2])
+        graph[module] = deps & modules - {module}
+
+    def find_cycle(node, path):
+        if node in path:
+            return path[path.index(node):] + [node]
+        for nxt in sorted(graph[node]):
+            cycle = find_cycle(nxt, path + [node])
+            if cycle:
+                return cycle
+        return None
+
+    for module in sorted(graph):
+        cycle = find_cycle(module, [])
+        assert cycle is None, "siklus impor ui.pages: " + " -> ".join(cycle)

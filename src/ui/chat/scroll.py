@@ -11,21 +11,135 @@ Mode settle (tuple):
     ("anchor", widget, offset_px)  -> jaga widget di offset_px dari tepi atas
     ("value", nilai_scroll)        -> kembali ke nilai scroll tertentu
 """
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QScrollBar, QStyle, QStyleOptionSlider
+
+from appearance import theme
 
 
 class ChatScrollBar(QScrollBar):
-    """QScrollBar vertikal yang mendukung perpindahan thumb ke bawah saat lazy-load
-    berjalan di tengah drag mouse, tanpa memantul kembali ke posisi 0 (paling atas)."""
+    """QScrollBar vertikal area chat:
+    - Mendukung perpindahan thumb ke bawah saat lazy-load berjalan di tengah drag mouse.
+    - Melebar halus ke arah kiri ketika kursor mendekati tepi kanan area chat atau
+      saat diarahkan/di-drag, tanpa menggeser layout bubble chat."""
 
     relative_dragged = Signal()
 
+    BAR_WIDTH = 14            # lebar tetap area klik scrollbar (tanpa reflow bubble)
+    COLLAPSED_WIDTH = 4.0     # lebar handle normal (px)
+    EXPANDED_WIDTH = 11.0     # lebar handle saat kursor dekat / hover / drag (px)
+    RIGHT_MARGIN = 2.0        # jarak tepi kanan handle dari tepi kanan widget
+    VERTICAL_MARGIN = 3.0     # margin atas/bawah handle
+    PROXIMITY_PX = 40         # jarak dari tepi kanan chat_scroll untuk mulai melebar
+    EXPAND_MS = 130
+    COLLAPSE_MS = 180
+
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Vertical, parent)
+        self.setObjectName("chatScrollBar")
+        self.setMouseTracking(True)
         self._drag_last_y = None
         self._drag_accum = 0.0
         self._custom_drag = False
+
+        self._handle_width = self.COLLAPSED_WIDTH
+        self._hovered = False
+        self._near_cursor = False
+        self._expanded = False
+        self._watched_scroll = None
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+
+    def attach_proximity(self, scroll_area):
+        """Pasang pemantau posisi kursor pada `scroll_area` agar scrollbar melebar ke kiri
+        ketika kursor mendekati tepi kanan area chat."""
+        if self._watched_scroll is scroll_area:
+            return
+        self._watched_scroll = scroll_area
+        scroll_area.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        scroll_area.installEventFilter(self)
+
+    def _on_anim_value(self, value):
+        self._handle_width = float(value)
+        self.update()
+
+    def _set_expanded(self, expanded: bool):
+        expanded = bool(expanded)
+        if expanded == self._expanded:
+            return
+        self._expanded = expanded
+        target = self.EXPANDED_WIDTH if expanded else self.COLLAPSED_WIDTH
+        self._anim.stop()
+        self._anim.setDuration(self.EXPAND_MS if expanded else self.COLLAPSE_MS)
+        self._anim.setStartValue(self._handle_width)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def _refresh_expand_state(self):
+        self._set_expanded(self._hovered or self._near_cursor or self.isSliderDown())
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._watched_scroll:
+            etype = event.type()
+            if etype == QEvent.Type.HoverMove:
+                x = event.position().x()
+                near = (watched.width() - x) <= self.PROXIMITY_PX
+                if near != self._near_cursor:
+                    self._near_cursor = near
+                    self._refresh_expand_state()
+            elif etype in (QEvent.Type.HoverLeave, QEvent.Type.Leave):
+                if self._near_cursor:
+                    self._near_cursor = False
+                    self._refresh_expand_state()
+        return super().eventFilter(watched, event)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._refresh_expand_state()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._refresh_expand_state()
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        if self.maximum() <= self.minimum():
+            return
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        slider = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarSlider, self
+        )
+        if slider.height() <= 0:
+            return
+
+        w = max(2.0, min(self._handle_width, float(self.width()) - self.RIGHT_MARGIN))
+        right_x = float(self.width()) - self.RIGHT_MARGIN
+        left_x = right_x - w
+        top_y = float(slider.top()) + self.VERTICAL_MARGIN
+        height = max(16.0, float(slider.height()) - 2.0 * self.VERTICAL_MARGIN)
+        max_bottom = float(self.height()) - self.VERTICAL_MARGIN
+        if top_y + height > max_bottom:
+            top_y = max(self.VERTICAL_MARGIN, max_bottom - height)
+
+        color_str = (
+            theme.scrollbar.handle_hover
+            if (self._hovered or self.isSliderDown())
+            else theme.scrollbar.handle
+        )
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color_str))
+        radius = w * 0.5
+        painter.drawRoundedRect(QRectF(left_x, top_y, w, height), radius, radius)
+        painter.end()
 
     def enable_relative_drag(self):
         """Dipanggil saat lazy-load menggeser `value` ke bawah selagi user masih men-drag thumb."""
@@ -39,6 +153,8 @@ class ChatScrollBar(QScrollBar):
         super().mousePressEvent(event)
         if event.button() == Qt.MouseButton.LeftButton and self.isSliderDown():
             self._drag_last_y = event.position().y()
+            self._refresh_expand_state()
+            self.update()
 
     def mouseMoveEvent(self, event):
         if self._custom_drag and self.isSliderDown():
@@ -79,6 +195,8 @@ class ChatScrollBar(QScrollBar):
         self._drag_last_y = None
         self._drag_accum = 0.0
         super().mouseReleaseEvent(event)
+        self._refresh_expand_state()
+        self.update()
 
 
 class ScrollManager:
@@ -134,8 +252,8 @@ class ScrollManager:
         self._token += 1
         token = self._token
         self._apply()
-        QTimer.singleShot(0, self._apply)
-        QTimer.singleShot(ms, lambda t=token: self._end(t))
+        QTimer.singleShot(0, self._scroll_area, self._apply)
+        QTimer.singleShot(ms, self._scroll_area, lambda t=token: self._end(t))
 
     def release(self):
         """Lepas kendali (user menggeser sendiri -> jangan lawan)."""
@@ -149,7 +267,7 @@ class ScrollManager:
         if self._settle is None or self._pending:
             return
         self._pending = True
-        QTimer.singleShot(0, self._apply)
+        QTimer.singleShot(0, self._scroll_area, self._apply)
 
     def _apply(self):
         self._pending = False

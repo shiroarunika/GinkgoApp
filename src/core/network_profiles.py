@@ -1,4 +1,5 @@
 """Windows network adapter profile & Network Discovery helper for Settings > Network."""
+import base64
 import json
 import os
 import subprocess
@@ -10,12 +11,18 @@ def supported() -> bool:
     return os.name == "nt"
 
 
+def _powershell_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
 def _run_ps(script: str, timeout: float = 8.0) -> tuple[bool, str, str]:
     if not supported():
         return False, "", "Only available on Windows."
     try:
+        enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -35,12 +42,12 @@ def _run_ps_elevated(script: str) -> tuple[bool, str]:
         return False, err or "Failed to update Windows network setting."
     try:
         import ctypes
-        encoded = script.replace('"', '\\"')
+        enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         rc = ctypes.windll.shell32.ShellExecuteW(
             None,
             "runas",
-            "powershell.exe",
-            f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "{encoded}"',
+            _powershell_exe(),
+            f"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {enc}",
             None,
             0,
         )

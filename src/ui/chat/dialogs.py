@@ -4,15 +4,22 @@ blur, sama seperti dialog ganti foto/nama di chat/crop_dialog.py), bukan jendela
     result = MemberPickerDialog(self.window(), "Buat Grup", "Nama Grup:", peers, 1).exec()
     # result = (nama, [peer_id, ...]) atau None kalau dibatalkan
 """
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+import os
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFontMetrics
+from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from appearance import styles as _styles
-from ui.components.checkbox_style import checkbox_stylesheet
-from appearance import scrollbar_stylesheet, theme
+from ui.components.checkbox_style import _check_png, checkbox_stylesheet
+from appearance import qcolor_text, qfont, scrollbar_stylesheet, theme
+from utils import icons
 
 from .crop_dialog import MAX_NAME_LEN, _OverlayDialog
+from .helpers import plain_tooltip
+from .peer_gallery import GalleryItem, PeerGalleryWidget
+from .peer_prefs import MAX_NOTE_LEN
 
 LIST_HEIGHT = 220
 
@@ -27,12 +34,14 @@ class MemberPickerDialog(_OverlayDialog):
         self._ask_name = ask_name
         self._min_members = min_members
 
-        self._name_entry = QLineEdit()
+        self._name_entry = QLineEdit(self)
         self._name_entry.setMaxLength(MAX_NAME_LEN)
         self._name_entry.setStyleSheet(self._edit_style())
         if ask_name:
             self._layout.addWidget(self._label(name_label))
             self._layout.addWidget(self._name_entry)
+        else:
+            self._name_entry.hide()
         # tanpa nama (mis. Add Person): kotak isian tetap ada tetapi tidak dipasang di tata letak
 
         self._layout.addWidget(self._label("Select members:"))
@@ -72,7 +81,7 @@ class MemberPickerDialog(_OverlayDialog):
         self._count.setStyleSheet(f"background: transparent; color: {self._subtle}; font-size: 11px;")
         self._layout.addWidget(self._count)
 
-        self._save = self._add_buttons(confirm_text)
+        self._add_buttons(confirm_text)
         self._name_entry.textChanged.connect(self._refresh)
         self._name_entry.returnPressed.connect(lambda: self._finish(True))
         self._refresh()
@@ -82,11 +91,8 @@ class MemberPickerDialog(_OverlayDialog):
 
     def _check_style(self, bold: bool = False) -> str:
         weight = " font-weight: 600;" if bold else ""
-        return (f"QCheckBox {{ background: transparent; color: {self._text}; padding: 3px 0;{weight} }}"
-                f"QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px;"
-                f" border: 1px solid {theme.dialog.input_border}; background: {theme.dialog.input_background}; }}"
-                f"QCheckBox::indicator:checked {{ background: {theme.dialog.input_focus};"
-                f" border: 1px solid {theme.dialog.input_focus}; }}")
+        return (checkbox_stylesheet(theme)
+                + f"QCheckBox {{ background: transparent; color: {self._text}; padding: 3px 0;{weight} }}")
 
     def _on_select_all(self, checked: bool):
         for chk in self._checks.values():
@@ -243,8 +249,8 @@ class ListDialog(_OverlayDialog):
                 act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 act_btn.setStyleSheet(_styles.dialog_button(theme, "normal", radius=8, padding="4px 10px"))
                 def _trigger(_checked=False, cb=on_action):
+                    self._pending_action = cb
                     self._finish(False)
-                    cb()
                 act_btn.clicked.connect(_trigger)
                 outer_row.addWidget(act_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -270,64 +276,355 @@ class ListDialog(_OverlayDialog):
     def _build_result(self):
         return None
 
+    def exec(self):
+        self._pending_action = None
+        result = super().exec()
+        cb = self._pending_action
+        self._pending_action = None
+        if callable(cb):
+            cb()
+        return result
+
+
+FIRST_NAME_MAX_CHARS = 8
+
+
+def format_first_name_title(full_name: str, suffix: str, max_chars: int = FIRST_NAME_MAX_CHARS) -> str:
+    """Ambil nama depan saja; jika terlalu panjang (> max_chars), potong dengan '...'.
+    Contoh: 'Shilashirumanika' + 'Profile' -> 'Shilashi... Profile'."""
+    raw = (full_name or "").strip()
+    first = raw.split()[0] if raw else "Peer"
+    if len(first) > max_chars:
+        first = first[:max_chars] + "..."
+    return f"{first} {suffix}"
+
 
 class PeerProfileDialog(_OverlayDialog):
-    """Profil kontak (chat pribadi): foto bulat di tengah atas, nama di tengah bawah foto, lalu
-    dua pilihan notifikasi rata kiri. Perubahan langsung disimpan lewat on_change(key, checked)
-    dengan key "notify" / "hide_toast" / "sound"; tidak ada tombol Save. exec() -> None."""
+    """Kartu profil kontak (chat pribadi) dua kolom:
+      - Kiri: tombol exit + '<First name> Profile', avatar bulat, nama lengkap (elided),
+        status keamanan (Ed25519 / Ephemeral Key / IPID Config), 4 checkbox notifikasi &
+        Quick Reply (sinkron disabled ke Settings), dan catatan lokal terenkripsi.
+      - Kanan: panel '<First name> Gallery' tervirtualisasi dengan thumbnail sementara."""
 
-    CLOSE_WIDTH = 56          # sekitar 1/5 lebar tombol penuh (kartu 340 - margin 60 = 280)
+    CARD_WIDTH = 740
+    CARD_HEIGHT = 480
+    LEFT_COL_WIDTH = 246
+    NOTE_SAVE_DELAY_MS = 350
 
     def __init__(self, host: QWidget, name: str, pixmap, show_notification: bool,
                  hide_toast: bool, notification_sound: bool, on_change, global_off: bool = False,
-                 close_text: str = "Close"):
-        super().__init__(host, "", card_width=340)
-        # Judul bawaan basis tidak dipakai: foto harus paling atas.
+                 close_text: str = "Close", security_status: dict = None,
+                 quick_reply: bool = True, quick_reply_off: bool = False, note: str = "",
+                 gallery_items: list = None, on_open_image=None, on_open_file=None):
+        card_w = self.CARD_WIDTH
+        card_h = self.CARD_HEIGHT
+        if host is not None and host.width() > 0 and host.height() > 0:
+            card_w = min(self.CARD_WIDTH, max(540, host.width() - 48))
+            card_h = min(self.CARD_HEIGHT, max(420, host.height() - 48))
+        super().__init__(host, "", card_width=card_w)
+        self._card.setFixedSize(card_w, card_h)
+
+        # Ganti layout bawaan vertikal _OverlayDialog dengan layout 2 kolom.
         first = self._layout.takeAt(0)
         if first is not None and first.widget() is not None:
             first.widget().deleteLater()
+        self._layout.setContentsMargins(24, 20, 22, 20)
+        self._layout.setSpacing(0)
+
         self._on_change = on_change
+        self._on_open_image = on_open_image
+        self._on_open_file = on_open_file
+        self._last_saved_note = str(note or "")[:MAX_NOTE_LEN]
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(self.NOTE_SAVE_DELAY_MS)
+        self._note_timer.timeout.connect(self._flush_note)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(20)
+        self._layout.addLayout(body, 1)
+
+        # ---- KOLOM KIRI ----
+        left_wrap = QWidget(self._card)
+        left_wrap.setFixedWidth(self.LEFT_COL_WIDTH)
+        left_wrap.setStyleSheet("background: transparent;")
+        left = QVBoxLayout(left_wrap)
+        left.setContentsMargins(0, 2, 0, 0)
+        left.setSpacing(10)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
+
+        self.btn_close = QPushButton()
+        self.btn_close.setToolTip(close_text)
+        exit_icon = icons.icon("exit", 18, tint=self._text)
+        if exit_icon is not None:
+            self.btn_close.setIcon(exit_icon)
+            self.btn_close.setIconSize(QSize(18, 18))
+        else:
+            self.btn_close.setText("←")
+        self.btn_close.setFixedSize(28, 28)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: none; border-radius: 14px;
+                color: {self._text}; font-size: 14px; font-weight: bold;
+            }}
+            QPushButton:hover {{ background-color: {theme.dialog_button.hover}; }}
+            QPushButton:pressed {{ background-color: {theme.dialog_button.pressed}; }}
+        """)
+        self.btn_close.clicked.connect(lambda: self._finish(False))
+        header_row.addWidget(self.btn_close, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self.profile_title_label = QLabel()
+        self.profile_title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.profile_title_label.setText(format_first_name_title(name, "Profile"))
+        self.profile_title_label.setFont(qfont("Bold", 13))
+        self.profile_title_label.setStyleSheet(f"background: transparent; color: {self._text};")
+        self.profile_title_label.setToolTip(plain_tooltip(name))
+        header_row.addWidget(self.profile_title_label, 1, alignment=Qt.AlignmentFlag.AlignVCenter)
+        left.addLayout(header_row)
 
         photo = QLabel()
         photo.setPixmap(pixmap)
         photo.setStyleSheet("background: transparent;")
-        self._layout.addWidget(photo, alignment=Qt.AlignmentFlag.AlignHCenter)
+        left.addWidget(photo, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        label = self._label(name, size=16, subtle=False, bold=True)
-        label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self._layout.addWidget(label)
-        self._layout.addSpacing(4)
+        self.name_label = QLabel()
+        self.name_label.setTextFormat(Qt.TextFormat.PlainText)
+        name_font = qfont("Bold", 14)
+        self.name_label.setFont(name_font)
+        self.name_label.setStyleSheet(f"background: transparent; color: {self._text};")
+        elided_name = QFontMetrics(name_font).elidedText(
+            name or "", Qt.TextElideMode.ElideRight, self.LEFT_COL_WIDTH - 4
+        )
+        self.name_label.setText(elided_name)
+        self.name_label.setToolTip(plain_tooltip(name or ""))
+        left.addWidget(self.name_label)
 
-        self.chk_show = QCheckBox("Show Notification")
-        self.chk_hide_toast = QCheckBox("Hide Windows Toast")
-        self.chk_sound = QCheckBox("Notification sound")
-        self.chk_show.setToolTip("Windows toast and taskbar flash for new messages")
-        self.chk_hide_toast.setToolTip("Stop the Windows toast popup (the taskbar flash stays)")
-        self.chk_sound.setToolTip("Play a sound for new messages")
-        for chk, key, checked in ((self.chk_show, "notify", show_notification),
-                                  (self.chk_hide_toast, "hide_toast", hide_toast),
-                                  (self.chk_sound, "sound", notification_sound)):
-            chk.setStyleSheet(self._check_style())
-            chk.setCursor(Qt.CursorShape.PointingHandCursor)
-            chk.setChecked(checked)                 # sebelum connect: pengaturan awal tidak disimpan ulang
-            chk.toggled.connect(lambda state, k=key: self._on_change(k, state))
-            self._layout.addWidget(chk)
+        if security_status is not None:
+            sec_box = QFrame()
+            sec_box.setStyleSheet("QFrame { background: transparent; border: none; }")
+            sec_grid = QGridLayout(sec_box)
+            sec_grid.setContentsMargins(0, 0, 0, 2)
+            sec_grid.setHorizontalSpacing(14)
+            sec_grid.setVerticalSpacing(2)
+            sec_grid.setColumnMinimumWidth(0, 102)
+            sec_grid.setColumnStretch(1, 1)
 
-        if global_off:
-            self._layout.addWidget(self._label(
-                "Notifications are turned off in Settings, so these options have no effect.", size=11))
+            ed_txt = "Verified" if security_status.get("ed25519") else "Unverified"
+            if security_status.get("forward_secrecy"):
+                fs_txt = "Verified"
+            elif security_status.get("fs_bypass"):
+                fs_txt = "Allowed"
+            else:
+                fs_txt = "Unverified"
+            e2e_txt = "Verified" if security_status.get("e2e_ip_id") else "Unverified"
 
-        close = QPushButton(close_text)
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(_styles.dialog_button(theme, "normal", radius=8, padding="5px 0"))
-        close.setFixedWidth(self.CLOSE_WIDTH)
-        close.clicked.connect(lambda: self._finish(False))
-        self._layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignLeft)
+            for row_i, (item_name, item_val) in enumerate((
+                ("Ed25519", ed_txt),
+                ("Ephemeral Key", fs_txt),
+                ("IPID Config", e2e_txt),
+            )):
+                k_lbl = self._label(item_name, size=11, subtle=True)
+                v_lbl = self._label(item_val, size=11, subtle=True)
+                k_lbl.setWordWrap(False)
+                v_lbl.setWordWrap(False)
+                sec_grid.addWidget(k_lbl, row_i, 0, alignment=Qt.AlignmentFlag.AlignLeft)
+                sec_grid.addWidget(v_lbl, row_i, 1, alignment=Qt.AlignmentFlag.AlignLeft)
+            left.addWidget(sec_box)
+
+        chk_wrap = QVBoxLayout()
+        chk_wrap.setContentsMargins(0, 2, 0, 2)
+        chk_wrap.setSpacing(3)
+
+        self.chk_show = QCheckBox("Notification")
+        self.chk_toast = QCheckBox("Notification Toast")
+        self.chk_sound = QCheckBox("Notification Sound")
+        self.chk_quick_reply = QCheckBox("Quick Reply")
+
+        self.chk_show.setToolTip(
+            "Notifications are turned off in Settings"
+            if global_off else "Windows notification and taskbar flash for new messages"
+        )
+        self.chk_toast.setToolTip(
+            "Notifications are turned off in Settings"
+            if global_off else "Show Windows toast popup for new messages"
+        )
+        self.chk_sound.setToolTip(
+            "Notifications are turned off in Settings"
+            if global_off else "Play a sound for new messages"
+        )
+        self.chk_quick_reply.setToolTip(
+            "Quick Reply is turned off in Settings"
+            if quick_reply_off else "Allow Quick Reply popup for this contact"
+        )
+
+        chk_style = self._check_style()
+        checkbox_specs = (
+            (self.chk_show, "notify", bool(show_notification), not global_off, False),
+            (self.chk_toast, "hide_toast", not bool(hide_toast), not global_off, True),
+            (self.chk_sound, "sound", bool(notification_sound), not global_off, False),
+            (self.chk_quick_reply, "quick_reply", bool(quick_reply), not quick_reply_off, False),
+        )
+        for chk, key, checked, enabled, invert in checkbox_specs:
+            chk.setStyleSheet(chk_style)
+            chk.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+            chk.setChecked(checked)
+            chk.setEnabled(enabled)
+            if invert:
+                chk.toggled.connect(lambda state, k=key: self._emit_change(k, not state))
+            else:
+                chk.toggled.connect(lambda state, k=key: self._emit_change(k, state))
+            chk_wrap.addWidget(chk)
+        left.addLayout(chk_wrap)
+
+        self.note_edit = QPlainTextEdit()
+        self.note_edit.setPlaceholderText("Note, only for you")
+        self.note_edit.setPlainText(self._last_saved_note)
+        self.note_edit.setMinimumHeight(74)
+        self.note_edit.setMaximumHeight(96)
+        self.note_edit.setStyleSheet(self._note_style())
+        self.note_edit.textChanged.connect(self._on_note_changed)
+        left.addWidget(self.note_edit, 1)
+
+        body.addWidget(left_wrap)
+
+        # ---- KOLOM KANAN (GALLERY) ----
+        gallery_panel = QFrame(self._card)
+        gallery_panel.setObjectName("peerGalleryPanel")
+        gallery_panel.setStyleSheet(
+            f"QFrame#peerGalleryPanel {{ background-color: {self._gallery_panel_bg()}; "
+            f"border: none; border-radius: 12px; }}"
+        )
+        right = QVBoxLayout(gallery_panel)
+        right.setContentsMargins(16, 14, 12, 12)
+        right.setSpacing(10)
+
+        self.gallery_title_label = QLabel()
+        self.gallery_title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.gallery_title_label.setText(format_first_name_title(name, "Gallery"))
+        self.gallery_title_label.setFont(qfont("Bold", 13))
+        self.gallery_title_label.setStyleSheet(f"background: transparent; color: {self._text};")
+        right.addWidget(self.gallery_title_label)
+
+        self.gallery = PeerGalleryWidget(gallery_items or [], parent=gallery_panel)
+        self.gallery.item_clicked.connect(self._on_gallery_item_clicked)
+        right.addWidget(self.gallery, 1)
+
+        body.addWidget(gallery_panel, 1)
+
+    @staticmethod
+    def _gallery_panel_bg() -> str:
+        card_bg = QColor(*qcolor_text(theme.dialog.background))
+        if card_bg.lightness() < 128:
+            return card_bg.darker(165).name()
+        return theme.dialog.input_background
+
+    def _emit_change(self, key: str, value):
+        if callable(self._on_change):
+            self._on_change(key, value)
+
+    def _on_note_changed(self):
+        text = self.note_edit.toPlainText()
+        if len(text) > MAX_NOTE_LEN:
+            cursor = self.note_edit.textCursor()
+            pos = min(cursor.position(), MAX_NOTE_LEN)
+            self.note_edit.blockSignals(True)
+            self.note_edit.setPlainText(text[:MAX_NOTE_LEN])
+            cursor = self.note_edit.textCursor()
+            cursor.setPosition(pos)
+            self.note_edit.setTextCursor(cursor)
+            self.note_edit.blockSignals(False)
+        self._note_timer.start()
+
+    def _flush_note(self):
+        if self._note_timer.isActive():
+            self._note_timer.stop()
+        text = self.note_edit.toPlainText()[:MAX_NOTE_LEN]
+        if text != self._last_saved_note:
+            self._last_saved_note = text
+            self._emit_change("note", text)
+
+    def _on_gallery_item_clicked(self, item: GalleryItem):
+        if item is None:
+            return
+        if item.kind == "image" and callable(self._on_open_image):
+            self._on_open_image(item.path)
+        elif callable(self._on_open_file):
+            self._on_open_file(item.path)
 
     def _check_style(self) -> str:
-        # Kotak centang yang sama dengan halaman Settings (tanda centang di dalam kotak).
-        return (checkbox_stylesheet(theme)
-                + f"QCheckBox {{ background: transparent; color: {self._text}; padding: 3px 0; }}")
+        disabled = theme.dialog_button.disabled_text
+        disabled_png = _check_png(disabled)
+        escaped = disabled_png.replace(os.sep, "/").replace('"', '\\"') if disabled_png else ""
+        disabled_checked = f'image: url("{escaped}");' if escaped else ""
+        return (
+            checkbox_stylesheet(theme)
+            + f"""
+            QCheckBox {{ background: transparent; color: {self._text}; padding: 2px 0; }}
+            QCheckBox:disabled {{ color: {disabled}; }}
+            QCheckBox::indicator:disabled {{
+                background-color: {theme.dialog.background};
+                border: 1px solid {disabled};
+            }}
+            QCheckBox::indicator:checked:disabled {{
+                background-color: {theme.dialog.background};
+                border: 1px solid {disabled};
+                {disabled_checked}
+            }}
+            """
+        )
+
+    def _note_style(self) -> str:
+        d = theme.dialog
+        return f"""
+            QPlainTextEdit {{
+                background-color: {d.input_background};
+                color: {d.text};
+                border: 1px solid {d.input_border};
+                border-radius: 8px;
+                padding: 6px 8px;
+                font-size: 11px;
+            }}
+            QPlainTextEdit:focus {{
+                border: 1px solid {d.input_focus};
+            }}
+        """ + scrollbar_stylesheet()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._finish(False)
+            return
+        super(_OverlayDialog, self).keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if not self._card.geometry().contains(event.position().toPoint()):
+            self._finish(False)
+        event.accept()
+
+    def _center_card(self):
+        if self.width() > 0 and self.height() > 0:
+            card_w = min(self.CARD_WIDTH, max(480, self.width() - 48))
+            card_h = min(self.CARD_HEIGHT, max(380, self.height() - 48))
+            if self._card.width() != card_w or self._card.height() != card_h:
+                self._card.setFixedSize(card_w, card_h)
+        super()._center_card()
+
+    def _finish(self, accepted: bool):
+        if not self._done:
+            self._flush_note()
+            if hasattr(self, "gallery"):
+                self.gallery.shutdown()
+        super()._finish(accepted)
+
+    def closeEvent(self, event):
+        self._flush_note()
+        if hasattr(self, "gallery"):
+            self.gallery.shutdown()
+        super().closeEvent(event)
 
     def _build_result(self):
         return None

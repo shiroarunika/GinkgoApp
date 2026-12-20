@@ -19,7 +19,11 @@ try:
     from data import userdata as userdata
 except Exception:
     userdata = None
-_FALLBACK_LOG_PATH = os.path.join(tempfile.gettempdir(), "notif_helper.log")
+_FALLBACK_LOG_PATH = (
+    os.path.join(userdata.LOG_DIR, "notif_helper.log")
+    if userdata is not None else os.path.join(tempfile.gettempdir(), "GinkgoApp", "notif_helper.log")
+)
+_FALLBACK_LOG_MAX = 256 * 1024
 
 
 def _log(msg: str):
@@ -34,6 +38,9 @@ def _log(msg: str):
     except Exception:
         pass
     try:
+        os.makedirs(os.path.dirname(_FALLBACK_LOG_PATH), exist_ok=True)
+        if os.path.isfile(_FALLBACK_LOG_PATH) and os.path.getsize(_FALLBACK_LOG_PATH) > _FALLBACK_LOG_MAX:
+            return
         with open(_FALLBACK_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
     except Exception:
@@ -281,18 +288,34 @@ def _attach_click(notification, target_id: str):
 # Penampil toast berjalan di thread sendiri; jumlahnya dibatasi agar tidak menumpuk bila ada yang macet.
 _MAX_TOAST_THREADS = 3
 _toast_slots = threading.BoundedSemaphore(_MAX_TOAST_THREADS)
+TOAST_COOLDOWN_SECONDS = 5.0
+_toast_rate_lock = threading.Lock()
+_last_toast_at = 0.0
+
+
+def _allow_toast_popup() -> bool:
+    """Batasi toast Windows maksimal 1 kali per TOAST_COOLDOWN_SECONDS detik agar tidak banjir notifikasi."""
+    global _last_toast_at
+    if TOAST_COOLDOWN_SECONDS <= 0:
+        return True
+    now = time.monotonic()
+    with _toast_rate_lock:
+        if _last_toast_at > 0.0 and now - _last_toast_at < TOAST_COOLDOWN_SECONDS:
+            return False
+        _last_toast_at = now
+        return True
 
 
 HIDDEN_CONTEXT_TEXT = "Message"
 
 
 def _show_context() -> bool:
-    """[notification] show_context (read on every toast). Any failure -> show the text, as before."""
+    """[notification] show_context (read on every toast). Fails closed (False) on error."""
     try:
         from config import reader as configreader
         return configreader.get_show_notification_context()
     except Exception:
-        return True
+        return False
 
 
 # ------------------------------------------------------------------
@@ -310,11 +333,33 @@ def _avatar_dir() -> str:
 
 def _prune_avatars(folder: str):
     cutoff = time.time() - _AVATAR_MAX_AGE
+    tmp_cutoff = time.time() - 3600.0
     try:
         for name in os.listdir(folder):
             path = os.path.join(folder, name)
-            if name.endswith(".png") and os.path.getmtime(path) < cutoff:
-                os.remove(path)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if (name.endswith(".png") and mtime < cutoff) or (name.endswith(".tmp") and mtime < tmp_cutoff):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def clear_avatar_cache():
+    """Hapus seluruh cache avatar toast sementara (dipanggil saat Clear cache)."""
+    folder = _avatar_dir()
+    try:
+        for name in os.listdir(folder):
+            if name.endswith((".png", ".tmp")):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -333,10 +378,17 @@ def avatar_file(png_bytes: bytes):
             _avatar_pruned = True
             _prune_avatars(folder)
         if not os.path.exists(path):
-            tmp = path + f".{os.getpid()}.tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(png_bytes)
-            os.replace(tmp, path)
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".av_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(png_bytes)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
         return path
     except OSError as e:
         _log(f"[WARN] Could not save the toast avatar: {e}")
@@ -372,6 +424,9 @@ def show_toast(title: str, message: str, enabled: bool = True, popup: bool = Tru
     icon = path gambar (foto profil pengirim, lihat avatar_file) di samping teks; tanpa icon tidak ada gambar.
     """
     if not enabled:
+        return
+
+    if popup and TOAST_AVAILABLE and not _allow_toast_popup():
         return
 
     if not _show_context():

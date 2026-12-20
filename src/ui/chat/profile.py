@@ -4,6 +4,7 @@ Terikat ke configreader (menyimpan setting), tapi tidak tahu apa pun soal
 LanChatUI. Semua efek ke UI dilakukan lewat callback yang diberikan pemanggil.
 """
 import os
+from collections import OrderedDict
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -16,22 +17,27 @@ from networking.sanitize import find_peer_photo
 from appearance import resource_path
 
 from .crop_dialog import CropDialog, NameDialog, load_image_for_crop
-from .helpers import AVATAR_SIZE, round_pixmap
+from .helpers import AVATAR_SIZE, round_pixmap, safe_message_box
 
 
 class ProfileManager:
-    def __init__(self, my_id_getter, username_getter, on_username_changed, on_picture_changed=None):
+    MAX_CACHE_ITEMS = 256
+
+    def __init__(self, my_id_getter, username_getter, on_username_changed,
+                 on_picture_changed=None, on_missing_photo=None):
         """
         my_id_getter        : () -> id peer milik kita (untuk tahu mana foto sendiri)
         username_getter     : () -> username saat ini
         on_username_changed : (nama_baru) -> terapkan nama baru ke UI dan jaringan
         on_picture_changed  : () -> (opsional) segarkan UI setelah foto diganti
+        on_missing_photo    : (peer_id) -> (opsional) retry 1x meminta foto profil yang belum ada
         """
         self._my_id_getter = my_id_getter
         self._username_getter = username_getter
         self._on_username_changed = on_username_changed
         self._on_picture_changed = on_picture_changed
-        self._cache = {}  # (filepath, ukuran) -> QPixmap bulat (sudah dibulatkan; dibuat SEKALI per file)
+        self._on_missing_photo = on_missing_photo
+        self._cache = OrderedDict()  # (filepath, ukuran) -> QPixmap bulat (LRU terbatas)
         # peer_id -> path foto peer itu, dicari di disk SEKALI lalu diingat. Daftar peer
         # dirender ulang sering; tanpa ini tiap render memanggil listdir + getmtime per peer.
         self._peer_path = {}
@@ -82,19 +88,31 @@ class ProfileManager:
             if filepath is None:
                 # Dicocokkan PERSIS lewat nama file turunan id peer (bukan awalan), dan hanya
                 # sekali; selanjutnya dari memori sampai ada foto baru yang diterima.
-                filepath = find_peer_photo(peer_id) or resource_path("assets/icons/icon_logo.png")
+                found = find_peer_photo(peer_id)
+                filepath = found or resource_path("assets/icons/icon_logo.png")
                 self._peer_path[peer_id] = filepath
+                if found is None and self._on_missing_photo is not None:
+                    try:
+                        self._on_missing_photo(peer_id)
+                    except Exception as _exc:
+                        userdata.log_ignored("on_missing_photo", _exc)
 
-        cached = self._cache.get((filepath, size))
+        key = (filepath, size)
+        cached = self._cache.get(key)
         if cached is not None:
+            self._cache.move_to_end(key)
             return cached
 
         pixmap = QPixmap(filepath)
         if pixmap.isNull():
-            pixmap = QPixmap(size, size)
-            pixmap.fill(Qt.GlobalColor.gray)
+            fallback = QPixmap(size, size)
+            fallback.fill(Qt.GlobalColor.gray)
+            return round_pixmap(fallback, size)  # jangan simpan kotak abu-abu permanen ke cache
         rounded = round_pixmap(pixmap, size)
-        self._cache[(filepath, size)] = rounded
+        self._cache[key] = rounded
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.MAX_CACHE_ITEMS:
+            self._cache.popitem(last=False)
         return rounded
 
     def get_group_pixmap(self, size: int = AVATAR_SIZE):
@@ -120,8 +138,11 @@ class ProfileManager:
         if not filepath:
             return
         try:
+            host = self._host_window(parent_widget)
+            if host is None:
+                return
             source = load_image_for_crop(filepath)
-            cropped = CropDialog(self._host_window(parent_widget), source).exec()   # 1:1, sudah 200x200
+            cropped = CropDialog(host, source).exec()   # 1:1, sudah 200x200
             if cropped is None:
                 return  # dibatalkan
 
@@ -143,9 +164,10 @@ class ProfileManager:
             userdata.replace_file(tmp_path, new_path)
 
             cfg = configreader.config
-            if not cfg.has_section("rootacc"):
-                cfg.add_section("rootacc")
-            cfg.set("rootacc", "pp_path", new_path)
+            with configreader._config_lock:
+                if not cfg.has_section("rootacc"):
+                    cfg.add_section("rootacc")
+                cfg.set("rootacc", "pp_path", new_path)
             configreader.save_config()
 
             configreader.my_pp_path = new_path
@@ -157,13 +179,18 @@ class ProfileManager:
             if self._on_picture_changed:
                 self._on_picture_changed()
 
-            QMessageBox.information(parent_widget, "Success", "Profile photo updated successfully.")
+            safe_message_box(parent_widget, QMessageBox.Icon.Information, "Success",
+                             "Profile photo updated successfully.")
         except Exception as e:
-            QMessageBox.critical(parent_widget, "Error", f"Failed to change the profile photo:\n{e}")
+            safe_message_box(parent_widget, QMessageBox.Icon.Critical, "Error",
+                             f"Failed to change the profile photo:\n{e}")
 
     def change_username(self, parent_widget):
+        host = self._host_window(parent_widget)
+        if host is None:
+            return
         current = self._username_getter()
-        new_name = NameDialog(self._host_window(parent_widget), current).exec()
+        new_name = NameDialog(host, current).exec()
         if new_name is None:
             return
         new_name = new_name.strip()
@@ -171,9 +198,10 @@ class ProfileManager:
             return
         try:
             cfg = configreader.config
-            if not cfg.has_section("rootacc"):
-                cfg.add_section("rootacc")
-            cfg.set("rootacc", "username", new_name)
+            with configreader._config_lock:
+                if not cfg.has_section("rootacc"):
+                    cfg.add_section("rootacc")
+                cfg.set("rootacc", "username", new_name)
             configreader.save_config()
 
             # PENTING: identitas peer (my_id) berbasis UUID permanen, BUKAN dari
@@ -181,6 +209,8 @@ class ProfileManager:
             # siapa pun, konsisten dengan keputusan arsitektur UUID.
             self._on_username_changed(new_name)
 
-            QMessageBox.information(parent_widget, "Success", "Name updated successfully.")
+            safe_message_box(parent_widget, QMessageBox.Icon.Information, "Success",
+                             "Name updated successfully.")
         except Exception as e:
-            QMessageBox.critical(parent_widget, "Error", f"Failed to change the name:\n{e}")
+            safe_message_box(parent_widget, QMessageBox.Icon.Critical, "Error",
+                             f"Failed to change the name:\n{e}")

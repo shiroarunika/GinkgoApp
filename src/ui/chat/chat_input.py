@@ -24,13 +24,18 @@ class ChatInput(MultilineInput):
         self.setFont(font)
 
     @staticmethod
+    def _is_unc_path(path: str) -> bool:
+        return path.startswith("\\\\") or path.startswith("//")
+
+    @staticmethod
     def _image_files(source) -> list:
-        """Path file gambar lokal di mime data, hanya jika SEMUA urlnya file gambar yang ada."""
+        """Path file gambar lokal di mime data, hanya jika SEMUA urlnya file gambar yang ada.
+        Path UNC ditolak sebelum os.path.isfile() agar tidak memicu probe SMB di UI thread."""
         if not source.hasUrls():
             return []
         paths = [u.toLocalFile() for u in source.urls() if u.isLocalFile()]
         if paths and len(paths) == len(source.urls()) and all(
-                os.path.isfile(p) and is_image_file(p) for p in paths):
+                not ChatInput._is_unc_path(p) and is_image_file(p) and os.path.isfile(p) for p in paths):
             return paths
         return []
 

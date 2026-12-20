@@ -211,12 +211,14 @@ class MessageService:
             return None
         return uuid.uuid4().hex
 
-    def send_message(self, peer_id: str, text: str, msg_id: str = None, reply_to: dict = None):
+    def send_message(self, peer_id: str, text: str, msg_id: str = None, reply_to: dict = None, urgent: bool = False):
         if self.peers.get(peer_id) is None:
             return None
         if msg_id is None:
             msg_id = uuid.uuid4().hex
         payload = {"type": "message", "id": self.ctx.my_id, "text": text}
+        if urgent:
+            payload["urgent"] = True
         attach_reply_fields(payload, msg_id, reply_to)
         if not self._delivery.enqueue(peer_id, _Outgoing(msg_id, payload, "private")):
             return None

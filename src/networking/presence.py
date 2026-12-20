@@ -14,7 +14,6 @@ Keterbatasan: hanya memeriksa peer yang SUDAH dikenal.
 
 `is_checking(peer_id)` untuk UI ("memeriksa..."): True selama pengecekan peer itu berjalan.
 """
-import socket
 import threading
 import time
 import uuid
@@ -22,24 +21,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .sanitize import clean_str
 from .shared import (MESSAGE_PORT, PING_TIMEOUT, PRESENCE_ACTIVE_INTERVAL,
-                     PRESENCE_CONNECT_TIMEOUT, PRESENCE_FAIL_THRESHOLD, PRESENCE_INTERVAL,
+                     PRESENCE_ACTIVE_MAX_INTERVAL, PRESENCE_ACTIVE_MIN_INTERVAL,
+                     PRESENCE_FAIL_THRESHOLD, PRESENCE_INTERVAL,
                      PRESENCE_RETRY_DELAY, _send_framed_tcp, ip_reply_presence_enabled,
                      run_async, allow_ip_roaming)
 from data import userdata as userdata
 
 
 # Fokus kembali: peer aktif tidak dicek ulang kalau pengecekan terakhirnya lebih baru dari ini.
-FOCUS_RECHECK_MIN_AGE = 5.0
-
-
-def ip_replies(ip: str, port: int = MESSAGE_PORT, timeout: float = PRESENCE_CONNECT_TIMEOUT) -> bool:
-    """True kalau IP membalas sambungan TCP. Tidak dipakai lagi oleh PresenceService
-    (diganti ping/pong), dipertahankan supaya impor lama tidak putus."""
-    try:
-        with socket.create_connection((ip, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+FOCUS_RECHECK_MIN_AGE = 12.0
+# Throttle pemanggilan mark_seen dari event berfrekuensi tinggi (mis. paket audio call / file transfer).
+PRESENCE_ACTIVITY_THROTTLE = 1.0
 
 
 class PresenceService:
@@ -53,7 +45,11 @@ class PresenceService:
         self._waiters_lock = threading.Lock()
         self._checking = set()       # peer_id yang sedang dicek
         self._checking_lock = threading.Lock()
-        self._last_check = {}        # peer_id -> waktu (monotonic) pengecekan terakhir selesai
+        self._state_lock = threading.Lock()
+        self._last_check = {}        # peer_id -> waktu (monotonic) pengecekan/aktivitas terakhir
+        self._last_activity = {}     # peer_id -> waktu (monotonic) aktivitas langsung terakhir
+        self._last_activity_mark = {}  # peer_id -> throttle mark_seen dari aktivitas berfrekuensi tinggi
+        self._stable_checks = {}     # peer_id -> jumlah pengecekan beruntun dengan status sama
 
     def start(self):
         self.ctx.spawn(self._loop)
@@ -63,10 +59,45 @@ class PresenceService:
         return {"pong": self.on_pong}
 
     # ------------------------------------------------------------------
+    def _active_interval(self, peer_id: str) -> float:
+        """Interval adaptif 10–15 detik untuk peer aktif:
+        10s saat baru dibuka/status baru berubah, melonggar ke 12.5s lalu 15s saat stabil."""
+        with self._state_lock:
+            stable = self._stable_checks.get(peer_id, 0)
+        lo = float(PRESENCE_ACTIVE_MIN_INTERVAL)
+        hi = max(lo, float(PRESENCE_ACTIVE_MAX_INTERVAL))
+        if stable <= 0:
+            return lo
+        if stable == 1:
+            return (lo + hi) * 0.5
+        return hi
+
+    def note_activity(self, peer_id: str, *, mark_online: bool = True):
+        """Catat bukti hidup langsung dari peer (pesan masuk, ACK pesan keluar, typing,
+        reaction, paket UDP discovery, transfer file aktif, voice call aktif).
+        Menandai peer online (jika mark_online=True) dan me-reset timer presence."""
+        if not peer_id or peer_id == self.ctx.my_id:
+            return
+        now = time.monotonic()
+        do_mark = False
+        with self._state_lock:
+            self._last_activity[peer_id] = now
+            self._last_check[peer_id] = now
+            if mark_online:
+                last_mark = self._last_activity_mark.get(peer_id, 0.0)
+                if now - last_mark >= PRESENCE_ACTIVITY_THROTTLE:
+                    self._last_activity_mark[peer_id] = now
+                    do_mark = True
+        if do_mark:
+            self._apply_replied(peer_id)
+
     def set_active_peer(self, peer_id):
         """Peer privat yang chat-nya terbuka (None untuk grup/broadcast/tidak ada).
         Dicek SEGERA di thread latar; tidak memblokir pemanggil (UI)."""
         self._active = peer_id or None
+        if self._active:
+            with self._state_lock:
+                self._stable_checks[self._active] = 0
         if self._active and self.ctx.running and not self._paused:
             run_async(self.check_peer, self._active)
 
@@ -83,7 +114,8 @@ class PresenceService:
         peer_id = self._active
         if not peer_id or not self.ctx.running or self._paused:
             return
-        last = self._last_check.get(peer_id)
+        with self._state_lock:
+            last = self._last_check.get(peer_id)
         if last is not None and time.monotonic() - last < min_age:
             return
         run_async(self.check_peer, peer_id)
@@ -95,6 +127,7 @@ class PresenceService:
     def _loop(self):
         while True:
             emergency = ip_reply_presence_enabled()
+            wait_s = float(PRESENCE_INTERVAL if emergency else PRESENCE_ACTIVE_MIN_INTERVAL)
             try:
                 if emergency:
                     self.check_now()
@@ -102,10 +135,18 @@ class PresenceService:
                     self._fails.clear()
                     active = self._active
                     if active and not self._paused:
-                        self.check_peer(active)
+                        interval = self._active_interval(active)
+                        with self._state_lock:
+                            last = self._last_check.get(active)
+                        now = time.monotonic()
+                        if last is None or now - last >= interval:
+                            self.check_peer(active)
+                            wait_s = self._active_interval(active)
+                        else:
+                            wait_s = max(0.5, interval - (now - last))
             except Exception as e:
                 userdata.log_exception("Presence check failed", e, "WARN")
-            if self.ctx.wait(PRESENCE_INTERVAL if emergency else PRESENCE_ACTIVE_INTERVAL):
+            if self.ctx.wait(wait_s):
                 break
 
     # ------------------------------------------------------------------
@@ -145,6 +186,8 @@ class PresenceService:
                 return   # sudah ada pengecekan berjalan untuk peer ini
             self._checking.add(peer_id)
         try:
+            prev_info = self.peers.get(peer_id)
+            prev_status = (prev_info or {}).get("status")
             replied = False
             for attempt in range(PRESENCE_FAIL_THRESHOLD):
                 info = self.peers.get(peer_id)   # baca ulang: IP bisa berubah lewat discovery
@@ -158,10 +201,18 @@ class PresenceService:
                     return   # aplikasi dihentikan
             if replied:
                 self._apply_replied(peer_id)
+                new_status = "online"
             else:
                 self._apply_failed(peer_id)
+                new_status = "offline"
+            with self._state_lock:
+                if prev_status == new_status:
+                    self._stable_checks[peer_id] = min(self._stable_checks.get(peer_id, 0) + 1, 10)
+                else:
+                    self._stable_checks[peer_id] = 0
         finally:
-            self._last_check[peer_id] = time.monotonic()
+            with self._state_lock:
+                self._last_check[peer_id] = time.monotonic()
             with self._checking_lock:
                 self._checking.discard(peer_id)
 
@@ -193,7 +244,11 @@ class PresenceService:
         info = self.peers.get(peer_id)
         if info is None or info.get("blocked"):
             return   # diblokir sesudah ping berangkat: jangan tandai online
-        _info, _new, was_offline, _changed = self.peers.mark_seen(peer_id, info["username"], info["ip"])
+        username = info.get("username") or peer_id
+        ip = info.get("ip") or ""
+        if not ip:
+            return
+        _info, _new, was_offline, _changed = self.peers.mark_seen(peer_id, username, ip)
         if was_offline:
             self.peers.save()
             if callbacks.on_peer_status_changed:

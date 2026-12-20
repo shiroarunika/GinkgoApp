@@ -4,7 +4,8 @@ Klik mic = mulai merekam; bar rekaman menggantikan kotak teks (titik merah, dura
 lagi (kini ikon kirim) = berhenti dan kirim. Rekaman WAV 16 kHz mono dikirim lewat transfer file
 terenkripsi dengan penanda voicenote (lihat networking.file_transfer), ke chat pribadi, grup, maupun broadcast.
 """
-from PySide6.QtCore import Qt
+import os
+
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMessageBox
 
@@ -68,26 +69,30 @@ class VoiceNoteMixin:
     # ------------------------------------------------------------------
     def _start_voice(self):
         from .. import voice
-        if self._voice_recording or self._voice_permission_pending or not self.active_peer_id:
+        target = self.active_peer_id
+        if self._voice_recording or self._voice_permission_pending or not target:
+            return
+        if hasattr(self, "_check_group_file_allowed") and not self._check_group_file_allowed(target):
             return
         self._voice_permission_pending = True
         voice.ensure_microphone_permission(
             self,
-            self._begin_voice_recording,
+            lambda t=target: self._begin_voice_recording(t),
             self._on_voice_permission_denied,
         )
 
-    def _begin_voice_recording(self):
+    def _begin_voice_recording(self, target_id: str = None):
         from .. import voice
         self._voice_permission_pending = False
-        if self._voice_recording or not self.active_peer_id:
+        target = target_id or self.active_peer_id
+        if self._voice_recording or not target or self.active_peer_id != target:
             return
         device = voice.resolve_device("input")
         if device.isNull():
             safe_message_box(self, QMessageBox.Icon.Warning, "No microphone",
                              "No microphone was found. Connect one, or choose it in Settings > Mic.")
             return
-        self._voice_target = self.active_peer_id
+        self._voice_target = target
         if not self._voice_recorder.start(device):
             return              # alasannya sudah ditampilkan lewat sinyal failed
         self._voice_recording = True
@@ -125,7 +130,17 @@ class VoiceNoteMixin:
         path = self._voice_recorder.finish()
         self._end_voice_ui()
         if path and target:
-            self._send_non_image_file(classify_target(target), path, target, is_voicenote=True)
+            kind = classify_target(target)
+            peers = self.net.get_peers() if hasattr(self, "net") and hasattr(self.net, "get_peers") else None
+            if (kind == "group" and target not in self.active_groups) or (
+                    kind == "broadcast_custom" and target not in self.active_broadcasts) or (
+                    kind == "private" and peers is not None and target not in peers):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return
+            self._send_non_image_file(kind, path, target, is_voicenote=True)
 
     def _on_voice_failed(self, message: str):
         if self._voice_recording:

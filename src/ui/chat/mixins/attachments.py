@@ -11,6 +11,7 @@ from networking.folder import MAX_FOLDER_DEPTH, MAX_FOLDER_FILES, scan_folder
 
 from ..helpers import classify_target, is_image_file
 from ..constants import MULTI_TARGET_KINDS
+from ..thumbnails import make_image_preview
 
 FOLDER_MODE_SECONDS = 15  # tombol folder kembali jadi tombol emoji kalau tidak dipakai
 MAX_STAGED_IMAGES = 8     # gambar yang boleh menunggu di pratinjau untuk satu pesan
@@ -41,18 +42,46 @@ class AttachmentMixin:
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if not self.active_peer_id:
+        target_id = self.active_peer_id
+        if not target_id:
             QMessageBox.information(self, "Info", "Select a contact before sending a file.")
             return
 
         mime = event.mimeData()
         if mime.hasUrls():
-            for url in mime.urls():
-                filepath = url.toLocalFile()
-                if filepath and os.path.isdir(filepath):
-                    self._send_folder_to_active(filepath)
-                elif filepath and os.path.isfile(filepath):
-                    self._send_file_to_active(filepath)
+            paths = [url.toLocalFile() for url in mime.urls() if url.toLocalFile()]
+            if not paths:
+                return
+            if not self._check_group_file_allowed(target_id):
+                return
+            images = []
+            others = []
+            for p in paths:
+                if os.path.isdir(p):
+                    others.append(("dir", p))
+                elif os.path.isfile(p):
+                    if is_image_file(p):
+                        images.append(p)
+                    else:
+                        others.append(("file", p))
+            if images:
+                self._stage_images(images, target_id=target_id)
+            oversized = []
+            for kind, p in others:
+                if kind == "dir":
+                    self._send_folder_to_active(p, target_id=target_id)
+                else:
+                    if not self._check_group_file_allowed(target_id, p, silent=True):
+                        oversized.append(os.path.basename(p))
+                        continue
+                    self._send_non_image_file(classify_target(target_id), p, target_id=target_id)
+            if oversized:
+                max_mb = ((self.active_groups.get(target_id) or {}).get("settings") or {}).get("max_file_size_mb")
+                QMessageBox.warning(
+                    self, "File too large",
+                    f"{len(oversized)} file(s) exceeded the group limit of {max_mb} MB and were skipped:\n"
+                    + "\n".join(oversized[:8]) + ("\n..." if len(oversized) > 8 else ""),
+                )
         elif mime.hasImage():
             self._stage_clipboard_image(mime)
 
@@ -86,36 +115,49 @@ class AttachmentMixin:
         path = os.path.join(userdata.CLIPBOARD_DIR, f"clipboard_paste_{uuid.uuid4().hex[:8]}.png")
         if not image.save(path, "PNG"):
             return
+        before = len(self._staged_images.get(self.active_peer_id, ()))
         self._stage_images([path])
+        staged = self._staged_images.get(self.active_peer_id, ())
+        if len(staged) == before and path not in staged:
+            try:
+                os.remove(path)  # dibuang bila ditolak izin grup/ukuran/batas gambar
+            except OSError:
+                pass
 
-    def _check_group_file_allowed(self, target_id: str, filepath: str = None) -> bool:
+    def _check_group_file_allowed(self, target_id: str, filepath: str = None,
+                                  total_bytes: int = None, silent: bool = False) -> bool:
         if classify_target(target_id) != "group":
             return True
         settings = (self.active_groups.get(target_id) or {}).get("settings") or {}
         if not settings.get("allow_file_sharing", True):
-            QMessageBox.information(
-                self, "File sharing disabled",
-                "File sharing is disabled in this group.",
-            )
+            if not silent:
+                QMessageBox.information(
+                    self, "File sharing disabled",
+                    "File sharing is disabled in this group.",
+                )
             return False
         max_mb = settings.get("max_file_size_mb")
-        if filepath and max_mb is not None:
+        if max_mb is not None and (filepath or total_bytes is not None):
             try:
-                size_mb = os.path.getsize(filepath) / (1024 * 1024)
+                raw_bytes = total_bytes if total_bytes is not None else os.path.getsize(filepath)
+                size_mb = raw_bytes / (1024 * 1024)
                 if size_mb > float(max_mb):
-                    QMessageBox.warning(
-                        self, "File too large",
-                        f"This file exceeds the group limit of {max_mb} MB.",
-                    )
+                    if not silent:
+                        QMessageBox.warning(
+                            self, "File too large",
+                            f"This {'folder' if total_bytes is not None else 'file'} exceeds the group limit of {max_mb} MB.",
+                        )
                     return False
             except OSError:
-                pass
+                if not silent:
+                    QMessageBox.warning(self, "File unreadable", "This file could not be read, so it was not sent.")
+                return False
         return True
 
-    def _stage_images(self, paths):
-        """Tambahkan gambar ke pratinjau di chat aktif. Belum dikirim: dikirim lewat tombol kirim
-        atau Enter, bersama caption (teks di kotak ketik) bila ada."""
-        target_id = self.active_peer_id
+    def _stage_images(self, paths, target_id: str = None):
+        """Tambahkan gambar ke pratinjau di chat aktif (atau `target_id`). Belum dikirim: dikirim
+        lewat tombol kirim atau Enter, bersama caption (teks di kotak ketik) bila ada."""
+        target_id = target_id or self.active_peer_id
         if not target_id:
             return
         if not self._check_group_file_allowed(target_id):
@@ -148,14 +190,26 @@ class AttachmentMixin:
         self._refresh_attachment_strip()
         self.text_input.setFocus()
 
+    def _clear_staged_for_target(self, target_id: str):
+        for path in self._staged_images.pop(target_id, []):
+            self._discard_clipboard_file(path)
+        if self.active_peer_id == target_id:
+            self._refresh_attachment_strip()
+
+    def _clear_all_staged(self):
+        for target_id in list(self._staged_images.keys()):
+            for path in self._staged_images.pop(target_id, []):
+                self._discard_clipboard_file(path)
+
     @staticmethod
     def _discard_clipboard_file(path: str):
         """Hapus berkas hasil paste yang batal dikirim. Hanya berkas buatan aplikasi di
         CLIPBOARD_DIR; file asli milik pengguna tidak pernah disentuh."""
         try:
-            path = os.path.abspath(path)
-            if (os.path.dirname(path) == os.path.abspath(userdata.CLIPBOARD_DIR)
-                    and os.path.basename(path).startswith("clipboard_paste_")):
+            norm = os.path.normcase(os.path.abspath(path))
+            clip_dir = os.path.normcase(os.path.abspath(userdata.CLIPBOARD_DIR))
+            if (os.path.dirname(norm) == clip_dir
+                    and os.path.basename(norm).startswith("clipboard_paste_")):
                 os.remove(path)
         except OSError as _exc:
             userdata.log_ignored("_discard_clipboard_file", _exc)
@@ -183,46 +237,59 @@ class AttachmentMixin:
     def _send_images_now(self, target_id: str, paths, caption: str = "", reply=None):
         """Kirim gambar ke target. Caption (pesan teks biasa) baru dikirim SETELAH semua gambar
         selesai terkirim, supaya penerima melihat gambar dulu lalu caption-nya."""
-        paths = [p for p in paths if os.path.isfile(p)]
-        if not paths:
+        kind = classify_target(target_id)
+        private = kind == "private"
+        items = []
+        for path in paths:
+            if not os.path.isfile(path):
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            xid = uuid.uuid4().hex
+            self._append_message(
+                target_id, self.username, "image", path, is_me=True, msg_id=xid, track_status=private,
+                extra={"file_name": os.path.basename(path), "file_size": size, "file_state": "queued",
+                       "file_done": 0, "transfer_id": xid},
+            )
+            self._file_transfers[xid] = {"target_id": target_id, "track_status": private}
+            items.append((xid, path, make_image_preview(path)))
+        if not items:
             if caption and self.active_peer_id == target_id and not self.text_input.toPlainText():
                 self.text_input.setPlainText(caption)
             return
-        kind = classify_target(target_id)
 
         if kind in MULTI_TARGET_KINDS:
             members = self._members_for(kind, target_id)
-            batch = _CaptionBatch(target_id, caption, reply) if caption else None
-            for path in paths:
-                xid = uuid.uuid4().hex
-                started = False
+            if caption:
+                batch = _CaptionBatch(target_id, caption, reply)
+                batch.waiting.update(xid for xid, _path, _preview in items)
+                self._caption_batches.update(dict.fromkeys(batch.waiting, batch))
+            for xid, path, preview in items:
                 if kind == "group":
-                    self.net.send_group_file(target_id, members, path, transfer_id=xid)
-                    started = True
-                elif members:
-                    self.net.send_broadcast_file(members, path, transfer_id=xid)
-                    started = True
-                self._append_message(target_id, self.username, "image", path, is_me=True)
-                if batch is not None and started:
-                    batch.waiting.add(xid)
-                    self._caption_batches[xid] = batch
-            if batch is not None and not batch.waiting:      # tidak ada pengiriman yang berjalan
-                self._finish_caption(target_id, caption, reply, True)
+                    self.net.send_group_file(target_id, members, path, transfer_id=xid, image_preview=preview)
+                else:
+                    self.net.send_broadcast_file(members, path, transfer_id=xid, image_preview=preview)
             return
 
-        # Private: satu thread, gambar satu per satu (urutan bubble tetap), lalu caption.
+        # Private: satu thread, gambar satu per satu, lalu caption.
         job_id = uuid.uuid4().hex
         if caption:
             self._caption_jobs[job_id] = (caption, reply)
 
-        def worker(tid=target_id, items=list(paths), job=job_id, has_caption=bool(caption)):
+        def worker():
             any_ok = False
-            for path in items:
-                ok = self.net.send_file(tid, path)
+            for xid, path, preview in items:
+                try:
+                    ok = self.net.send_file(target_id, path, transfer_id=xid, image_preview=preview)
+                except Exception as e:
+                    userdata.log_exception(f"Could not send image {os.path.basename(path)!r}", e, "WARN")
+                    ok = False
                 any_ok = any_ok or ok
-                self.signals.file_send_done.emit(tid, path, ok, "")
-            if has_caption:
-                self.signals.caption_ready.emit(tid, job, any_ok)
+                self.signals.file_send_done.emit(target_id, path, ok, xid)
+            if caption:
+                self.signals.caption_ready.emit(target_id, job_id, any_ok)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -240,6 +307,10 @@ class AttachmentMixin:
 
     def _finish_caption(self, target_id: str, text: str, reply, any_ok: bool):
         if any_ok:
+            kind = classify_target(target_id)
+            if (kind == "group" and target_id not in self.active_groups) or (
+                    kind == "broadcast_custom" and target_id not in self.active_broadcasts):
+                return
             self._deliver_text(target_id, text, reply)
             if reply is not None and self.reply_target is reply:
                 self._cancel_reply()
@@ -278,43 +349,60 @@ class AttachmentMixin:
 
     def _open_folder_dialog(self):
         self._set_folder_mode(False)
-        if not self.active_peer_id:
+        target_id = self.active_peer_id
+        if not target_id:
             QMessageBox.information(self, "Info", "Select a contact before sending a folder.")
             return
         folder = QFileDialog.getExistingDirectory(self, "Select a folder to send", "")
-        if folder and self.active_peer_id:
-            self._send_folder_to_active(folder)
+        if folder:
+            self._send_folder_to_active(folder, target_id=target_id)
 
     def _open_file_dialog(self):
         self._set_folder_mode(False)
-        if not self.active_peer_id:
+        target_id = self.active_peer_id
+        if not target_id:
             QMessageBox.information(self, "Info", "Select a contact before sending a file.")
             return
         filepath, _ = QFileDialog.getOpenFileName(
             self, "Select a file to send", "",
             "All Files (*);;Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)"
         )
-        if not (filepath and self.active_peer_id):
+        if not filepath:
             return
-        self._send_file_to_active(filepath)
+        self._send_file_to_active(filepath, target_id=target_id)
 
-    def _send_file_to_active(self, filepath: str):
+    def _send_file_to_active(self, filepath: str, target_id: str = None):
         """Dari file picker dan drag-drop. Gambar masuk ke pratinjau dulu (dikirim lewat tombol
         kirim / Enter, boleh dengan caption); file lain langsung dikirim sebagai bubble file
         dengan bar progres."""
-        if is_image_file(filepath):
-            self._stage_images([filepath])
+        target_id = target_id or self.active_peer_id
+        if not target_id:
             return
-        self._send_non_image_file(classify_target(self.active_peer_id), filepath)
+        if is_image_file(filepath):
+            self._stage_images([filepath], target_id=target_id)
+            return
+        self._send_non_image_file(classify_target(target_id), filepath, target_id=target_id)
 
     def _send_non_image_file(self, kind: str, filepath: str, target_id: str = None,
                              is_voicenote: bool = False):
+        def _cleanup_rejected_voice():
+            if is_voicenote and filepath:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+
         target_id = target_id or self.active_peer_id
         if kind == "group" and not self._check_group_file_allowed(target_id, filepath):
+            _cleanup_rejected_voice()
+            return
+        if kind == "group" and hasattr(self, "_check_group_slow_mode") and not self._check_group_slow_mode(target_id):
+            _cleanup_rejected_voice()
             return
         try:
             size = os.path.getsize(filepath)
         except OSError:
+            _cleanup_rejected_voice()
             QMessageBox.warning(self, "File unreadable", "This file could not be read, so it was not sent.")
             return
         transfer_id = uuid.uuid4().hex
@@ -336,7 +424,11 @@ class AttachmentMixin:
                                          transfer_id=transfer_id, is_voicenote=is_voicenote)
         else:
             def worker(tid=target_id, path=filepath, xid=transfer_id):
-                ok = self.net.send_file(tid, path, transfer_id=xid, is_voicenote=is_voicenote)
+                ok = False
+                try:
+                    ok = self.net.send_file(tid, path, transfer_id=xid, is_voicenote=is_voicenote)
+                except Exception as exc:
+                    userdata.log(f"[WARN] send_file worker failed: {type(exc).__name__}: {exc}")
                 self.signals.file_send_done.emit(tid, path, ok, xid)
 
             threading.Thread(target=worker, daemon=True).start()
@@ -362,6 +454,10 @@ class AttachmentMixin:
         if not scan.files:
             QMessageBox.information(self, "Empty folder", "This folder has no files to send.")
             return
+        if not self._check_group_file_allowed(target_id, total_bytes=scan.total):
+            return
+        if hasattr(self, "_check_group_slow_mode") and not self._check_group_slow_mode(target_id):
+            return
         if scan.skipped:
             QMessageBox.information(
                 self, "Some items skipped",
@@ -386,7 +482,11 @@ class AttachmentMixin:
             self.net.send_broadcast_folder(self._members_for(kind, target_id), folder, transfer_id=transfer_id)
         else:
             def worker(tid=target_id, path=folder, xid=transfer_id):
-                ok = self.net.send_folder(tid, path, transfer_id=xid)
+                ok = False
+                try:
+                    ok = self.net.send_folder(tid, path, transfer_id=xid)
+                except Exception as exc:
+                    userdata.log(f"[WARN] send_folder worker failed: {type(exc).__name__}: {exc}")
                 self.signals.file_send_done.emit(tid, path, ok, xid)
 
             threading.Thread(target=worker, daemon=True).start()

@@ -90,14 +90,17 @@ class VerifyKeyDialog(QDialog):
     # ------------------------------------------------------------------
     def _on_text_changed(self, text: str):
         """Otomatis: begitu tempelan terbaca utuh sebagai sidik jari, langsung dicocokkan."""
-        self.result.setText("")
-        if parse_fingerprint(text):
+        normalized = parse_fingerprint(text)
+        if not normalized or normalized != self._last_attempt:
+            self._last_attempt = None
+            self.result.setText("")
+        if normalized:
             self._attempt()
 
     def _attempt(self):
         text = self.edit.text().strip()
         normalized = parse_fingerprint(text)
-        if normalized and normalized == self._last_attempt:
+        if normalized and normalized == self._last_attempt and self.result.text():
             return                       # tempelan yang sama sudah diproses (cegah aksi ganda)
         self._last_attempt = normalized
         verdict = self._verify(text) if normalized else "invalid"

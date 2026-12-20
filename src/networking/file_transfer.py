@@ -68,6 +68,9 @@ class FileTransferService:
         self._profile.stop()
 
     def _emit_progress(self, **event):
+        peer_id = event.get("peer_id")
+        if peer_id and event.get("state") in ("transferring", "done"):
+            self.ctx.note_peer_activity(peer_id)
         callback = self.ctx.callbacks.on_file_progress
         if callback:
             try:
@@ -81,12 +84,12 @@ class FileTransferService:
         return self._offers.request_file(peer_id, transfer_id)
 
     def accept_file_offer(self, peer_id: str, transfer_id: str, save_path: str,
-                          fallback_ip: str = None, auto: bool = False):
+                          auto: bool = False, claim_unique: bool = False):
         return self._offers.accept_file_offer(peer_id, transfer_id, save_path,
-                                              fallback_ip=fallback_ip, auto=auto)
+                                              auto=auto, claim_unique=claim_unique)
 
-    def reject_file_offer(self, peer_id: str, transfer_id: str, fallback_ip: str = None):
-        return self._offers.reject_file_offer(peer_id, transfer_id, fallback_ip=fallback_ip)
+    def reject_file_offer(self, peer_id: str, transfer_id: str):
+        return self._offers.reject_file_offer(peer_id, transfer_id)
 
     # ------------------------------------------------------------------
     # Foto profil
@@ -95,6 +98,9 @@ class FileTransferService:
 
     def request_pp_if_stale(self, peer_id: str):
         self._profile.request_pp_if_stale(peer_id)
+
+    def retry_missing_pp_once(self, peer_id: str) -> bool:
+        return self._profile.retry_missing_pp_once(peer_id)
 
     def broadcast_pp_update(self):
         self._profile.broadcast_pp_update()
@@ -105,19 +111,19 @@ class FileTransferService:
     # ------------------------------------------------------------------
     # Pengiriman file & folder
     def send_file(self, peer_id: str, filepath: str, is_pp: bool = False, transfer_id: str = None,
-                  is_voicenote: bool = False) -> bool:
+                  is_voicenote: bool = False, image_preview: str = "") -> bool:
         return self._sender.send_file(peer_id, filepath, is_pp=is_pp, transfer_id=transfer_id,
-                                      is_voicenote=is_voicenote)
+                                      is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_group_file(self, group_id: str, members_ids: list, filepath: str, transfer_id: str = None,
-                        is_voicenote: bool = False):
+                        is_voicenote: bool = False, image_preview: str = ""):
         self._sender.send_group_file(group_id, members_ids, filepath, transfer_id=transfer_id,
-                                     is_voicenote=is_voicenote)
+                                     is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_broadcast_file(self, target_ips: list, filepath: str, transfer_id: str = None,
-                            is_voicenote: bool = False):
+                            is_voicenote: bool = False, image_preview: str = ""):
         self._sender.send_broadcast_file(target_ips, filepath, transfer_id=transfer_id,
-                                         is_voicenote=is_voicenote)
+                                         is_voicenote=is_voicenote, image_preview=image_preview)
 
     def send_folder(self, peer_id: str, folder: str, transfer_id: str = None) -> bool:
         return self._sender.send_folder(peer_id, folder, transfer_id=transfer_id)

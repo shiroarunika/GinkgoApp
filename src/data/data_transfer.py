@@ -21,7 +21,9 @@ cache thumbnail, dan file yang kita terima (Documents\\GinkgoApp, milik pengguna
 Modul ini hanya memakai stdlib + userdata di level modul; vault dan cryptography diimpor saat
 dipakai, jadi apply_pending_import_early() aman dipanggil paling awal.
 """
+import configparser
 import hashlib
+import io
 import json
 import os
 import re
@@ -70,9 +72,83 @@ _PLAN = "plan.json"
 BACKUPS_DIR = os.path.join(userdata.DATA_DIR, "backups")
 
 
-class _Spool(tempfile.SpooledTemporaryFile):
-    """SpooledTemporaryFile sebelum Python 3.11 tidak punya seekable()/readable()/writable() yang
-    dipanggil zipfile (AttributeError saat membuka cadangan terenkripsi). Dilengkapi di sini."""
+_MUST_ENCRYPT_ROOT = frozenset({"secrets.dat", "peers.json", "fixed_groups.json", "peer_prefs.json"})
+# Security-sensitive config keys stripped when importing an unauthenticated plaintext .zip
+_PLAIN_IMPORT_BLOCKED_OPTIONS = (
+    ("security", "ignore_key_change"),
+    ("security", "require_signed"),
+    ("security", "require_signed_discovery"),
+    ("security", "forward_secrecy"),
+    ("security", "allow_ip_roaming"),
+    ("security", "allow_broadcast_discovery"),
+    ("paste", "unc_advanced"),
+    ("paste", "unc_mode"),
+    ("transfer", "auto_accept_safe_files"),
+    ("groups", "invite_mode"),
+)
+
+
+def _must_encrypt_rel(rel: str) -> bool:
+    return rel in _MUST_ENCRYPT_ROOT or rel.startswith("history/")
+
+
+def _sanitize_imported_config(text: str, data_dir: str, *, encrypted_backup: bool) -> str:
+    """Validate imported config.conf: always strip UNC/external pp_path; for unencrypted .zip
+    backups also strip security-downgrade overrides that could have been tampered with."""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except Exception:
+        return text
+    changed = False
+    if parser.has_option("rootacc", "pp_path"):
+        pp = parser.get("rootacc", "pp_path", fallback="").strip()
+        bad_pp = False
+        if not pp or pp.startswith("\\\\") or pp.startswith("//"):
+            bad_pp = True
+        else:
+            try:
+                prof_dir = os.path.normcase(os.path.abspath(os.path.join(data_dir, "profile")))
+                pp_abs = os.path.normcase(os.path.abspath(pp))
+                bad_pp = os.path.commonpath([pp_abs, prof_dir]) != prof_dir
+            except ValueError:
+                bad_pp = True
+        if bad_pp:
+            parser.remove_option("rootacc", "pp_path")
+            changed = True
+    if not encrypted_backup:
+        for sec, opt in _PLAIN_IMPORT_BLOCKED_OPTIONS:
+            if parser.has_option(sec, opt):
+                parser.remove_option(sec, opt)
+                changed = True
+    if not changed:
+        return text
+    buf = io.StringIO()
+    parser.write(buf)
+    return buf.getvalue()
+
+
+class _Spool:
+    """Seekable backup decryption buffer: stays in RAM up to `max_size`, then spills to an
+    ephemerally ChaCha20-Poly1305-encrypted TemporaryFile inside DATA_DIR (never plaintext %TEMP%)."""
+
+    _PAGE_SIZE = 65536
+    _DISK_PAGE = _PAGE_SIZE + TAG_LEN
+
+    def __init__(self, max_size: int = SPOOL_MAX, spill_dir: str = None):
+        self._max_size = max_size
+        self._dir = spill_dir or userdata.DATA_DIR
+        self._mem = io.BytesIO()
+        self._fp = None
+        self._aead = None
+        self._salt = b""
+        self._tail = bytearray()
+        self._page_count = 0
+        self._finalized = False
+        self._length = 0
+        self._pos = 0
+        self._cache_idx = -1
+        self._cache_data = b""
 
     def seekable(self) -> bool:
         return True
@@ -82,6 +158,129 @@ class _Spool(tempfile.SpooledTemporaryFile):
 
     def writable(self) -> bool:
         return True
+
+    def _rollover(self):
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        os.makedirs(self._dir, exist_ok=True)
+        self._fp = tempfile.TemporaryFile(dir=self._dir)
+        self._aead = ChaCha20Poly1305(os.urandom(32))
+        self._salt = os.urandom(4)
+        existing = self._mem.getvalue()
+        self._mem.close()
+        self._mem = None
+        self._write_spilled(existing)
+
+    def _encrypt_page(self, idx: int, plain: bytes):
+        nonce = self._salt + struct.pack(">Q", idx)
+        aad = struct.pack(">Q", idx)
+        self._fp.seek(idx * self._DISK_PAGE)
+        self._fp.write(self._aead.encrypt(nonce, plain, aad))
+
+    def _write_spilled(self, data: bytes):
+        self._tail += data
+        while len(self._tail) >= self._PAGE_SIZE:
+            page = bytes(self._tail[:self._PAGE_SIZE])
+            del self._tail[:self._PAGE_SIZE]
+            self._encrypt_page(self._page_count, page)
+            self._page_count += 1
+
+    def _finalize_spilled(self):
+        if self._fp is not None and not self._finalized:
+            if self._tail:
+                self._encrypt_page(self._page_count, bytes(self._tail))
+                self._tail.clear()
+                self._page_count += 1
+            self._finalized = True
+
+    def write(self, data) -> int:
+        if not data:
+            return 0
+        b = bytes(data)
+        if self._fp is None:
+            if self._length + len(b) > self._max_size:
+                self._rollover()
+                self._write_spilled(b)
+            else:
+                self._mem.write(b)
+        else:
+            self._write_spilled(b)
+        self._length += len(b)
+        self._pos = self._length
+        return len(b)
+
+    def tell(self) -> int:
+        return self._pos if self._fp is not None else self._mem.tell()
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self._fp is None:
+            pos = self._mem.seek(offset, whence)
+            self._pos = pos
+            return pos
+        self._finalize_spilled()
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._length + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        if target < 0:
+            raise ValueError("negative seek position")
+        self._pos = target
+        return self._pos
+
+    def _read_page(self, idx: int) -> bytes:
+        if idx == self._cache_idx:
+            return self._cache_data
+        start = idx * self._PAGE_SIZE
+        plain_len = min(self._PAGE_SIZE, self._length - start)
+        self._fp.seek(idx * self._DISK_PAGE)
+        ct = self._fp.read(plain_len + TAG_LEN)
+        nonce = self._salt + struct.pack(">Q", idx)
+        aad = struct.pack(">Q", idx)
+        plain = self._aead.decrypt(nonce, ct, aad)
+        self._cache_idx = idx
+        self._cache_data = plain
+        return plain
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fp is None:
+            data = self._mem.read(size)
+            self._pos = self._mem.tell()
+            return data
+        self._finalize_spilled()
+        if self._pos >= self._length or size == 0:
+            return b""
+        remaining = self._length - self._pos if (size is None or size < 0) else min(size, self._length - self._pos)
+        chunks = []
+        while remaining > 0:
+            idx = self._pos // self._PAGE_SIZE
+            off = self._pos % self._PAGE_SIZE
+            page = self._read_page(idx)
+            take = min(remaining, len(page) - off)
+            if take <= 0:
+                break
+            chunks.append(page[off:off + take])
+            self._pos += take
+            remaining -= take
+        return b"".join(chunks)
+
+    def flush(self):
+        if self._fp is not None:
+            self._fp.flush()
+
+    def close(self):
+        self._cache_idx = -1
+        self._cache_data = b""
+        self._tail.clear()
+        self._aead = None
+        if self._mem is not None:
+            self._mem.close()
+            self._mem = None
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
 
 
 class DataTransferError(Exception):
@@ -116,8 +315,8 @@ def _parse_header(header: bytes):
         raise DataTransferError("Unsupported backup format.")
     if not (12 <= log2n <= 22 and 1 <= r <= 32 and 1 <= p <= 8 and 12 <= chunk_log2 <= 24):
         raise DataTransferError("The backup file header is invalid.")
-    if 128 * (1 << log2n) * r > MAX_KDF_MEMORY:
-        raise DataTransferError("The backup file asks for too much memory to open.")
+    if 128 * (1 << log2n) * r * p > MAX_KDF_MEMORY:
+        raise DataTransferError("The backup file asks for too much memory or CPU to open.")
     return log2n, r, p, chunk_log2, header[len(MAGIC) + 6:HEADER_LEN]
 
 
@@ -237,10 +436,17 @@ def _safe_relpath(rel):
     return None
 
 
+def _valid_source_dir(old_dir: str) -> bool:
+    if not isinstance(old_dir, str):
+        return False
+    cleaned = old_dir.strip().rstrip("/\\")
+    return len(cleaned) >= 6 and ("/" in cleaned or "\\" in cleaned)
+
+
 def _make_remapper(old_dir: str, new_dir: str):
     """Fungsi str -> str yang mengganti awalan folder data LAMA dengan yang BARU (path absolut di histori
     dan config menunjuk ke folder data PC asal). None bila sama atau tidak diketahui."""
-    if not old_dir or not new_dir:
+    if not _valid_source_dir(old_dir) or not new_dir:
         return None
     old_clean = old_dir.rstrip("/\\")
     new_base = new_dir.rstrip("/\\")
@@ -267,10 +473,23 @@ def _remap_json(obj, remap):
 
 
 def _remap_text(text: str, old_dir: str, new_dir: str) -> str:
+    if not _valid_source_dir(old_dir):
+        return text
     old_clean = old_dir.rstrip("/\\")
     new_base = new_dir.rstrip("/\\")
     pattern = re.compile("|".join(re.escape(v) for v in {old_clean, old_clean.replace("\\", "/")}), re.I)
     return pattern.sub(lambda _m: new_base, text)
+
+
+def _is_reparse_or_link(path: str) -> bool:
+    """True for symlinks AND Windows NTFS directory junctions (which os.path.islink misses on Python 3.10)."""
+    if os.path.islink(path):
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        return bool(attrs & 0x0400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return True
 
 
 # ======================================================================
@@ -281,17 +500,19 @@ def _collect_files():
     items = []
     for name in ROOT_FILES:
         full = os.path.join(root, name)
-        if os.path.isfile(full) and not os.path.islink(full):
+        if os.path.isfile(full) and not _is_reparse_or_link(full):
             items.append((name, full))
     for folder in ROOT_DIRS:
         base = os.path.join(root, folder)
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames.sort()
+        if not os.path.isdir(base) or _is_reparse_or_link(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not _is_reparse_or_link(os.path.join(dirpath, d)))
             for fname in sorted(filenames):
                 if fname.endswith(".tmp") or ".corrupt-" in fname:
                     continue
                 full = os.path.join(dirpath, fname)
-                if os.path.islink(full) or not os.path.isfile(full):
+                if _is_reparse_or_link(full) or not os.path.isfile(full):
                     continue
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
                 if _safe_relpath(rel) is not None:
@@ -317,10 +538,12 @@ def export_data(dest_path: str, password: str = "") -> dict:
     encrypted = bool(password)
     items = _collect_files()
     entries, skipped, total = [], [], 0
-    tmp_path = dest_path + ".part"
+    dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".ginkgo_exp_", suffix=".part")
 
     try:
-        with open(tmp_path, "wb") as fp:
+        with os.fdopen(fd, "wb") as fp:
             if encrypted:
                 salt = os.urandom(SALT_LEN)
                 header = _make_header(salt)
@@ -416,7 +639,11 @@ class Archive:
         if info.file_size > MAX_MANIFEST_BYTES:
             raise DataTransferError("The backup manifest is too large.")
         try:
-            manifest = json.loads(self._zip.read(info).decode("utf-8"))
+            with self._zip.open(info) as mf:
+                raw_manifest = mf.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > MAX_MANIFEST_BYTES:
+                raise DataTransferError("The backup manifest is too large.")
+            manifest = json.loads(raw_manifest.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise DataTransferError("The backup manifest is damaged.") from None
         if not isinstance(manifest, dict) or manifest.get("app") != APP_NAME:
@@ -486,7 +713,17 @@ class Archive:
                 if len(data) != f["size"] or hashlib.sha256(data).hexdigest() != f["sha256"]:
                     raise DataTransferError(f"The backup is damaged ({rel} failed its integrity check).")
 
-                if remap is not None:
+                if rel == "config.conf":
+                    try:
+                        text = data.decode("utf-8")
+                        if remap is not None:
+                            text = _remap_text(text, old_dir, userdata.DATA_DIR)
+                        text = _sanitize_imported_config(text, userdata.DATA_DIR,
+                                                         encrypted_backup=self.encrypted)
+                        data = text.encode("utf-8")
+                    except UnicodeDecodeError as _exc:
+                        userdata.log_ignored("stage", _exc)
+                elif remap is not None:
                     if rel == "peers.json" or (rel.startswith("history/") and rel.endswith(".json")):
                         try:
                             obj = json.loads(data.decode("utf-8-sig"))
@@ -494,14 +731,10 @@ class Archive:
                                               separators=(",", ":")).encode("utf-8")
                         except (ValueError, UnicodeDecodeError) as _exc:
                             userdata.log_ignored("stage", _exc)
-                    elif rel == "config.conf":
-                        try:
-                            data = _remap_text(data.decode("utf-8"), old_dir, userdata.DATA_DIR).encode("utf-8")
-                        except UnicodeDecodeError as _exc:
-                            userdata.log_ignored("stage", _exc)
 
                 target = os.path.join(staged_root, *rel.split("/"))
-                userdata.atomic_write_bytes(target, vault.encrypt(data) if f["enc"] else data)
+                encrypt_file = f["enc"] or _must_encrypt_rel(rel)
+                userdata.atomic_write_bytes(target, vault.encrypt(data) if encrypt_file else data)
                 written.append(rel)
             plan = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "files": written,
                     "backup_created": self.info["created"], "source_dir": old_dir}
@@ -527,6 +760,19 @@ def pending_import_info():
 
 def discard_pending_import():
     shutil.rmtree(PENDING_DIR, ignore_errors=True)
+
+
+def _prune_old_backups(keep: int = 2):
+    """Keep only the most recent `keep` pre-import backups so old secrets/histories don't linger indefinitely."""
+    try:
+        entries = sorted(
+            (n for n in os.listdir(BACKUPS_DIR) if n.startswith("pre-import-")),
+            reverse=True,
+        )
+    except OSError:
+        return
+    for old_name in entries[keep:]:
+        shutil.rmtree(os.path.join(BACKUPS_DIR, old_name), ignore_errors=True)
 
 
 def apply_pending_import_early():
@@ -564,6 +810,7 @@ def apply_pending_import_early():
         for name in names:
             os.replace(os.path.join(PENDING_DIR, _STAGED, name), os.path.join(userdata.DATA_DIR, name))
         shutil.rmtree(PENDING_DIR, ignore_errors=True)
+        _prune_old_backups(keep=2)
     except Exception as e:
         userdata.log(f"[ERROR] Applying the data import failed, restoring the old data: {type(e).__name__}: {e}")
         for name in names:

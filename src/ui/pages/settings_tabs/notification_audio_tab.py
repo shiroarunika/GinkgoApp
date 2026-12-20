@@ -1,7 +1,7 @@
 """Notification and Audio settings tab mixins."""
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QGridLayout, QLabel, QMessageBox, QSlider, QVBoxLayout, QWidget,
 )
@@ -52,29 +52,42 @@ class NotificationAudioTabMixin:
         scroll, root = make_scroll_pane()
         root.addWidget(page_title("Audio"))
 
-        self._build_audio_sections(root, add_divider=False)
+        audio_ok = self._build_audio_sections(root, add_divider=False)
 
         sec_vol = _begin_section(root, "Microphone volume")
+        self._mic_vol_timer = QTimer(self)
+        self._mic_vol_timer.setSingleShot(True)
+        self._mic_vol_timer.setInterval(250)
+        self._mic_vol_timer.timeout.connect(self._commit_mic_volume)
         self.slider_mic_vol, self.lbl_mic_vol = self._make_volume_row(
             sec_vol,
             configreader.get_mic_volume(),
             self._on_mic_volume_changed,
             "Adjusts microphone input gain for voice calls and voice messages.",
+            on_released=self._commit_mic_volume,
         )
 
         sec_spk = _begin_section(root, "Speaker volume")
+        self._spk_vol_timer = QTimer(self)
+        self._spk_vol_timer.setSingleShot(True)
+        self._spk_vol_timer.setInterval(250)
+        self._spk_vol_timer.timeout.connect(self._commit_speaker_volume)
         self.slider_speaker_vol, self.lbl_speaker_vol = self._make_volume_row(
             sec_spk,
             configreader.get_speaker_volume(),
             self._on_speaker_volume_changed,
             "Adjusts speaker output volume for voice calls and voice messages",
+            on_released=self._commit_speaker_volume,
         )
+        if not audio_ok:
+            self.slider_mic_vol.setEnabled(False)
+            self.slider_speaker_vol.setEnabled(False)
 
         root.addStretch(1)
         return scroll
 
     @staticmethod
-    def _make_volume_row(section: QVBoxLayout, initial: int, on_changed, hint: str):
+    def _make_volume_row(section: QVBoxLayout, initial: int, on_changed, hint: str, on_released=None):
         row = QGridLayout()
         row.setColumnStretch(0, 1)
         slider = QSlider(Qt.Orientation.Horizontal)
@@ -83,6 +96,8 @@ class NotificationAudioTabMixin:
         slider.setPageStep(10)
         slider.setValue(initial)
         slider.valueChanged.connect(on_changed)
+        if on_released is not None:
+            slider.sliderReleased.connect(on_released)
 
         lbl = QLabel(f"{initial}%")
         lbl.setFont(qfont("SemiBold", 10))
@@ -120,7 +135,8 @@ class NotificationAudioTabMixin:
     # Notification handlers
     def _toggle_notification(self, enabled: bool):
         try:
-            configreader.set_notification_enabled(enabled)
+            self._run_config_setter("notification", "windows_notification_enabled",
+                                    lambda: configreader.set_notification_enabled(enabled))
             configreader.notification_enabled = enabled
         except Exception as e:
             self._refresh_switches()
@@ -131,14 +147,16 @@ class NotificationAudioTabMixin:
 
     def _set_notification_sound(self, enabled: bool):
         try:
-            configreader.set_notification_sound_enabled(enabled)
+            self._run_config_setter("notification", "sound_enabled",
+                                    lambda: configreader.set_notification_sound_enabled(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the notification sound setting:\n{e}")
 
     def _set_call_ringtone(self, enabled: bool):
         try:
-            configreader.set_call_ringtone_enabled(enabled)
+            self._run_config_setter("notification", "call_ringtone_enabled",
+                                    lambda: configreader.set_call_ringtone_enabled(enabled))
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the call ringtone setting:\n{e}")
@@ -199,7 +217,8 @@ class NotificationAudioTabMixin:
             btn = small_button(btn_text)
             btn.setFixedHeight(AUDIO_BOX_HEIGHT)
             btn.clicked.connect(lambda _c=False, k=kind: self._import_sound(k))
-            if self._sound_player is None:
+            row_player = self._ringtone_player if kind == "ringtone" else self._sound_player
+            if row_player is None:
                 btn.setEnabled(False)
                 btn.setToolTip("Audio is not available in this build.")
 
@@ -210,9 +229,7 @@ class NotificationAudioTabMixin:
             self._sound_import_btns[kind] = btn
 
         self.combo_sound = self._sound_combos["message"]
-        self.combo_ringtone = self._sound_combos["ringtone"]
         self.btn_import_sound = self._sound_import_btns["message"]
-        self.btn_import_ringtone = self._sound_import_btns["ringtone"]
         section.addLayout(grid)
 
         section.addWidget(_hint_label(
@@ -262,75 +279,97 @@ class NotificationAudioTabMixin:
         combo.setToolTip(combo.currentText())
         self._preview_current_sound(kind)
 
+    def _set_sound_controls_enabled(self, enabled: bool):
+        for combo in getattr(self, "_sound_combos", {}).values():
+            combo.setEnabled(enabled)
+        for kind, btn in getattr(self, "_sound_import_btns", {}).items():
+            row_player = self._ringtone_player if kind == "ringtone" else self._sound_player
+            btn.setEnabled(enabled and row_player is not None)
+
     def _on_sound_delete(self, kind: str, name: str):
-        player, _get_choice, _set_choice = self._sound_backend(kind)
-        if player is not None:
-            player.stop()
-            player.preload(None)
-            QApplication.processEvents()
+        if getattr(self, "_sound_op_busy", False):
+            return
+        self._sound_op_busy = True
+        self._set_sound_controls_enabled(False)
         try:
-            notif_sound.delete_sound(name, kind=kind)
-        except OSError as e:
-            userdata.log_exception("Deleting a notification sound failed", e)
-            QMessageBox.critical(self, "Notification sound", f"The sound could not be deleted:\n{e}")
-        if player is not None:
-            player.preload_current()
-        self._refresh_sound_combo(kind)
+            player, _get_choice, _set_choice = self._sound_backend(kind)
+            if player is not None:
+                player.stop()
+                player.preload(None)
+            try:
+                notif_sound.delete_sound(name, kind=kind)
+            except OSError as e:
+                userdata.log_exception("Deleting a notification sound failed", e)
+                QMessageBox.critical(self, "Notification sound", f"The sound could not be deleted:\n{e}")
+            if player is not None:
+                player.preload_current()
+            self._refresh_sound_combo(kind)
+        finally:
+            self._sound_op_busy = False
+            self._set_sound_controls_enabled(True)
 
     def _import_sound(self, kind: str = "message"):
-        start = os.path.join(os.path.expanduser("~"), "Music")
-        if not os.path.isdir(start):
-            start = os.path.expanduser("~")
-        dialog_title = "Import call ringtone" if kind == "ringtone" else "Import notification sound"
-        path, _ = QFileDialog.getOpenFileName(
-            self, dialog_title, start, notif_sound.file_dialog_filter()
-        )
-        if not path:
+        if getattr(self, "_sound_op_busy", False):
             return
-        problem = notif_sound.check_source(path, kind=kind)
-        duration = 0
-        if problem is None and self._sound_module is not None:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                duration = self._sound_module.probe_duration_ms(path)
-            finally:
-                QApplication.restoreOverrideCursor()
-            problem = notif_sound.check_duration(duration, kind=kind)
-        if problem:
-            QMessageBox.warning(self, dialog_title, problem)
-            return
-        _player, _get_choice, set_choice = self._sound_backend(kind)
+        self._sound_op_busy = True
+        self._set_sound_controls_enabled(False)
         try:
-            name = notif_sound.import_sound(path, kind=kind)
-            set_choice(name)
-        except (ValueError, OSError) as e:
-            userdata.log_exception("Importing a sound failed", e)
-            QMessageBox.critical(self, dialog_title, f"The sound could not be imported:\n{e}")
-            self._refresh_sound_combo(kind)
-            return
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"The sound was imported, but the choice could not be saved:\n{e}")
-            self._refresh_sound_combo(kind)
-            return
-        self._refresh_sound_combo(kind)
-        self._preview_current_sound(kind)
-        if notif_sound.will_be_trimmed(duration, kind=kind):
-            QMessageBox.information(
-                self, dialog_title,
-                f"This sound is {duration / 1000:.1f} seconds long. Only the first "
-                f"{notif_sound.MAX_PLAY_MS // 1000} seconds will be played."
+            start = os.path.join(os.path.expanduser("~"), "Music")
+            if not os.path.isdir(start):
+                start = os.path.expanduser("~")
+            dialog_title = "Import call ringtone" if kind == "ringtone" else "Import notification sound"
+            path, _ = QFileDialog.getOpenFileName(
+                self, dialog_title, start, notif_sound.file_dialog_filter()
             )
+            if not path:
+                return
+            problem = notif_sound.check_source(path, kind=kind)
+            duration = 0
+            if problem is None and self._sound_module is not None:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    duration = self._sound_module.probe_duration_ms(path)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                problem = notif_sound.check_duration(duration, kind=kind)
+            if problem:
+                QMessageBox.warning(self, dialog_title, problem)
+                return
+            _player, _get_choice, set_choice = self._sound_backend(kind)
+            try:
+                name = notif_sound.import_sound(path, kind=kind)
+                set_choice(name)
+            except (ValueError, OSError) as e:
+                userdata.log_exception("Importing a sound failed", e)
+                QMessageBox.critical(self, dialog_title, f"The sound could not be imported:\n{e}")
+                self._refresh_sound_combo(kind)
+                return
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"The sound was imported, but the choice could not be saved:\n{e}")
+                self._refresh_sound_combo(kind)
+                return
+            self._refresh_sound_combo(kind)
+            self._preview_current_sound(kind)
+            if notif_sound.will_be_trimmed(duration, kind=kind):
+                QMessageBox.information(
+                    self, dialog_title,
+                    f"This sound is {duration / 1000:.1f} seconds long. Only the first "
+                    f"{notif_sound.MAX_PLAY_MS // 1000} seconds will be played."
+                )
+        finally:
+            self._sound_op_busy = False
+            self._set_sound_controls_enabled(True)
 
     # ------------------------------------------------------------------
     # Audio handlers
-    def _build_audio_sections(self, root: QVBoxLayout, add_divider: bool = True):
+    def _build_audio_sections(self, root: QVBoxLayout, add_divider: bool = True) -> bool:
         self._audio_rows = {}
         try:
             from ui.chat import voice
         except ImportError:
             sec_audio = _begin_section(root, "Audio devices", add_divider=add_divider)
             sec_audio.addWidget(_hint_label("Audio is not available in this build, so voice messages are disabled."))
-            return
+            return False
         sec_audio = _begin_section(root, "Audio devices", add_divider=add_divider)
         audio_grid = QGridLayout()
         audio_grid.setHorizontalSpacing(12)
@@ -357,8 +396,7 @@ class NotificationAudioTabMixin:
         self._media_devices = voice.make_device_watcher(self)
         self._media_devices.audioInputsChanged.connect(lambda: self._refresh_audio_row("input"))
         self._media_devices.audioOutputsChanged.connect(lambda: self._refresh_audio_row("output"))
-        for kind in ("input", "output"):
-            self._refresh_audio_row(kind)
+        return True
 
     def _refresh_audio_row(self, kind: str):
         from ui.chat import voice
@@ -386,14 +424,50 @@ class NotificationAudioTabMixin:
 
     def _on_mic_volume_changed(self, value: int):
         self.lbl_mic_vol.setText(f"{value}%")
+        timer = getattr(self, "_mic_vol_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self._commit_mic_volume()
+
+    def _commit_mic_volume(self):
+        timer = getattr(self, "_mic_vol_timer", None)
+        if timer is not None:
+            timer.stop()
+        value = int(self.slider_mic_vol.value())
+        if value == configreader.get_mic_volume():
+            return
         try:
-            configreader.set_mic_volume(value)
+            self._run_config_setter("audio", "mic_volume", lambda: configreader.set_mic_volume(value))
         except Exception as e:
+            saved = configreader.get_mic_volume()
+            self.slider_mic_vol.blockSignals(True)
+            self.slider_mic_vol.setValue(saved)
+            self.slider_mic_vol.blockSignals(False)
+            self.lbl_mic_vol.setText(f"{saved}%")
             userdata.log_exception("Saving mic volume failed", e)
 
     def _on_speaker_volume_changed(self, value: int):
         self.lbl_speaker_vol.setText(f"{value}%")
+        timer = getattr(self, "_spk_vol_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self._commit_speaker_volume()
+
+    def _commit_speaker_volume(self):
+        timer = getattr(self, "_spk_vol_timer", None)
+        if timer is not None:
+            timer.stop()
+        value = int(self.slider_speaker_vol.value())
+        if value == configreader.get_speaker_volume():
+            return
         try:
-            configreader.set_speaker_volume(value)
+            self._run_config_setter("audio", "speaker_volume", lambda: configreader.set_speaker_volume(value))
         except Exception as e:
+            saved = configreader.get_speaker_volume()
+            self.slider_speaker_vol.blockSignals(True)
+            self.slider_speaker_vol.setValue(saved)
+            self.slider_speaker_vol.blockSignals(False)
+            self.lbl_speaker_vol.setText(f"{saved}%")
             userdata.log_exception("Saving speaker volume failed", e)

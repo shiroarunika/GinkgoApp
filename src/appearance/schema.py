@@ -263,6 +263,9 @@ SCHEMA = {
         ("send_background",   "#1d4b94", "#1856b8", ("global", "topframe_bg"),       "send button"),
         ("send_hover",        "#255cb3", "#134799", ("topframe", "topframe_pointed_bg"), "send button when hovered"),
         ("send_pressed",      "#163b75", "#0f397d", None,                            "send button when pressed"),
+        ("urgent_send_background", "#d97706", "#ea580c", None, "urgent send button"),
+        ("urgent_send_hover",      "#f59e0b", "#f97316", None, "urgent send button when hovered"),
+        ("urgent_send_pressed",    "#b45309", "#c2410c", None, "urgent send button when pressed"),
     ]),
     "scrollbar": ("Scrollbar (chat, sidebar, settings)", [
         ("handle",       "#2c303a", "#c4cbd6", ("main_windowed", "btn_main_window_bg"),      "scroll handle"),

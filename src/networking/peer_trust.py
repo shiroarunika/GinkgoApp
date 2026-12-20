@@ -29,9 +29,11 @@ def conflict_locked(existing: dict, pk: str, xpk=None,
         existing["_pending_xpk"] = xpk
         existing["_pending_notified"] = now
         notify = True
-    elif pending == pk and now - existing.get("_pending_notified", now) >= renotify_cooldown:
-        existing["_pending_notified"] = now
-        notify = True
+    elif pending == pk:
+        last_notified = existing.get("_pending_notified")
+        if last_notified is None or now - last_notified >= renotify_cooldown:
+            existing["_pending_notified"] = now
+            notify = True
     return rejected("conflict", notify)
 
 
@@ -124,6 +126,13 @@ class PeerTrustManager:
                 "online": info.get("status") == STATUS_ONLINE,
                 "ip": info.get("ip") or "",
                 "pending_ip": info.get("_pending_ip") or "",
+                "has_fs": bool(info.get("_epk")),
+                "fs_bypass": bool(info.get("fs_bypass")),
+                "fs_verify_failed": bool(info.get("_fs_verify_failed")),
+                "has_xpk": bool(info.get("xpk")),
+                "ip_valid": bool(info.get("ip")) and info.get("ip_state") != "expired",
+                "epk_status": info.get("epk_status") or "unknown",
+                "pending_fs_downgrade": bool(info.get("_pending_fs_downgrade")),
             }
 
     def list_identity_peers(self) -> list:
@@ -134,9 +143,10 @@ class PeerTrustManager:
                 pubkey = info.get("pubkey")
                 pending_key = info.get("_pending_key")
                 pending_ip = info.get("_pending_ip")
+                pending_dg = bool(info.get("_pending_fs_downgrade"))
                 if info.get("blocked"):
                     category = "blocked"
-                elif pending_key or pending_ip:
+                elif pending_key or pending_ip or pending_dg:
                     category = "pending"
                 elif pubkey and info.get("key_state") == "trusted":
                     category = "trusted"
@@ -151,7 +161,11 @@ class PeerTrustManager:
                     "fingerprint": key_fingerprint(pubkey) if pubkey else "",
                     "pending_fingerprint": key_fingerprint(pending_key) if pending_key else "",
                     "pending_ip": pending_ip or "",
+                    "pending_fs_downgrade": pending_dg,
                     "verified": bool(info.get("key_verified")),
+                    "has_fs": bool(info.get("_epk")),
+                    "fs_bypass": bool(info.get("fs_bypass")),
+                    "epk_status": info.get("epk_status") or "unknown",
                 })
         return out
 

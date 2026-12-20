@@ -40,6 +40,21 @@ except Exception as _exc:   # noqa: BLE001 - ini tidak boleh menghalangi aplikas
     except Exception:
         pass
 
+# Deteksi instalasi baru (belum ada secrets.dat maupun secrets.conf lama) SEBELUM
+# config.reader diimpor, supaya secrets.dat tidak langsung dibuat sebelum Setup Wizard selesai.
+try:
+    from data import userdata as _ud_setup_check
+    _secrets_dat = os.path.join(_ud_setup_check.DATA_DIR, "secrets.dat")
+    _legacy_sec = _ud_setup_check.SECRETS_FILE
+    if (not os.path.exists(_secrets_dat)
+            and not os.path.exists(_legacy_sec)
+            and not os.path.exists(_legacy_sec + ".bak")):
+        os.environ["GINKGO_SETUP_MODE"] = "1"
+    else:
+        os.environ.pop("GINKGO_SETUP_MODE", None)
+except Exception:
+    pass
+
 # Dua modul ini ringan (hanya baca config dan definisi tema), jadi aman
 # diimpor di awal supaya splash bisa memakai warna dan font aplikasi.
 try:
@@ -263,8 +278,10 @@ def main() -> int:
         splash.set_step(2)
         _paint_now(app, splash)
         stage = STEPS[2]
-        userdata.log("Startup: building the main window and starting the network", "INFO")
-        window = MainWindow()
+        is_setup = os.environ.get("GINKGO_SETUP_MODE") == "1"
+        userdata.log("Startup: opening first-run setup" if is_setup
+                     else "Startup: building the main window and starting the network", "INFO")
+        window = MainWindow(setup_mode=is_setup)
 
         # Tahap 3: tampilkan jendela, lalu tutup splash.
         splash.set_step(3)
