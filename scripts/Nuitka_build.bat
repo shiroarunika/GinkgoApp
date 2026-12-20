@@ -56,26 +56,28 @@ if exist "%VENV_PY%" (
     )
 )
 
-if not exist "%VENV_PY%" (
-    call :find_base_python
-    if not defined BASE_PY (
-        echo [ERROR] Python 3 tidak ditemukan ^(atau hanya alias Microsoft Store^).
-        echo [ERROR] Install Python 3.10+ dari python.org atau pastikan ada di PATH.
-        goto :fail
-    )
-    echo [INFO] Menggunakan base Python: "%BASE_PY%"
-    "%BASE_PY%" --version
-    echo [INFO] Membuat .venv baru ^(proses venv + ensurepip biasanya 10-60 detik, mohon tunggu^)...
-    "%BASE_PY%" -m venv .venv || (
-        echo [ERROR] Gagal membuat virtual environment di .venv.
-        goto :fail
-    )
-    if not exist "%VENV_PY%" (
-        echo [ERROR] .venv selesai tanpa menghasilkan "%VENV_PY%".
-        goto :fail
-    )
-    echo [INFO] Virtual environment berhasil dibuat.
+if exist "%VENV_PY%" goto :venv_ready
+
+call :find_base_python
+if not defined BASE_PY (
+    echo [ERROR] Python 3 tidak ditemukan ^(atau hanya alias Microsoft Store^).
+    echo [ERROR] Install Python 3.10+ dari python.org atau pastikan ada di PATH.
+    goto :fail
 )
+echo [INFO] Menggunakan base Python: "%BASE_PY%"
+"%BASE_PY%" --version
+echo [INFO] Membuat .venv baru ^(proses venv + ensurepip biasanya 10-60 detik, mohon tunggu^)...
+"%BASE_PY%" -m venv .venv || (
+    echo [ERROR] Gagal membuat virtual environment di .venv.
+    goto :fail
+)
+if not exist "%VENV_PY%" (
+    echo [ERROR] .venv selesai tanpa menghasilkan "%VENV_PY%".
+    goto :fail
+)
+echo [INFO] Virtual environment berhasil dibuat.
+
+:venv_ready
 
 rem Tambahkan .venv\Scripts ke awal PATH (tanpa activate.bat yang rentan error di path ber-# / spasi).
 set "VIRTUAL_ENV=%CD%\.venv"
