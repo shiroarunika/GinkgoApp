@@ -6,6 +6,7 @@ terjadi adalah pemanggil (LanChatUI).
 """
 import os
 import time
+import weakref
 
 try:
     from shiboken6 import isValid as _qt_is_valid
@@ -20,9 +21,10 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from appearance import theme, qfont
+from appearance import qcolor_text, theme, qfont
 from utils import icons
 
+from .album import AlbumGridWidget
 from .bubble_media import _SeekSlider
 from .bubble_text import (
     EMOJI_INSET,
@@ -58,6 +60,8 @@ class ChatBubble(QWidget):
     # (Signal(dict) bisa mengubahnya jadi salinan), padahal penghapusan pesan
     # mencari pesan itu di daftar histori.
     reply_clicked = Signal(object)      # msg dict - tombol reply diklik
+    forward_requested = Signal(object)  # msg dict - menu forward diklik
+    select_requested = Signal(object)   # ChatBubble - pilih / toggle seleksi bubble
     quote_clicked = Signal(str)         # msg_id pesan yang dikutip - quote diklik
     delete_requested = Signal(object)   # msg dict - "Delete Message" dipilih
     open_link = Signal(str)             # href - link di dalam teks diklik
@@ -71,23 +75,28 @@ class ChatBubble(QWidget):
     poll_voted = Signal(object, list)   # msg dict, pilihan kita
     poll_details = Signal(object)       # msg dict - "View votes"
     react_clicked = Signal(object, QPoint)   # msg dict, posisi global untuk pill emoji
+    album_show_more = Signal(object, str)    # list[dict] album_msgs, highlight_msg_id
 
     def __init__(self, msg: dict, show_name: bool, avatar_pixmap, active_target_id: str,
-                 max_width: int, parent=None, poll_view=None):
+                 max_width: int, parent=None, poll_view=None, album_msgs=None):
         """
         msg              : dict pesan yang dirender
         show_name        : tampilkan avatar + nama pengirim (awal kelompok bubble)
         avatar_pixmap    : QPixmap avatar (boleh None kalau show_name False)
         active_target_id : id chat yang sedang aktif (menentukan perlu tidaknya nama pengirim)
         max_width        : lebar maksimum bubble dalam piksel
+        album_msgs       : daftar >=2 pesan gambar bila bubble ini adalah album collapse
         """
         super().__init__(parent)
-        self.msg = msg
+        self.album_msgs = list(album_msgs) if album_msgs and len(album_msgs) >= 2 else None
+        self.msg = self.album_msgs[-1] if self.album_msgs else msg
         self._poll_view = poll_view   # (my_id, admin_online, pilihan_tertunda, jumlah_anggota)
         self._poll_widget = None
         self._poll_layout = None
         self.status_label = None   # QLabel status ("Terkirim", dst.); None kalau tidak ada
         self.image_pixmap = None   # pixmap gambar yang ditampilkan; None kalau bukan gambar
+        self.album_pixmaps = []
+        self._album_grid = None
         self._image_label = None
         self._image_source = None
         self._image_controls = None
@@ -96,6 +105,11 @@ class ChatBubble(QWidget):
         self._max_width = max(int(max_width), MIN_BUBBLE_WIDTH)
         self._reply_btn = None
         self._react_btn = None
+        self._bubble_frame = None
+        self._quote_block = None
+        self._select_indicator = None
+        self._selection_mode = False
+        self._selected = False
         self._menu_areas = []      # widget yang dihitung sebagai "bubble" untuk klik kanan
         self._build(show_name, avatar_pixmap, active_target_id)
 
@@ -145,12 +159,14 @@ class ChatBubble(QWidget):
             name_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
             bubble_col.addWidget(name_lbl, alignment=bubble_align)
 
-        if reply_to:  # pesan ini adalah balasan
+        if reply_to:  # pesan ini adalah balasan / forward
             quote_block = self._build_quote_block(reply_to)
+            self._quote_block = quote_block
             self._menu_areas.append(quote_block)
             bubble_col.addWidget(quote_block, alignment=bubble_align)
 
         bubble_frame = QFrame()
+        self._bubble_frame = bubble_frame
         bubble_frame.setObjectName("bubbleFrame")
         bubble_frame.setStyleSheet(
             f"QFrame#bubbleFrame {{ background-color: {bg_color}; border: none; border-radius: 10px; }}"
@@ -161,13 +177,18 @@ class ChatBubble(QWidget):
         bubble_frame.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
         bubble_inner = QVBoxLayout(bubble_frame)
-        bubble_inner.setContentsMargins(10, 5, 10, 5)
+        if msg_type == "image":
+            bubble_inner.setContentsMargins(5, 5, 5, 5)
+        else:
+            bubble_inner.setContentsMargins(10, 5, 10, 5)
         bubble_inner.setSpacing(2)
 
         if msg_type == "poll" and self._poll_view:
             self._poll_layout = bubble_inner
             self._poll_widget = self._make_poll_widget(text_color)
             bubble_inner.addWidget(self._poll_widget)
+        elif self.album_msgs:
+            self._fill_album(bubble_inner)
         elif msg_type == "image":
             self._fill_image(bubble_inner, text_color)
         elif msg_type == "file" and msg.get("is_voice"):
@@ -197,6 +218,14 @@ class ChatBubble(QWidget):
         if msg.get("msg_id") and msg_type in ("text", "poll"):   # hanya pesan ber-ID sama di semua PC
             self._build_reaction_strip(bubble_frame, bubble_col)
 
+        # Indikator seleksi (tampil di sisi kiri saat mode pemilihan banyak pesan aktif)
+        self._select_indicator = QLabel("")
+        self._select_indicator.setFixedSize(22, 22)
+        self._select_indicator.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._select_indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._select_indicator.hide()
+        row_layout.addWidget(self._select_indicator, 0, Qt.AlignmentFlag.AlignVCenter)
+
         # Tombol reply (muncul saat hover di atas baris, ala Discord)
         self._reply_btn = self._build_reply_button(msg)
 
@@ -217,17 +246,21 @@ class ChatBubble(QWidget):
 
     # ------------------------------------------------------------------
     def _build_quote_block(self, reply_to: dict) -> QFrame:
+        is_forwarded = bool(reply_to.get("forwarded"))
         quote_frame = QFrame()
         quote_frame.setObjectName("quoteCard")
+        hover_rule = (
+            ""
+            if is_forwarded
+            else f"QFrame#quoteCard:hover {{ background-color: {theme.settings_button.hover}; }}"
+        )
         quote_frame.setStyleSheet(f"""
             QFrame#quoteCard {{
                 background-color: {theme.bubble.quote_background};
                 border: 1px solid {theme.border.divider};
                 border-radius: 10px;
             }}
-            QFrame#quoteCard:hover {{
-                background-color: {theme.settings_button.hover};
-            }}
+            {hover_rule}
         """)
         quote_frame.setMaximumWidth(self._max_width)
         quote_frame.setMinimumWidth(90)
@@ -237,22 +270,32 @@ class ChatBubble(QWidget):
         quote_layout.setSpacing(2)
 
         sender_name = (reply_to.get("sender") or "").strip()
-        if sender_name:
+        if is_forwarded:
+            header_text = f"↪  Forward from {sender_name}" if sender_name else "↪  Forwarded"
+            quote_sender_lbl = plain_label(header_text)
+            quote_sender_lbl.setFont(qfont("SemiBold", 9))
+            quote_sender_lbl.setStyleSheet(f"color: {theme.accent.link}; background: transparent;")
+            quote_layout.addWidget(quote_sender_lbl)
+        elif sender_name:
             quote_sender_lbl = plain_label(f"↩  {sender_name}")
             quote_sender_lbl.setFont(qfont("SemiBold", 9))
             quote_sender_lbl.setStyleSheet(f"color: {theme.accent.link}; background: transparent;")
             quote_layout.addWidget(quote_sender_lbl)
 
-        quote_text_lbl = plain_label(reply_to.get("preview", ""))
-        quote_text_lbl.setFont(qfont("Regular", 9))
-        quote_text_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
-        quote_text_lbl.setWordWrap(True)
-        quote_layout.addWidget(quote_text_lbl)
+        preview_text = reply_to.get("preview", "")
+        if preview_text or not is_forwarded:
+            quote_text_lbl = plain_label(preview_text)
+            quote_text_lbl.setFont(qfont("Regular", 9))
+            quote_text_lbl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
+            quote_text_lbl.setWordWrap(True)
+            quote_layout.addWidget(quote_text_lbl)
 
-        quote_frame.setCursor(Qt.CursorShape.PointingHandCursor)
-        target_msg_id = reply_to.get("msg_id")
-        quote_frame.mousePressEvent = self._on_left_click(
-            lambda mid=target_msg_id: self.quote_clicked.emit(mid or ""))
+        if not is_forwarded:
+            quote_frame.setCursor(Qt.CursorShape.PointingHandCursor)
+            target_msg_id = reply_to.get("msg_id")
+            me = weakref.ref(self)
+            quote_frame.mousePressEvent = self._on_left_click(
+                lambda mid=target_msg_id, ref=me: (b := ref()) is not None and b.quote_clicked.emit(mid or ""))
         return quote_frame
 
     def _make_poll_widget(self, color: str) -> PollWidget:
@@ -330,13 +373,44 @@ class ChatBubble(QWidget):
             lambda pos, lbl=text_lbl: self._show_context_menu(lbl.mapToGlobal(pos))
         )
 
+    def _fill_album(self, layout: QVBoxLayout):
+        grid = AlbumGridWidget(self.album_msgs, self._max_width, self.devicePixelRatioF(), self)
+        grid.image_clicked.connect(self._on_album_image_clicked)
+        grid.image_context_requested.connect(self._on_album_image_context)
+        grid.show_more_clicked.connect(self._on_album_show_more)
+        self._album_grid = grid
+        self.album_pixmaps = list(grid.pixmaps)
+        if self.album_pixmaps:
+            self.image_pixmap = self.album_pixmaps[0]
+        layout.addWidget(grid)
+
+    def _on_album_image_clicked(self, msg: dict):
+        path = (msg.get("content") or "").strip()
+        if path:
+            self.open_image.emit(path)
+
+    def _on_album_image_context(self, msg: dict, global_pos: QPoint):
+        self._show_context_menu(global_pos, target_msg=msg)
+
+    def _on_album_show_more(self):
+        if self.album_msgs:
+            self.album_show_more.emit(list(self.album_msgs), "")
+
+    def highlight_album_image(self, msg_id: str) -> bool:
+        """Sorot gambar spesifik di dalam album; False bila gambar berada di urutan ke-5+."""
+        if self._album_grid is None:
+            return False
+        return self._album_grid.highlight_msg(msg_id)
+
     def _fill_image(self, layout: QVBoxLayout, text_color: str):
         self._image_label = plain_label()
         self._image_label.setFont(qfont("Regular", 8))
         self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image_label.setStyleSheet(f"color: {text_color}; background: transparent;")
-        self._image_label.mousePressEvent = self._on_left_click(self._open_image)
-        layout.addWidget(self._image_label, alignment=Qt.AlignmentFlag.AlignLeft)
+        open_img = weakref.WeakMethod(self._open_image)
+        self._image_label.mousePressEvent = self._on_left_click(
+            lambda ref=open_img: (fn := ref()) is not None and fn())
+        layout.addWidget(self._image_label, alignment=Qt.AlignmentFlag.AlignHCenter)
         if not self.msg.get("transfer_id"):
             self._refresh_image()
             return
@@ -344,7 +418,7 @@ class ChatBubble(QWidget):
         row = QHBoxLayout(self._image_controls)
         row.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._image_controls)
-        self._fill_file_controls(row, QVBoxLayout(), self._max_width - 20)
+        self._fill_file_controls(row, QVBoxLayout(), self._max_width - 10)
 
     def _image_file_path(self) -> str:
         if self.msg.get("is_me") or self.msg.get("file_state", "done") == "done":
@@ -364,7 +438,7 @@ class ChatBubble(QWidget):
             return
         self._image_source = source
         label = self._image_label
-        max_width = min(THUMB_MAX, self._max_width - 20)
+        max_width = min(THUMB_MAX, self._max_width - 10)
         if path:
             thumb, size = load_thumbnail(path, self.devicePixelRatioF())
         else:
@@ -914,6 +988,59 @@ class ChatBubble(QWidget):
         reply_btn.hide()
         return reply_btn
 
+    def _can_forward(self, target_msg: dict = None) -> bool:
+        m = target_msg if target_msg is not None else self.msg
+        msg_type = m.get("type", "text")
+        if msg_type == "text":
+            return bool(m.get("content"))
+        if msg_type == "image":
+            return bool(m.get("content")) and (m.get("is_me") or m.get("file_state", "done") == "done")
+        if msg_type == "file" and not m.get("is_folder"):
+            path = m.get("content") or ""
+            return bool(path) and (m.get("is_me") or m.get("file_state", "done") == "done")
+        return False
+
+    def all_messages(self) -> list:
+        """Semua dict pesan yang diwakili bubble ini (1 untuk biasa, >=2 untuk album)."""
+        return list(self.album_msgs) if self.album_msgs else [self.msg]
+
+    def set_selection_state(self, active: bool, selected: bool = False):
+        """Aktifkan/nonaktifkan tampilan mode pemilihan (multi-select) pada bubble ini."""
+        self._selection_mode = bool(active)
+        self._selected = bool(active and selected)
+        if self._select_indicator is not None:
+            if active:
+                if self._selected:
+                    self._select_indicator.setText("✓")
+                    self._select_indicator.setStyleSheet(
+                        f"background-color: {theme.composer.send_background}; color: {theme.text.on_accent};"
+                        " border: none; border-radius: 11px; font-size: 9.5pt; font-weight: bold;"
+                    )
+                else:
+                    self._select_indicator.setText("")
+                    self._select_indicator.setStyleSheet(
+                        f"background: transparent; border: 2px solid {theme.text.muted}; border-radius: 11px;"
+                    )
+                self._select_indicator.show()
+            else:
+                self._select_indicator.hide()
+        for area in (self._bubble_frame, self._quote_block):
+            if area is not None:
+                area.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._selection_mode)
+        if self._selection_mode:
+            if self._reply_btn is not None:
+                self._reply_btn.hide()
+            if self._react_btn is not None:
+                self._react_btn.hide()
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        if self._selected:
+            r, g, b, _a = qcolor_text(theme.accent.link)
+            self.setStyleSheet(f"background-color: rgba({r}, {g}, {b}, 36); border-radius: 8px;")
+        else:
+            self.setStyleSheet("background: transparent;")
+
     # ------------------------------------------------------------------
     # Hover di baris manapun (termasuk bubble) menampilkan tombol reply -
     # dipasang di seluruh baris supaya area hover cukup luas.
@@ -1021,9 +1148,10 @@ class ChatBubble(QWidget):
             QTimer.singleShot(0, self, self._position_reaction_chip)
 
     def enterEvent(self, event):
-        self._reply_btn.show()
-        if self._react_btn is not None:
-            self._react_btn.show()
+        if not self._selection_mode:
+            self._reply_btn.show()
+            if self._react_btn is not None:
+                self._react_btn.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -1031,6 +1159,13 @@ class ChatBubble(QWidget):
         if self._react_btn is not None:
             self._react_btn.hide()
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if self._selection_mode and event.button() == Qt.MouseButton.LeftButton:
+            self.select_requested.emit(self)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     @staticmethod
     def _on_left_click(callback):
@@ -1046,6 +1181,8 @@ class ChatBubble(QWidget):
     # ------------------------------------------------------------------
     # Menu klik kanan: Copy (teks/gambar), Hapus Pesan, Reply
     def _on_context_requested(self, pos):
+        if self._selection_mode:
+            return
         child = self.childAt(pos)
         if child is None:
             return  # area kosong di samping bubble
@@ -1053,33 +1190,48 @@ class ChatBubble(QWidget):
             return  # avatar, nama pengirim, tombol reply, dst.
         self._show_context_menu(self.mapToGlobal(pos))
 
-    def _show_context_menu(self, global_pos):
-        msg_type = self.msg.get("type", "text")
+    def _show_context_menu(self, global_pos, target_msg: dict = None):
+        m = target_msg if target_msg is not None else self.msg
+        msg_type = m.get("type", "text")
         menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{ background-color: {theme.popup.background}; color: {theme.text.primary}; border: 1px solid {theme.border.default}; }}
-            QMenu::item:selected {{ background-color: {theme.popup.item_hover}; }}
-        """)
+        try:
+            menu.setStyleSheet(f"""
+                QMenu {{ background-color: {theme.popup.background}; color: {theme.text.primary}; border: 1px solid {theme.border.default}; }}
+                QMenu::item:selected {{ background-color: {theme.popup.item_hover}; }}
+            """)
 
-        can_copy_image = msg_type == "image" and self.image_pixmap is not None and self._image_file_path()
-        act_copy = menu.addAction("Copy") if msg_type == "text" or can_copy_image else None
-        act_delete = menu.addAction("Delete Message")
-        act_reply = menu.addAction("Reply")
+            img_path = (m.get("content") or "") if (m.get("is_me") or m.get("file_state", "done") == "done") else ""
+            can_copy_image = msg_type == "image" and bool(img_path) and (
+                self.album_msgs is not None or self.image_pixmap is not None
+            )
+            act_copy = menu.addAction("Copy") if msg_type == "text" or can_copy_image else None
+            act_reply = menu.addAction("Reply")
+            act_forward = menu.addAction("Forward") if self._can_forward(m) else None
+            act_select = menu.addAction("Select")
+            act_delete = menu.addAction("Delete Message")
 
-        chosen = menu.exec(global_pos)
+            chosen = menu.exec(global_pos)
+        finally:
+            if _qt_is_valid(menu):
+                menu.deleteLater()
         if chosen is None or not _qt_is_valid(self):
             return
         if chosen is act_copy:
-            self._copy_content()
+            self._copy_content(m)
         elif chosen is act_reply:
-            self.reply_clicked.emit(self.msg)
+            self.reply_clicked.emit(m)
+        elif chosen is act_forward:
+            self.forward_requested.emit(m)
+        elif chosen is act_select:
+            self.select_requested.emit(self)
         elif chosen is act_delete:
-            self.delete_requested.emit(self.msg)  # terakhir: pemanggil bisa merender ulang & membuang widget ini
+            self.delete_requested.emit(m)  # terakhir: pemanggil bisa merender ulang & membuang widget ini
 
-    def _copy_content(self):
-        content = self.msg.get("content", "")
-        if self.msg.get("type") == "image":
-            path = self._image_file_path()
+    def _copy_content(self, target_msg: dict = None):
+        m = target_msg if target_msg is not None else self.msg
+        content = m.get("content", "")
+        if m.get("type") == "image":
+            path = (m.get("content") or "") if (m.get("is_me") or m.get("file_state", "done") == "done") else ""
             if not path:
                 return
             pixmap = QPixmap(path)

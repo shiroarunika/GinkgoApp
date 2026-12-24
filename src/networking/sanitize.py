@@ -23,9 +23,11 @@ AUTO_ACCEPT_EXTENSIONS = frozenset({
 })
 PP_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")     # foto profil: hanya ini
 
-# Pesan suara: WAV PCM 16-bit mono 16 kHz dengan header kanonis 44 byte. Satu-satunya format yang
-# diterima (penerima memeriksa isinya, bukan nama file), maksimum 5 menit (= sekitar 9,6 MB).
-VOICE_SAMPLE_RATE = 16_000
+# Pesan suara: WAV PCM 16-bit mono (128 kbps = 8 kHz untuk rekaman baru; 16 kHz tetap diterima
+# untuk kompatibilitas rekaman lama) dengan header kanonis 44 byte, maksimum 5 menit.
+VOICE_SAMPLE_RATE = 16_000              # dipakai oleh Voice Call (jangan diubah)
+VOICENOTE_SAMPLE_RATE = 8_000           # 8 kHz * 16-bit mono = 128 kbps untuk Voice Note baru
+VOICENOTE_ALLOWED_RATES = (VOICENOTE_SAMPLE_RATE, VOICE_SAMPLE_RATE)
 VOICE_HEADER_BYTES = 44
 VOICE_MAX_SECONDS = 300
 VOICE_MAX_BYTES = VOICE_HEADER_BYTES + VOICE_MAX_SECONDS * VOICE_SAMPLE_RATE * 2
@@ -119,8 +121,8 @@ def safe_filename(name, default: str = "unknown_file") -> str:
 def sanitize_reply_to(raw):
     """
     Bersihkan data reply_to yang datang dari jaringan. Return dict dengan
-    kunci tetap (msg_id, sender_id, sender_name, preview), atau None kalau
-    data tidak valid / kosong.
+    kunci tetap (msg_id, sender_id, sender_name, preview, plus forwarded bila
+    pesan adalah forward), atau None kalau data tidak valid / kosong.
     """
     if not isinstance(raw, dict):
         return None
@@ -130,7 +132,9 @@ def sanitize_reply_to(raw):
         "sender_name": clean_str(raw.get("sender_name"), MAX_NAME_LEN),
         "preview": clean_str(raw.get("preview"), MAX_PREVIEW_LEN),
     }
-    if not clean["msg_id"] and not clean["preview"]:
+    if raw.get("forwarded"):
+        clean["forwarded"] = True
+    if not clean["msg_id"] and not clean["preview"] and not clean.get("forwarded"):
         return None
     return clean
 
@@ -159,19 +163,18 @@ def find_peer_photo(peer_id):
     return None
 
 
-def voicenote_duration_ms(path: str) -> int:
-    """Durasi (ms) pesan suara, atau -1 kalau file BUKAN pesan suara yang sah: harus WAV PCM 16-bit
-    mono 16 kHz berheader kanonis 44 byte, ukuran data cocok dengan ukuran file, maksimum 5 menit."""
+def _parse_voicenote_header(path: str):
+    """-> (sample_rate, data_len) bila WAV PCM 16-bit mono sah (8 kHz / 16 kHz), atau None."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
             head = f.read(VOICE_HEADER_BYTES)
     except OSError:
-        return -1
+        return None
     if len(head) < VOICE_HEADER_BYTES or size > VOICE_MAX_BYTES:
-        return -1
+        return None
     if head[0:4] != b"RIFF" or head[8:12] != b"WAVE" or head[12:16] != b"fmt " or head[36:40] != b"data":
-        return -1
+        return None
     fmt_len = int.from_bytes(head[16:20], "little")
     audio_fmt = int.from_bytes(head[20:22], "little")
     channels = int.from_bytes(head[22:24], "little")
@@ -180,12 +183,30 @@ def voicenote_duration_ms(path: str) -> int:
     align = int.from_bytes(head[32:34], "little")
     bits = int.from_bytes(head[34:36], "little")
     data_len = int.from_bytes(head[40:44], "little")
-    if (fmt_len != 16 or audio_fmt != 1 or channels != 1 or rate != VOICE_SAMPLE_RATE
-            or byte_rate != VOICE_SAMPLE_RATE * 2 or align != 2 or bits != 16):
-        return -1
+    if (fmt_len != 16 or audio_fmt != 1 or channels != 1 or rate not in VOICENOTE_ALLOWED_RATES
+            or byte_rate != rate * 2 or align != 2 or bits != 16):
+        return None
     if data_len <= 0 or data_len % 2 or VOICE_HEADER_BYTES + data_len != size:
+        return None
+    if data_len > VOICE_MAX_SECONDS * rate * 2:
+        return None
+    return rate, data_len
+
+
+def voicenote_sample_rate(path: str) -> int:
+    """Sample rate (Hz) dari pesan suara yang sah, atau VOICENOTE_SAMPLE_RATE sebagai fallback."""
+    parsed = _parse_voicenote_header(path)
+    return parsed[0] if parsed is not None else VOICENOTE_SAMPLE_RATE
+
+
+def voicenote_duration_ms(path: str) -> int:
+    """Durasi (ms) pesan suara, atau -1 kalau file BUKAN pesan suara yang sah: harus WAV PCM 16-bit
+    mono 8 kHz (128 kbps) atau 16 kHz berheader kanonis 44 byte, maksimum 5 menit."""
+    parsed = _parse_voicenote_header(path)
+    if parsed is None:
         return -1
-    return data_len * 1000 // (VOICE_SAMPLE_RATE * 2)
+    rate, data_len = parsed
+    return data_len * 1000 // (rate * 2)
 
 
 def looks_like_voicenote(path: str) -> bool:

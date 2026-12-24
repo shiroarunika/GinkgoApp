@@ -253,6 +253,8 @@ def toast_sound(monkeypatch):
     monkeypatch.setattr(nh, "_sound_plan", lambda sound: plan["value"] if sound else None)
     monkeypatch.setattr(nh, "_sound_backend", custom.append)
     monkeypatch.setattr(nh, "_warned", set())
+    monkeypatch.setattr(nh, "TOAST_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(nh, "_last_toast_at", 0.0)
 
     class Sync:
         def __init__(self, target=None, args=(), daemon=None, **kw):

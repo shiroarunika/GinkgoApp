@@ -16,6 +16,7 @@ build_nuitka/
 dist/
 dist_nuitka/
 installer/
+docs/
 *.spec
 
 # Local / OS / IDE

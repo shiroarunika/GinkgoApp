@@ -16,7 +16,7 @@ from core import window_state as window_state
 from appearance import theme, qfont, resource_path
 from ui.pages.lan_chat import LanChatUI
 from ui.pages.settings import SettingUI
-from ui.pages.theme import ThemeUI
+from ui.pages.theme import ThemeUI  # noqa: F401 - kept for backward compatibility
 from ui.pages.discovery import DiscoveryUI
 
 WINDOW_WIDTH = 700
@@ -234,7 +234,6 @@ class NavRail(QFrame):
         top_items = [
             ("lan_chat", "chat", "💬", "Lan Chat"),
             ("discovery", "link", "🔗", "Discovery"),
-            ("theme", "theme", "🎨", "Theme"),
         ]
         for key, icon_name, fallback, tip in top_items:
             btn = self._make_btn(key, icon_name, fallback, tip)
@@ -296,6 +295,7 @@ class MainWindow(QMainWindow):
         self._shutdown_done = False
         self._tray = None
         self._tray_hint_shown = False
+        self._was_minimized = False
         self.title_bar = None
         self.nav_rail = None
         self._win32_frame_installed = False
@@ -343,7 +343,6 @@ class MainWindow(QMainWindow):
             on_before_export=self._flush_before_export,
             on_retention_changed=self.chat_app.apply_retention,
         )
-        self.theme_app = ThemeUI()
         self.discovery_app = DiscoveryUI(
             get_net=lambda: getattr(self.chat_app, "net", None),
         )
@@ -351,14 +350,12 @@ class MainWindow(QMainWindow):
 
         self.stack.addWidget(self.chat_app)             # index 0
         self.stack.addWidget(self.settings_app)         # index 1
-        self.stack.addWidget(self.theme_app)            # index 2
-        self.stack.addWidget(self.discovery_app)        # index 3
+        self.stack.addWidget(self.discovery_app)        # index 2
         self.stack.setCurrentWidget(self.chat_app)
         self.chat_app.apply_sidebar_width(self._saved_state.get("sidebar"))
 
-        # Tombol back (←) di halaman Settings/Theme/Discovery kembali ke Lan Chat
+        # Tombol back (←) di halaman Settings/Discovery kembali ke Lan Chat
         self.settings_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
-        self.theme_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
         self.discovery_app.btn_back.clicked.connect(lambda: self._on_select_page("lan_chat"))
 
         # Di Windows, WM_NCHITTEST sudah menangani resize tepi secara native sehingga tidak perlu
@@ -405,7 +402,9 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.chat_app)
             self._mark_active_chat_seen()
         elif page_key == "theme":
-            self.stack.setCurrentWidget(self.theme_app)
+            self.settings_app._select_category(self.settings_app.TAB_APPEARANCE)
+            self.stack.setCurrentWidget(self.settings_app)
+            page_key = "settings"
         elif page_key == "discovery":
             self.stack.setCurrentWidget(self.discovery_app)
         elif page_key == "settings":
@@ -465,12 +464,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def _on_app_state_changed(self, state):
-        """Fokus kembali (termasuk dibuka dari minimize) -> segarkan jaringan + cek peer aktif.
-        Saat minimize/kehilangan fokus tidak ada yang perlu dihentikan: tidak ada lagi
-        pengumuman berkala, dan listener + balasan ack harus tetap jalan."""
+        """Hentikan pengecekan grup keluar saat aplikasi tidak fokus; saat fokus kembali
+        lanjutkan pengecekan grup, segarkan jaringan, dan cek peer aktif."""
+        net = getattr(getattr(self, "chat_app", None), "net", None)
+        focused = (
+            state == Qt.ApplicationState.ApplicationActive
+            and self.isVisible()
+            and not self.isMinimized()
+        )
+        if net is not None and hasattr(net, "set_group_check_paused"):
+            net.set_group_check_paused(not focused)
         if state != Qt.ApplicationState.ApplicationActive:
             return
-        net = getattr(self.chat_app, "net", None)
         if net is not None:
             net.on_app_focused()
         self._mark_active_chat_seen()
@@ -527,9 +532,12 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _show_from_tray(self):
+        restoring = self.isMinimized() or not self.isVisible()
         net = getattr(getattr(self, "chat_app", None), "net", None)
         if net is not None:
             net.set_presence_paused(False)
+            if restoring and hasattr(net, "announce_on_restore"):
+                net.announce_on_restore()
         if self.isMinimized():
             self.showNormal()
         elif not self.isVisible():
@@ -807,6 +815,18 @@ class MainWindow(QMainWindow):
             # Event ini bisa datang SEBELUM UI selesai dibangun: window_state.restore_geometry() di awal
             # __init__ memaksimalkan jendela, dan Qt langsung memanggil changeEvent saat itu juga, padahal
             # chat_app baru dibuat beberapa baris kemudian. Tanpa getattr ganda, aplikasi gagal start.
+            is_min = self.isMinimized()
+            was_min = getattr(self, "_was_minimized", False)
+            self._was_minimized = is_min
             net = getattr(getattr(self, "chat_app", None), "net", None)
             if net is not None:
-                net.set_presence_paused(self.isMinimized())
+                net.set_presence_paused(is_min)
+                if not is_min and hasattr(net, "set_group_check_paused"):
+                    app = QApplication.instance()
+                    is_active = (
+                        app is not None
+                        and app.applicationState() == Qt.ApplicationState.ApplicationActive
+                    )
+                    net.set_group_check_paused(not is_active)
+                if was_min and not is_min and hasattr(net, "announce_on_restore"):
+                    net.announce_on_restore()

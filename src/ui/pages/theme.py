@@ -12,6 +12,7 @@ from config import reader as configreader
 from utils import icons as icons
 from appearance import loader
 from appearance.schema import SCHEMA
+from ui.chat.widgets import clear_scrollbar_background
 from ui.pages.settings_widgets import _centered_page_box, _divider, _hint_label, _section_title, restart_application
 from appearance import qfont, scrollbar_stylesheet, theme
 
@@ -125,10 +126,11 @@ class _ColorRow(QWidget):
 
 
 class ThemeUI(QWidget):
-    """Theme page. `btn_back` is connected by MainWindow (back to Lan Chat)."""
+    """Theme page / embedded Advanced color editor."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, embedded: bool = False):
         super().__init__(parent)
+        self._embedded = bool(embedded)
         self.setStyleSheet(theme.stylesheet_for("settings_page"))
         self._edit_mode = configreader.current_theme if configreader.current_theme in ("dark", "white") else "dark"
         self._pending = {"dark": {}, "white": {}}      # {mode: {(group, key): text}} not saved yet
@@ -138,47 +140,52 @@ class ThemeUI(QWidget):
 
     # ------------------------------------------------------------------
     def _build(self):
-        root = _centered_page_box(self)
-        root.setContentsMargins(20, 14, 20, 14)
-        root.setSpacing(8)
-
-        head = QHBoxLayout()
-        self.btn_back = QPushButton()
-        back_icon = icons.icon("exit_setting", 22, tint=theme.text.primary)
-        if back_icon is not None:
-            self.btn_back.setIcon(back_icon)
-            self.btn_back.setIconSize(QSize(22, 22))
+        if self._embedded:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(8)
         else:
-            self.btn_back.setText("←")
-        self.btn_back.setFixedSize(32, 32)
-        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {theme.text.primary};"
-            f" font-size: 16pt; font-weight: bold; }}"
-            f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 16px; }}")
-        head.addWidget(self.btn_back)
-        title = QLabel("Theme")
-        title.setFont(qfont("Bold", 14))
-        head.addWidget(title)
-        head.addStretch(1)
-        root.addLayout(head)
-        root.addWidget(_divider())
+            root = _centered_page_box(self)
+            root.setContentsMargins(20, 14, 20, 14)
+            root.setSpacing(8)
 
-        # --- Active theme ---
-        root.addWidget(_section_title("Active theme"))
-        row = QHBoxLayout()
-        self._active_group = QButtonGroup(self)
-        self._active_buttons = {}
-        for mode in ("dark", "white"):
-            b = QPushButton(mode.capitalize())
-            b.setCheckable(True)
-            b.setChecked(configreader.current_theme == mode)
-            self._active_group.addButton(b)
-            self._active_buttons[mode] = b
-            b.clicked.connect(lambda checked=False, m=mode: self._set_active(m))
-            row.addWidget(b)
-        row.addStretch(1)
-        root.addLayout(row)
+            head = QHBoxLayout()
+            self.btn_back = QPushButton()
+            back_icon = icons.icon("exit_setting", 22, tint=theme.text.primary)
+            if back_icon is not None:
+                self.btn_back.setIcon(back_icon)
+                self.btn_back.setIconSize(QSize(22, 22))
+            else:
+                self.btn_back.setText("←")
+            self.btn_back.setFixedSize(32, 32)
+            self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_back.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {theme.text.primary};"
+                f" font-size: 16pt; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {theme.settings_button.pressed}; border-radius: 16px; }}")
+            head.addWidget(self.btn_back)
+            title = QLabel("Theme")
+            title.setFont(qfont("Bold", 14))
+            head.addWidget(title)
+            head.addStretch(1)
+            root.addLayout(head)
+            root.addWidget(_divider())
+
+            # --- Active theme ---
+            root.addWidget(_section_title("Active theme"))
+            row = QHBoxLayout()
+            self._active_group = QButtonGroup(self)
+            self._active_buttons = {}
+            for mode in ("dark", "white"):
+                b = QPushButton(mode.capitalize())
+                b.setCheckable(True)
+                b.setChecked(configreader.current_theme == mode)
+                self._active_group.addButton(b)
+                self._active_buttons[mode] = b
+                b.clicked.connect(lambda checked=False, m=mode: self._set_active(m))
+                row.addWidget(b)
+            row.addStretch(1)
+            root.addLayout(row)
 
         # --- Palette being edited ---
         root.addWidget(_section_title("Edit colors of"))
@@ -209,13 +216,18 @@ class ThemeUI(QWidget):
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }" + scrollbar_stylesheet())
+        self._scroll.viewport().setStyleSheet("background: transparent;")
+        clear_scrollbar_background(self._scroll)
         root.addWidget(self._scroll, stretch=1)
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def ensure_populated(self):
         if not self._populated:
             self._populated = True
             self._populate()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.ensure_populated()
 
     def _populate(self):
         mode = self._edit_mode

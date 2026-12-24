@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QFrame,
+    QGraphicsDropShadowEffect,
     QSplitter,
     QVBoxLayout,
     QHBoxLayout,
@@ -11,7 +12,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QSizePolicy,
 )
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtGui import QColor
 
 from utils import icons as icons
 from appearance import scrollbar_stylesheet, theme, qfont
@@ -23,6 +25,7 @@ from ..constants import (INPUT_BAR_PADDING, INPUT_MIN_HEIGHT,
 from ..attachment_strip import AttachmentStrip
 from ..chat_input import ChatInput
 from ..header_profile import HeaderProfileArea
+from ..search_bar import ChatSearchBar
 from ..vpn_badge import make_vpn_badge
 from ..widgets import EmojiPanel
 
@@ -40,6 +43,66 @@ INPUT_ICON_SIZE = 22
 
 # Kartu profil di atas sidebar.
 PROFILE_AVATAR_SIZE = 36
+
+
+class _JumpToPresentButton(QPushButton):
+    """Tombol mengambang di tengah bawah area chat untuk melompat ke pesan terbaru."""
+
+    BOTTOM_MARGIN = 14
+
+    def __init__(self, scroll_area: QScrollArea):
+        super().__init__(scroll_area)
+        self._scroll_area = scroll_area
+        self.setObjectName("jumpToPresentButton")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(34)
+        self.setFont(qfont("SemiBold", 8.5))
+        ic = icons.icon("down", 14, tint=theme.bubble_button.text)
+        if ic is not None:
+            self.setIcon(ic)
+            self.setIconSize(QSize(14, 14))
+            self.setText("  Jump to present")
+        else:
+            self.setText("↓  Jump to present")
+        self.setStyleSheet(f"""
+            QPushButton#jumpToPresentButton {{
+                background-color: {theme.bubble_button.background};
+                color: {theme.bubble_button.text};
+                border: 1px solid {theme.border.default};
+                border-radius: 17px;
+                padding: 0 16px;
+            }}
+            QPushButton#jumpToPresentButton:hover {{
+                background-color: {theme.bubble_button.hover};
+                color: {theme.bubble_button.text};
+            }}
+            QPushButton#jumpToPresentButton:pressed {{
+                background-color: {theme.bubble_button.pressed};
+                color: {theme.bubble_button.text};
+            }}
+        """)
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(12)
+        shadow.setOffset(0, 2)
+        shadow.setColor(QColor(0, 0, 0, 25))
+        self.setGraphicsEffect(shadow)
+        self.adjustSize()
+        self.hide()
+        scroll_area.installEventFilter(self)
+
+    def reposition(self):
+        vp = self._scroll_area.viewport().geometry()
+        if vp.width() <= 0 or vp.height() <= 0:
+            return
+        self.adjustSize()
+        x = vp.x() + max(8, (vp.width() - self.width()) // 2)
+        y = vp.y() + max(8, vp.height() - self.height() - self.BOTTOM_MARGIN)
+        self.move(x, y)
+
+    def eventFilter(self, watched, event):
+        if watched is self._scroll_area and event.type() == QEvent.Type.Resize:
+            self.reposition()
+        return super().eventFilter(watched, event)
 
 
 class BuildUIMixin:
@@ -239,6 +302,7 @@ class BuildUIMixin:
         self.chat_header_layout = QHBoxLayout(self.chat_header)
         # Kiri 7 + padding area profil 8 = 15: foto tetap di posisi semula.
         self.chat_header_layout.setContentsMargins(7, 5, 15, 5)
+        self.chat_header_layout.setSpacing(6)
 
         # Klik foto/nama/status = profil (grup: daftar anggota, pribadi: profil kontak). Hanya area
         # ini yang bisa diklik, bukan seluruh header.
@@ -297,6 +361,23 @@ class BuildUIMixin:
         self.chat_header_layout.addWidget(self.btn_verify_peer, 0, Qt.AlignmentFlag.AlignVCenter)
         self.chat_header_layout.addStretch(1)
 
+        # Pencarian pesan dalam chat aktif (tampil di semua jenis chat: pribadi, grup, broadcast).
+        self.btn_search = QPushButton()
+        self.btn_search.setFixedSize(32, 32)
+        self.btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_search.setToolTip("Search in chat (Ctrl+F)")
+        self.btn_search.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 8px; padding: 0px; font-size: 11pt; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+            f"QPushButton:disabled {{ background-color: {theme.bubble_button.background}; color: {theme.text.muted}; }}"
+        )
+        self._set_button_icon(self.btn_search, "search", "🔍", 16)
+        self.btn_search.clicked.connect(self._toggle_chat_search)
+        self.btn_search.hide()
+        self.chat_header_layout.addWidget(self.btn_search)
+
         # Telepon suara: kotak seukuran tombol header lain (sudut 4 px, warna bubble_button). Ikon:
         # assets/icons/phone.png; tanpa file itu dipakai emoji. Tampil hanya di chat pribadi.
         self.btn_call = QPushButton()
@@ -330,10 +411,88 @@ class BuildUIMixin:
 
         layout.addWidget(self.chat_header)
 
+        # ---- Header mode seleksi (menggantikan chat_header saat memilih beberapa pesan) ----
+        self.selection_header = QWidget()
+        self.selection_header.setFixedHeight(58)
+        self.selection_header.setObjectName("selectionHeader")
+        self.selection_header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.selection_header.setStyleSheet(
+            f"QWidget#selectionHeader {{"
+            f" background-color: {theme.header.background};"
+            f" border-bottom: 1px solid {theme.border.default};"
+            f"}}"
+        )
+        sel_lay = QHBoxLayout(self.selection_header)
+        sel_lay.setContentsMargins(12, 5, 15, 5)
+        sel_lay.setSpacing(8)
+
+        sel_btn_style = (
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 8px; padding: 0 12px; font-size: 8.5pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+            f"QPushButton:disabled {{ background-color: {theme.bubble_button.background}; color: {theme.text.muted}; }}"
+        )
+        sel_icon_style = (
+            f"QPushButton {{ background-color: {theme.bubble_button.background}; color: {theme.bubble_button.text};"
+            f" border: none; border-radius: 8px; padding: 0px; font-size: 10pt; }}"
+            f"QPushButton:hover {{ background-color: {theme.bubble_button.hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.bubble_button.pressed}; }}"
+            f"QPushButton:disabled {{ background-color: {theme.bubble_button.background}; color: {theme.text.muted}; }}"
+        )
+
+        self.btn_sel_cancel = QPushButton()
+        self.btn_sel_cancel.setFixedSize(32, 32)
+        self.btn_sel_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_cancel.setToolTip("Cancel selection (Esc)")
+        self.btn_sel_cancel.setStyleSheet(sel_icon_style)
+        self._set_button_icon(self.btn_sel_cancel, "close", "✕", size=14)
+        self.btn_sel_cancel.clicked.connect(self._exit_selection_mode)
+        sel_lay.addWidget(self.btn_sel_cancel)
+
+        self.lbl_sel_count = QLabel("0 selected")
+        self.lbl_sel_count.setFont(qfont("SemiBold", 10))
+        self.lbl_sel_count.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
+        sel_lay.addWidget(self.lbl_sel_count)
+        sel_lay.addStretch(1)
+
+        self.btn_sel_reply = QPushButton("↩  Reply")
+        self.btn_sel_reply.setFixedHeight(32)
+        self.btn_sel_reply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_reply.setToolTip("Reply to selected message")
+        self.btn_sel_reply.setStyleSheet(sel_btn_style)
+        self.btn_sel_reply.clicked.connect(self._selection_reply)
+        sel_lay.addWidget(self.btn_sel_reply)
+
+        self.btn_sel_forward = QPushButton("↪  Forward")
+        self.btn_sel_forward.setFixedHeight(32)
+        self.btn_sel_forward.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_forward.setToolTip("Forward selected messages")
+        self.btn_sel_forward.setStyleSheet(sel_btn_style)
+        self.btn_sel_forward.clicked.connect(self._selection_forward)
+        sel_lay.addWidget(self.btn_sel_forward)
+
+        self.btn_sel_delete = QPushButton()
+        self.btn_sel_delete.setFixedSize(32, 32)
+        self.btn_sel_delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_delete.setToolTip("Delete selected messages")
+        self.btn_sel_delete.setStyleSheet(sel_icon_style)
+        self._set_button_icon(self.btn_sel_delete, "delete", "🗑", size=16, tint=theme.status.failed)
+        self.btn_sel_delete.clicked.connect(self._selection_delete)
+        sel_lay.addWidget(self.btn_sel_delete)
+
+        self.selection_header.hide()
+        layout.addWidget(self.selection_header)
+
         self.chat_scroll = QScrollArea()
-        self.chat_scroll.setVerticalScrollBar(ChatScrollBar(self.chat_scroll))
+        chat_bar = ChatScrollBar(self.chat_scroll)
+        self.chat_scroll.setVerticalScrollBar(chat_bar)
+        chat_bar.attach_proximity(self.chat_scroll)
         self.chat_scroll.setWidgetResizable(True)
-        simple_scrollbar = scrollbar_stylesheet()
+        simple_scrollbar = scrollbar_stylesheet() + (
+            f"\nQScrollBar#chatScrollBar:vertical {{"
+            f" border: 0px; background: transparent; width: {ChatScrollBar.BAR_WIDTH}px; margin: 0px; }}"
+        )
         self.chat_scroll.setStyleSheet(theme.stylesheet_for("chat_display") + simple_scrollbar)
         self.chat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # Scroll mentok ke atas -> otomatis muat pesan lama (pelengkap tombol
@@ -341,6 +500,7 @@ class BuildUIMixin:
         # dikelola ScrollManager.
         _bar = self.chat_scroll.verticalScrollBar()
         _bar.valueChanged.connect(self._on_chat_scroll_changed)
+        _bar.rangeChanged.connect(self._on_chat_range_changed)
         self.scroll_manager = ScrollManager(
             self.chat_scroll,
             on_settle_end=self._on_scroll_settle_end,
@@ -350,13 +510,20 @@ class BuildUIMixin:
         self.chat_container = QWidget()
         self.chat_container.setObjectName("chatContainer")
         self.chat_layout = QVBoxLayout(self.chat_container)
-        self.chat_layout.setContentsMargins(10, 10, 10, 10)
+        self.chat_layout.setContentsMargins(10, 10, 4, 10)
         self.chat_layout.setSpacing(1)
         self.load_more_row = self._make_load_more_row()
         self.chat_layout.addWidget(self.load_more_row)
         self.chat_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.chat_scroll.setWidget(self.chat_container)
+        self.btn_jump_present = _JumpToPresentButton(self.chat_scroll)
+        self.btn_jump_present.clicked.connect(self._jump_to_present)
+        self.chat_search_bar = ChatSearchBar(self.chat_scroll)
+        self.chat_search_bar.query_changed.connect(self._on_chat_search_query)
+        self.chat_search_bar.prev_requested.connect(self._search_step_older)
+        self.chat_search_bar.next_requested.connect(self._search_step_newer)
+        self.chat_search_bar.closed.connect(self._on_chat_search_closed)
         layout.addWidget(self.chat_scroll, stretch=1)
 
         self.empty_state_label = QLabel("Select a contact on the left to start chatting")
@@ -376,45 +543,81 @@ class BuildUIMixin:
         wrapper_layout.setContentsMargins(0, 0, 0, 0)
         wrapper_layout.setSpacing(0)
 
-        # --- Preview reply (muncul di atas input, HANYA saat sedang membalas) ---
+        # --- Preview reply (pill bubble di atas input, HANYA saat sedang membalas) ---
         self.reply_preview_bar = QWidget()
-        self.reply_preview_bar.setFixedHeight(36)
-        self.reply_preview_bar.setStyleSheet(
-            f"background-color: {theme.reply_bar.background}; border-top: 1px solid {theme.border.default};"
+        self.reply_preview_bar.setStyleSheet("background: transparent;")
+        reply_outer = QHBoxLayout(self.reply_preview_bar)
+        reply_outer.setContentsMargins(8, 6, 8, 0)
+        reply_outer.setSpacing(0)
+
+        reply_pill = QFrame()
+        reply_pill.setObjectName("replyPreviewPill")
+        reply_pill.setStyleSheet(
+            f"QFrame#replyPreviewPill {{"
+            f" background-color: {theme.reply_bar.background};"
+            f" border: 1px solid {theme.border.default};"
+            f" border-radius: 20px;"
+            f"}}"
         )
-        reply_layout = QHBoxLayout(self.reply_preview_bar)
-        reply_layout.setContentsMargins(10, 4, 10, 4)
+        reply_layout = QHBoxLayout(reply_pill)
+        reply_layout.setContentsMargins(10, 6, 10, 6)
+        reply_layout.setSpacing(10)
+
+        self.reply_preview_icon = QLabel("↩")
+        self.reply_preview_icon.setFixedSize(28, 28)
+        self.reply_preview_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.reply_preview_icon.setStyleSheet(
+            f"color: {theme.accent.link}; background-color: {theme.composer.button_background};"
+            " border: none; border-radius: 14px; font-size: 11pt; font-weight: bold;"
+        )
+        reply_layout.addWidget(self.reply_preview_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        reply_text_col = QVBoxLayout()
+        reply_text_col.setContentsMargins(0, 0, 0, 0)
+        reply_text_col.setSpacing(1)
+
+        self.reply_preview_title = QLabel("")
+        self.reply_preview_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.reply_preview_title.setFont(qfont("SemiBold", 8.5))
+        self.reply_preview_title.setStyleSheet(
+            f"color: {theme.accent.link}; background: transparent; border: none;"
+        )
+        reply_text_col.addWidget(self.reply_preview_title)
 
         self.reply_preview_label = QLabel("")
         self.reply_preview_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.reply_preview_label.setFont(qfont("Regular", 8))
-        self.reply_preview_label.setStyleSheet(f"color: {theme.reply_bar.text}; background: transparent;")
-        reply_layout.addWidget(self.reply_preview_label, stretch=1)
-
-        btn_cancel_reply = QPushButton("✕")
-        btn_cancel_reply.setFixedSize(20, 20)
-        btn_cancel_reply.setStyleSheet(
-            f"QPushButton {{ color: {theme.text.secondary}; background: transparent; border: none; }}"
-            f"QPushButton:hover {{ color: {theme.status.failed}; }}"
+        self.reply_preview_label.setFont(qfont("Regular", 8.5))
+        self.reply_preview_label.setStyleSheet(
+            f"color: {theme.reply_bar.text}; background: transparent; border: none;"
         )
-        btn_cancel_reply.clicked.connect(self._cancel_reply)
-        reply_layout.addWidget(btn_cancel_reply)
+        reply_text_col.addWidget(self.reply_preview_label)
+        reply_layout.addLayout(reply_text_col, stretch=1)
 
+        self.btn_cancel_reply = QPushButton()
+        self.btn_cancel_reply.setFixedSize(26, 26)
+        self.btn_cancel_reply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_reply.setToolTip("Cancel reply")
+        self.btn_cancel_reply.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {theme.text.secondary};"
+            " border: none; border-radius: 13px; padding: 0; }"
+            f"QPushButton:hover {{ background-color: {theme.composer.button_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {theme.composer.button_pressed}; }}"
+        )
+        self._set_button_icon(self.btn_cancel_reply, "close", "✕", size=12, tint=theme.text.secondary)
+        self.btn_cancel_reply.clicked.connect(self._cancel_reply)
+        reply_layout.addWidget(self.btn_cancel_reply, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        reply_outer.addWidget(reply_pill)
         self.reply_preview_bar.hide()
         wrapper_layout.addWidget(self.reply_preview_bar)
 
-        # --- Pratinjau lampiran gambar (naik di atas bar input; hanya saat ada gambar) ---
-        self._staged_images = {}      # target_id -> [path] gambar yang menunggu dikirim
-        self._caption_jobs = {}       # job_id -> (caption, reply): kiriman chat pribadi
-        self._caption_batches = {}    # transfer_id -> batch: kiriman grup/broadcast
+        self._staged_images = {}
+        self._caption_jobs = {}
+        self._caption_batches = {}
         self.attachment_strip = AttachmentStrip()
         self.attachment_strip.removed.connect(self._remove_staged_image)
         wrapper_layout.addWidget(self.attachment_strip)
 
-        # --- Bar input asli ---
-        # Tinggi bar mengikuti kotak ketik (lihat _on_input_height_changed). Tombol-tombol ditaruh
-        # di grup setinggi baris awal yang menempel ke bawah: saat diam posisinya sama seperti
-        # sebelumnya, dan saat kotak ketik memanjang ke atas tombol tetap rapi di bawah.
         bar = QWidget()
         bar.setObjectName("inputBar")
         bar.setFixedHeight(INPUT_MIN_HEIGHT + INPUT_BAR_PADDING)

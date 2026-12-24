@@ -119,9 +119,17 @@ def test_restore_applies_maximized_flag(qapp, state_file):
 class _Net:
     def __init__(self):
         self.paused = []
+        self.group_paused = []
+        self.restored = 0
 
     def set_presence_paused(self, value):
         self.paused.append(value)
+
+    def set_group_check_paused(self, value):
+        self.group_paused.append(value)
+
+    def announce_on_restore(self):
+        self.restored += 1
 
     def on_app_focused(self):
         pass
@@ -189,5 +197,44 @@ def test_minimising_after_startup_still_pauses_presence(main_window_module, stat
         assert net.paused and net.paused[-1] is True
         window.setWindowState(Qt.WindowState.WindowNoState)
         assert net.paused[-1] is False
+    finally:
+        window.deleteLater()
+
+
+def test_unfocused_app_pauses_group_checks_and_focus_resumes(main_window_module, state_file, qapp):
+    window = _build(main_window_module)
+    try:
+        window.show()
+        qapp.processEvents()
+        net = window.chat_app.net
+        window._on_app_state_changed(Qt.ApplicationState.ApplicationInactive)
+        assert net.group_paused[-1] is True
+        window._on_app_state_changed(Qt.ApplicationState.ApplicationActive)
+        assert net.group_paused[-1] is False
+    finally:
+        window.deleteLater()
+
+
+def test_restore_from_minimize_and_tray_triggers_announce_on_restore(main_window_module, state_file, qapp):
+    window = _build(main_window_module)
+    try:
+        net = window.chat_app.net
+        assert net.restored == 0
+
+        # Maximize / unmaximize alone should NOT trigger restore broadcast
+        window.setWindowState(Qt.WindowState.WindowMaximized)
+        window.setWindowState(Qt.WindowState.WindowNoState)
+        assert net.restored == 0
+
+        # Minimize -> restore SHOULD trigger once
+        window.setWindowState(Qt.WindowState.WindowMinimized)
+        assert net.restored == 0
+        window.setWindowState(Qt.WindowState.WindowNoState)
+        assert net.restored == 1
+
+        # Restore from hidden tray SHOULD trigger
+        window.hide()
+        window._show_from_tray()
+        assert net.restored == 2
     finally:
         window.deleteLater()

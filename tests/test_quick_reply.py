@@ -44,17 +44,30 @@ def test_quick_reply_mode_get_and_set(monkeypatch):
     monkeypatch.setattr(configreader, "save_config", lambda: None)
     monkeypatch.setattr(configreader, "quick_reply_mode", configreader.quick_reply_mode)
 
-    assert configreader.get_quick_reply_mode() == "off"
+    assert configreader.get_quick_reply_mode() == "urgent"
 
     for mode in ("off", "always", "urgent", "toast"):
         configreader.set_quick_reply_mode(mode)
         assert configreader.get_quick_reply_mode() == mode
 
     cfg.set("quick_reply", "mode", "invalid_value")
-    assert configreader.get_quick_reply_mode() == "off"
+    assert configreader.get_quick_reply_mode() == "urgent"
 
     with pytest.raises(ValueError):
         configreader.set_quick_reply_mode("bogus")
+
+
+def test_new_setup_defaults_to_urgent_even_with_saved_off(qapp, monkeypatch):
+    from ui.pages.setup_wizard import SetupWizard
+
+    monkeypatch.setattr(configreader, "get_quick_reply_mode", lambda: "off")
+    monkeypatch.setattr(configreader, "quick_reply_mode", "off")
+    wizard = SetupWizard()
+    try:
+        assert wizard.combo_qr_mode.currentData() == "urgent"
+        assert configreader.quick_reply_mode == "off"
+    finally:
+        wizard.deleteLater()
 
 
 def test_theme_schema_includes_urgent_send_colors():

@@ -357,13 +357,17 @@ def _aad(label: bytes, sender_id: str, receiver_id: str, seq=None) -> bytes:
 
 # ----------------------------------------------------------------------
 # Aliran file
-def _stream_aead(file_key: bytes, salt: bytes, sender_id: str, receiver_id: str):
-    """AEAD khusus SATU aliran dan SATU arah: kunci diturunkan dari kunci file pasangan, salt
+def _stream_key(file_key: bytes, salt: bytes, sender_id: str, receiver_id: str) -> bytes:
+    """Kunci 32 byte khusus SATU aliran dan SATU arah: diturunkan dari kunci file pasangan, salt
     aliran, serta id pengirim dan penerima. Dua aliran tidak pernah berbagi kunci, jadi nonce
     berbasis counter aman dari tabrakan."""
     s, r = sender_id.encode("utf-8"), receiver_id.encode("utf-8")
     info = LABEL_FILE_STREAM + len(s).to_bytes(2, "big") + s + len(r).to_bytes(2, "big") + r
-    return ChaCha20Poly1305(_hkdf(file_key, salt, info))
+    return _hkdf(file_key, salt, info)
+
+
+def _stream_aead(file_key: bytes, salt: bytes, sender_id: str, receiver_id: str):
+    return ChaCha20Poly1305(_stream_key(file_key, salt, sender_id, receiver_id))
 
 
 def _stream_nonce(seq: int) -> bytes:
@@ -374,10 +378,21 @@ class FileSealer:
     """Sisi pengirim: kirim `prefix` (salt aliran atau header FS+salt) apa adanya, lalu `seal()` tiap frame berurutan."""
 
     def __init__(self, file_key: bytes, salt: bytes, sender_id: str, receiver_id: str, prefix_override: bytes = None):
-        self._aead = _stream_aead(file_key, salt, sender_id, receiver_id)
+        self._stream_key = _stream_key(file_key, salt, sender_id, receiver_id)
+        self._aead = ChaCha20Poly1305(self._stream_key)
+        self._aad_prefix = _aad(LABEL_FILE, sender_id, receiver_id)
         self.prefix = prefix_override if prefix_override is not None else salt
         self._sender, self._receiver = sender_id, receiver_id
         self._seq = 0
+
+    def native_stream_params(self):
+        """(key_32b, aad_prefix, current_seq) untuk akselerasi C++ _net_native."""
+        return (self._stream_key, self._aad_prefix, self._seq)
+
+    def advance_seq(self, new_seq: int):
+        if new_seq < self._seq:
+            raise ValueError("sequence number cannot move backwards")
+        self._seq = int(new_seq)
 
     def seal(self, plaintext: bytes) -> bytes:
         """Return [4 byte panjang][ciphertext + tag], siap dikirim."""
@@ -392,9 +407,20 @@ class FileOpener:
     """Sisi penerima: `open()` frame berurutan (seq dihitung sendiri, tidak dikirim)."""
 
     def __init__(self, file_key: bytes, salt: bytes, sender_id: str, receiver_id: str):
-        self._aead = _stream_aead(file_key, salt, sender_id, receiver_id)
+        self._stream_key = _stream_key(file_key, salt, sender_id, receiver_id)
+        self._aead = ChaCha20Poly1305(self._stream_key)
+        self._aad_prefix = _aad(LABEL_FILE, sender_id, receiver_id)
         self._sender, self._receiver = sender_id, receiver_id
         self._seq = 0
+
+    def native_stream_params(self):
+        """(key_32b, aad_prefix, current_seq) untuk akselerasi C++ _net_native."""
+        return (self._stream_key, self._aad_prefix, self._seq)
+
+    def advance_seq(self, new_seq: int):
+        if new_seq < self._seq:
+            raise ValueError("sequence number cannot move backwards")
+        self._seq = int(new_seq)
 
     def open(self, ciphertext: bytes) -> bytes:
         """Raise SecureChannelError kalau tag tidak cocok (kunci salah / data diubah /
@@ -416,6 +442,15 @@ class _FallbackFileOpener:
         self._primary = primary
         self._legacy = legacy
         self._chosen = None
+
+    def native_stream_params(self):
+        if self._chosen is None:
+            return None
+        return self._chosen.native_stream_params()
+
+    def advance_seq(self, new_seq: int):
+        if self._chosen is not None:
+            self._chosen.advance_seq(new_seq)
 
     def open(self, ciphertext: bytes) -> bytes:
         if self._chosen is not None:

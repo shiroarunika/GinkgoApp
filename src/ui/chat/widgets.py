@@ -38,6 +38,7 @@ class MultilineInput(QTextEdit):
     send_requested = Signal()
     height_changed = Signal(int)
     expand_available = Signal(bool)   # True: isi sudah mentok tinggi maksimum, atau sedang diperluas
+    user_typed = Signal()             # dipancarkan hanya saat user benar-benar mengetik / paste teks
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -94,6 +95,8 @@ class MultilineInput(QTextEdit):
                 replacement = None
             if replacement:
                 self.insertPlainText(replacement)
+                self.user_typed.emit()
+                self.setFocus()
                 return
         if not source.hasText() and source.hasHtml():
             # Sumber langka yang hanya menaruh HTML di clipboard: jadikan teks biasa, bukan paste kosong.
@@ -102,8 +105,16 @@ class MultilineInput(QTextEdit):
             plain = doc.toPlainText()
             if plain:
                 self.insertPlainText(plain)
+                self.user_typed.emit()
             return
         super().insertFromMimeData(source)
+        if source.hasText():
+            self.user_typed.emit()
+
+    def inputMethodEvent(self, event):
+        super().inputMethodEvent(event)
+        if event.commitString():
+            self.user_typed.emit()
 
     def dropEvent(self, event):
         self._dropping = True
@@ -116,10 +127,19 @@ class MultilineInput(QTextEdit):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 super().keyPressEvent(event)  # Shift+Enter -> baris baru normal
+                self.user_typed.emit()
             else:
                 self.send_requested.emit()
             return
         super().keyPressEvent(event)
+        mods = event.modifiers()
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        has_meta = bool(mods & Qt.KeyboardModifier.MetaModifier)
+        is_shortcut = has_meta or (has_ctrl ^ has_alt)  # izinkan AltGr (Ctrl+Alt)
+        txt = event.text()
+        if not is_shortcut and txt and any(ch >= " " and ch != "\x7f" for ch in txt):
+            self.user_typed.emit()
 
 
 # Kategori emoji: (kunci di _EMOJI_DATA, emoji untuk tombol, nama untuk tooltip).
@@ -538,6 +558,10 @@ class EmojiPanel(QWidget):
     def _set_tone(self, n: int):
         self._tone = n
         self._grid.set_tone(n)
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
 
     def toggle(self):
         self.set_open(not self._open)

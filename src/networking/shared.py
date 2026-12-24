@@ -47,12 +47,14 @@ EPK_RESP_MAGIC = b"\x04EPR"                # 4 byte: balasan epk lewat TCP (juga
 KEY_CONFLICT_RENOTIFY = 600.0              # detik; jeda minimum sebelum dialog kunci-berubah diulang
 
 # Mode darurat "online = IP membalas" (lihat presence.py)
-PRESENCE_INTERVAL = 5            # detik antar putaran pengecekan
+PRESENCE_INTERVAL = 15           # detik antar putaran pengecekan (IP reply presence)
 # Discovery hello/ack/bye
 ANNOUNCE_DELAYS = (0.0, 2.0)        # dua kali per pengumuman hello, tanpa loop berkala
 ACK_MAX_DELAY = 0.3                 # detik; jeda acak 0..ini sebelum membalas hello dengan ack
 PRESENCE_FAIL_THRESHOLD = 2      # gagal beruntun sebelum peer ditandai offline
-PRESENCE_ACTIVE_INTERVAL = 10    # detik antar pengecekan peer aktif (mode normal)
+PRESENCE_ACTIVE_INTERVAL = 10    # detik antar pengecekan peer aktif (kompatibilitas)
+PRESENCE_ACTIVE_MIN_INTERVAL = 10.0  # detik: interval minimum peer aktif (baru dibuka / aktif)
+PRESENCE_ACTIVE_MAX_INTERVAL = 15.0  # detik: interval maksimum peer aktif saat stabil
 PING_TIMEOUT = 2.5               # detik menunggu SATU ping dijawab pong
 PRESENCE_RETRY_DELAY = 1.0       # detik jeda sebelum mengulang ping yang gagal
 

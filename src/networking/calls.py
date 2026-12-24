@@ -27,7 +27,9 @@ import time
 
 from data import userdata as userdata
 
+from . import _net_native
 from . import call_media as media
+from .call_screen import ScreenInStream, ScreenOutStream
 from .sanitize import clean_str
 from .shared import MESSAGE_PORT, _send_framed_tcp, run_async
 
@@ -79,16 +81,21 @@ class _Call:
         self.peer_eph = None
         self.eph_private = None
         self.eph_public = None
+        self.shared_secret = None
         self.cipher = None
+        self.screen_out = None
+        self.screen_in = None
+        self.screen_in_meta = None
         self.sock = None
         self.udp_port = None
+        self.udp_native = None
         self.stats = media.ProbeStats()
         self.own_result = None
         self.peer_report = None
         self.peer_report_event = threading.Event()
         self.complete_event = threading.Event()               # semua paket uji sudah diterima
         self.stop = threading.Event()
-        self.jitter = media.JitterBuffer()
+        self.jitter = media.JitterBuffer(target=2, max_frames=6)
         self.muted = False
         self.last_rx = time.monotonic()
         self.started_at = None
@@ -101,6 +108,13 @@ class CallService:
         self._registry = registry
         self._lock = threading.RLock()
         self._call = None
+        self._on_screen_video = None
+        self._on_screen_audio = None
+
+    def set_screen_callbacks(self, on_video=None, on_audio=None):
+        """Pasang callback penerima frame video & audio sistem screen share (dipanggil dari thread screen-rx)."""
+        self._on_screen_video = on_video
+        self._on_screen_audio = on_audio
 
     # ------------------------------------------------------------------
     # Pendaftaran ke saluran pesan
@@ -111,6 +125,9 @@ class CallService:
             "call_reject": self._on_reject,
             "call_end": self._on_end,
             "call_report": self._on_report,
+            "call_screen_start": self._on_screen_start,
+            "call_screen_stop": self._on_screen_stop,
+            "call_screen_keyframe": self._on_screen_keyframe,
         }
 
     def stop(self):
@@ -225,6 +242,7 @@ class CallService:
                 call.ring_timer.cancel()
             try:
                 call.eph_private, call.eph_public = media.ephemeral_keypair()
+                call.shared_secret = media.exchange_secret(call.eph_private, call.peer_eph)
                 call.cipher = media.derive_cipher(call.eph_private, call.peer_eph, call.call_id,
                                                   call.peer_id, self._ctx.my_id, i_am_caller=False)
                 call.sock = self._open_socket()
@@ -278,6 +296,9 @@ class CallService:
         call = self._call
         if call is None or call.state != "active" or call.cipher is None or len(pcm) != media.FRAME_BYTES:
             return
+        if call.udp_native is not None and type(self)._udp_send is CallService._udp_send:
+            _net_native.voice_udp_send_audio(call.udp_native, pcm, call.muted)
+            return
         data = media.SILENCE if call.muted else pcm
         self._udp_send(call, call.cipher.seal(media.KIND_AUDIO, data))
 
@@ -287,6 +308,104 @@ class CallService:
         if call is None or call.state != "active":
             return media.SILENCE
         return call.jitter.pop()
+
+    # ------------------------------------------------------------------
+    # Screen sharing 2-arah selama panggilan aktif
+    def start_screen_share(self, codec: int, width: int, height: int, fps: int,
+                           has_audio: bool = False, audio_rate: int = 48000, audio_channels: int = 2):
+        """Mulai stream share screen keluar (terenkripsi E2E). -> (ScreenOutStream, '') atau (None, alasan)."""
+        old_out = None
+        with self._lock:
+            call = self._call
+            if call is None or call.state != "active" or not call.shared_secret or not call.peer_ip:
+                return None, "Screen sharing is only available during an active call."
+            stream_id = media.new_stream_id()
+            caller_id = self._ctx.my_id if call.outgoing else call.peer_id
+            callee_id = call.peer_id if call.outgoing else self._ctx.my_id
+            cipher = media.derive_screen_cipher(
+                call.shared_secret, call.call_id, stream_id, caller_id, callee_id,
+                sender_is_caller=call.outgoing,
+            )
+            call_id = call.call_id
+
+            def _on_out_closed(sid: str, reason: str):
+                emit = False
+                with self._lock:
+                    cur = self._call
+                    if cur is call and cur.screen_out is not None and cur.screen_out.stream_id == sid:
+                        cur.screen_out = None
+                        emit = True
+                if emit:
+                    self._emit({"event": "screen_local_stopped", "call_id": call_id, "reason": reason})
+
+            try:
+                stream = ScreenOutStream(call.peer_ip, cipher, stream_id, on_closed=_on_out_closed)
+            except OSError as e:
+                return None, f"Could not open screen share stream: {e}"
+            old_out, call.screen_out = call.screen_out, stream
+            payload = {
+                "type": "call_screen_start",
+                "call_id": call.call_id,
+                "stream_id": stream_id,
+                "tcp_port": stream.port,
+                "codec": int(codec),
+                "width": int(width),
+                "height": int(height),
+                "fps": int(fps),
+                "has_audio": bool(has_audio),
+                "audio_rate": int(audio_rate),
+                "audio_channels": int(audio_channels),
+            }
+        if old_out is not None:
+            old_out.stop()
+        self._send_signal_async(call, payload)
+        return stream, ""
+
+    def stop_screen_share(self, notify: bool = True):
+        """Hentikan share screen keluar tanpa memutus panggilan suara maupun share lawan."""
+        stream = None
+        call = None
+        stream_id = ""
+        with self._lock:
+            call = self._call
+            if call is not None and call.screen_out is not None:
+                stream = call.screen_out
+                stream_id = stream.stream_id
+                call.screen_out = None
+        if stream is not None:
+            stream.stop()
+            if notify and call is not None and call.peer_ip:
+                self._send_signal_async(call, {
+                    "type": "call_screen_stop",
+                    "call_id": call.call_id,
+                    "stream_id": stream_id,
+                })
+
+    def stop_incoming_screen(self):
+        """Hentikan tampilan/stream video masuk dari lawan tanpa mematikan panggilan suara."""
+        stream = None
+        call_id = None
+        peer_id = None
+        with self._lock:
+            call = self._call
+            if call is not None and call.screen_in is not None:
+                stream = call.screen_in
+                call.screen_in = None
+                call.screen_in_meta = None
+                call_id = call.call_id
+                peer_id = call.peer_id
+        if stream is not None:
+            stream.stop()
+            self._emit({"event": "screen_remote_stopped", "call_id": call_id,
+                        "peer_id": peer_id, "reason": "local_hide"})
+
+    def request_screen_keyframe(self):
+        with self._lock:
+            call = self._call
+            if call is None or call.state != "active" or not call.peer_ip:
+                return
+            payload = {"type": "call_screen_keyframe", "call_id": call.call_id}
+        self._send_signal_async(call, payload)
 
     # ------------------------------------------------------------------
     # Pesan masuk (dipanggil dari thread jaringan)
@@ -362,6 +481,7 @@ class CallService:
             if self._call is not call or call.state != "calling":
                 return
             try:
+                call.shared_secret = media.exchange_secret(call.eph_private, eph)
                 call.cipher = media.derive_cipher(call.eph_private, eph, call.call_id,
                                                   self._ctx.my_id, call.peer_id, i_am_caller=True)
             except ValueError as e:
@@ -429,42 +549,128 @@ class CallService:
         }
         call.peer_report_event.set()
 
+    def _on_screen_start(self, packet, addr):
+        call = self._current(packet)
+        if call is None or call.state != "active":
+            return
+        stream_id = _clean_call_id(packet.get("stream_id"))
+        port = _clean_port(packet.get("tcp_port"))
+        codec = packet.get("codec")
+        if not stream_id or not port or codec not in (media.SCREEN_KIND_H264, media.SCREEN_KIND_JPEG):
+            return
+        width = int(_num(packet.get("width"), 64, 7680, 1280))
+        height = int(_num(packet.get("height"), 64, 4320, 720))
+        fps = int(_num(packet.get("fps"), 1, 60, 24))
+        has_audio = bool(packet.get("has_audio", False))
+        audio_rate = 24000 if packet.get("audio_rate") == 24000 else 48000
+        audio_channels = 1 if packet.get("audio_channels") == 1 else 2
+
+        old_in = None
+        with self._lock:
+            if self._call is not call or call.state != "active" or not call.shared_secret:
+                return
+            caller_id = self._ctx.my_id if call.outgoing else call.peer_id
+            callee_id = call.peer_id if call.outgoing else self._ctx.my_id
+            cipher = media.derive_screen_cipher(
+                call.shared_secret, call.call_id, stream_id, caller_id, callee_id,
+                sender_is_caller=(not call.outgoing),
+            )
+            call_id, peer_id = call.call_id, call.peer_id
+
+            def _on_video(kind, flags, w, h, payload):
+                cb = self._on_screen_video
+                if callable(cb):
+                    cb(call_id, kind, flags, w, h, payload)
+
+            def _on_audio(pcm, rate, ch):
+                cb = self._on_screen_audio
+                if callable(cb):
+                    cb(call_id, pcm, rate, ch)
+
+            def _on_in_closed(sid: str, reason: str):
+                emit = False
+                with self._lock:
+                    cur = self._call
+                    if cur is call and cur.screen_in is not None and cur.screen_in.stream_id == sid:
+                        cur.screen_in = None
+                        cur.screen_in_meta = None
+                        emit = True
+                if emit:
+                    self._emit({"event": "screen_remote_stopped", "call_id": call_id,
+                                "peer_id": peer_id, "reason": reason})
+
+            stream = ScreenInStream(
+                call.peer_ip, port, cipher, stream_id,
+                on_video=_on_video, on_audio=_on_audio, on_closed=_on_in_closed,
+            )
+            old_in, call.screen_in = call.screen_in, stream
+            call.screen_in_meta = {
+                "stream_id": stream_id, "codec": codec, "width": width, "height": height,
+                "fps": fps, "has_audio": has_audio, "audio_rate": audio_rate, "audio_channels": audio_channels,
+            }
+        if old_in is not None:
+            old_in.stop()
+        self._emit({
+            "event": "screen_remote_started",
+            "call_id": call.call_id,
+            "peer_id": call.peer_id,
+            "name": self._name(call.peer_id),
+            **call.screen_in_meta,
+        })
+
+    def _on_screen_stop(self, packet, addr):
+        call = self._current(packet)
+        if call is None:
+            return
+        sid = _clean_call_id(packet.get("stream_id"))
+        stream = None
+        with self._lock:
+            if self._call is call and call.screen_in is not None:
+                if not sid or call.screen_in.stream_id == sid:
+                    stream = call.screen_in
+                    call.screen_in = None
+                    call.screen_in_meta = None
+        if stream is not None:
+            stream.stop()
+            self._emit({"event": "screen_remote_stopped", "call_id": call.call_id,
+                        "peer_id": call.peer_id, "reason": "remote_stopped"})
+
+    def _on_screen_keyframe(self, packet, addr):
+        call = self._current(packet)
+        if call is None:
+            return
+        with self._lock:
+            out = call.screen_out
+        if out is not None:
+            out.request_keyframe()
+
     # ------------------------------------------------------------------
     # Tes jaringan dan panggilan aktif
     def _start_threads(self, call: _Call):
-        for target in (self._recv_loop, self._netcheck):
-            threading.Thread(target=target, args=(call,), daemon=True).start()
+        def _on_probe(seq: int, send_us: int, arrival: float):
+            call.stats.record(seq, send_us, arrival)
+            if call.stats.received >= media.PROBE_COUNT:
+                call.complete_event.set()
 
-    def _recv_loop(self, call: _Call):
-        sock = call.sock
-        while not call.stop.is_set():
-            try:
-                data, _addr = sock.recvfrom(2048)
-            except socket.timeout:
-                continue
-            except ConnectionResetError:
-                continue
-            except OSError:
-                return
-            arrival = time.perf_counter()
-            try:
-                kind, seq, payload = call.cipher.open(data)
-            except media.AuthFailed:
-                if call.state == "checking":
-                    call.stats.note_tampered()
-                    userdata.log("[WARN] Call: a packet failed authentication during the network check")
-                continue
-            except media.CallPacketError:
-                continue
-            call.last_rx = time.monotonic()
-            if kind == media.KIND_PROBE:
-                send_us = media.probe_time_us(payload)
-                if send_us is not None:
-                    call.stats.record(seq, send_us, arrival)
-                    if call.stats.received >= media.PROBE_COUNT:
-                        call.complete_event.set()
-            elif len(payload) == media.FRAME_BYTES:
-                call.jitter.push(seq, payload)
+        def _on_tampered():
+            if call.state == "checking":
+                call.stats.note_tampered()
+                userdata.log("[WARN] Call: a packet failed authentication during the network check")
+
+        def _on_activity():
+            self._ctx.note_peer_activity(call.peer_id)
+
+        call.udp_native = _net_native.voice_udp_start(
+            call.sock.fileno(),
+            call.peer_ip or "",
+            int(call.peer_udp_port or 0),
+            call.cipher._native,
+            call.jitter._native,
+            _on_probe,
+            _on_tampered,
+            _on_activity,
+        )
+        threading.Thread(target=self._netcheck, args=(call,), daemon=True).start()
 
     def _send_probes(self, call: _Call):
         start = time.perf_counter()
@@ -532,6 +738,9 @@ class CallService:
                 call.state = "active"
                 call.started_at = time.monotonic()
                 call.last_rx = time.monotonic()
+                if call.udp_native is not None:
+                    _net_native.voice_udp_reset_rx_timer(call.udp_native)
+            self._ctx.note_peer_activity(call.peer_id)
             threading.Thread(target=self._watchdog, args=(call,), daemon=True).start()
             self._emit_state(call)
             return
@@ -541,7 +750,11 @@ class CallService:
 
     def _watchdog(self, call: _Call):
         while not call.stop.wait(1.0):
-            if time.monotonic() - call.last_rx > CALL_DEAD_TIMEOUT:
+            if call.udp_native is not None:
+                idle = _net_native.voice_udp_last_rx_age(call.udp_native)
+            else:
+                idle = time.monotonic() - call.last_rx
+            if idle > CALL_DEAD_TIMEOUT:
                 name = self._name(call.peer_id)
                 self._end(call.call_id, "connection_lost", f"The connection to {name} was lost.",
                           warning=True, notify="connection_lost")
@@ -583,7 +796,18 @@ class CallService:
             if call.ring_timer:
                 call.ring_timer.cancel()
             duration = int(time.monotonic() - call.started_at) if call.started_at else 0
+            udp_native, call.udp_native = call.udp_native, None
             sock, call.sock = call.sock, None
+            screen_out, call.screen_out = call.screen_out, None
+            screen_in, call.screen_in = call.screen_in, None
+            call.screen_in_meta = None
+            call.shared_secret = None
+        if udp_native is not None:
+            _net_native.voice_udp_stop(udp_native)
+        if screen_out is not None:
+            screen_out.stop()
+        if screen_in is not None:
+            screen_in.stop()
         if notify and call.peer_ip:
             if notify == "declined":
                 payload = {"type": "call_reject", "call_id": call.call_id, "reason": "declined"}

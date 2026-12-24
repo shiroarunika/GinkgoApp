@@ -11,7 +11,6 @@
 import os
 import struct
 import time
-from array import array
 
 from PySide6.QtCore import (QBuffer, QByteArray, QCoreApplication, QIODevice,
                             QMicrophonePermission, QObject, QTimer, Qt, Signal)
@@ -20,16 +19,19 @@ from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QAudioSource,
 from config import reader as configreader
 from data import userdata
 from networking.sanitize import (VOICE_HEADER_BYTES, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE,
-                                 voicenote_duration_ms)
+                                 VOICENOTE_SAMPLE_RATE, voicenote_duration_ms,
+                                 voicenote_sample_rate)
 
-BYTES_PER_MS = VOICE_SAMPLE_RATE * 2 // 1000      # 32 byte per milidetik
+from . import _call_audio_native
+
+BYTES_PER_MS = VOICENOTE_SAMPLE_RATE * 2 // 1000  # 16 byte per milidetik (128 kbps)
 MIN_RECORD_MS = 500                               # rekaman lebih pendek dari ini dibuang
 SILENCE_PEAK = 2                                  # puncak amplitudo <= ini dianggap tidak ada suara
 
 
-def voice_format() -> QAudioFormat:
+def voice_format(sample_rate: int = VOICE_SAMPLE_RATE) -> QAudioFormat:
     fmt = QAudioFormat()
-    fmt.setSampleRate(VOICE_SAMPLE_RATE)
+    fmt.setSampleRate(int(sample_rate))
     fmt.setChannelCount(1)
     fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
     return fmt
@@ -73,12 +75,7 @@ def resolve_device(kind: str):
 
 # ----------------------------------------------------------------------
 # Format mikrofon -> format pesan suara
-_KINDS = {            # nama SampleFormat -> (kode array, byte per sampel)
-    "Int16": (("h", 2)),
-    "Int32": (("i", 4)),
-    "UInt8": (("B", 1)),
-    "Float": (("f", 4)),
-}
+_SUPPORTED_FORMATS = frozenset({"Int16", "Int32", "UInt8", "Float"})
 
 
 def _fmt_name(fmt: QAudioFormat) -> str:
@@ -97,87 +94,20 @@ def _candidate_formats(device) -> list:
     seen, out = set(), []
     for f in cands:
         key = (f.sampleRate(), f.channelCount(), f.sampleFormat().name)
-        if key in seen or f.sampleFormat().name not in _KINDS or f.sampleRate() <= 0:
+        if key in seen or f.sampleFormat().name not in _SUPPORTED_FORMATS or f.sampleRate() <= 0:
             continue
         seen.add(key)
         out.append(f)
     return out
 
 
-class _PcmConverter:
-    """PCM format apa pun dari mikrofon -> Int16 mono 16 kHz, berjalan per potongan (streaming).
-
-    Downmix = rata-rata kanal. Resample = rata-rata berbobot area (sekaligus filter anti-alias
-    sederhana), cukup untuk suara bicara. Python murni, tanpa dependensi tambahan."""
-
-    def __init__(self, fmt: QAudioFormat):
-        self._rate = fmt.sampleRate()
-        self._ch = max(1, fmt.channelCount())
-        self._code, self._width = _KINDS[fmt.sampleFormat().name]
-        self._name = fmt.sampleFormat().name
-        self._frame = self._ch * self._width
-        self._ratio = self._rate / VOICE_SAMPLE_RATE
-        self._carry = b""
-        self._buf = []
-        self._pos = 0.0
-
-    def _decode(self, raw: bytes) -> list:
-        data = self._carry + raw
-        n = len(data) // self._frame * self._frame
-        self._carry = data[n:]
-        if n == 0:
-            return []
-        a = array(self._code)
-        a.frombytes(data[:n])
-        vals = a.tolist()
-        if self._name == "UInt8":
-            vals = [(v - 128) * 256 for v in vals]
-        elif self._name == "Int32":
-            vals = [v / 65536 for v in vals]
-        elif self._name == "Float":
-            vals = [v * 32768 for v in vals]
-        if self._ch > 1:
-            cols = [vals[c::self._ch] for c in range(self._ch)]
-            vals = [sum(t) / self._ch for t in zip(*cols)]
-        return vals
-
-    def _resample(self, mono: list) -> list:
-        if self._rate == VOICE_SAMPLE_RATE:
-            return mono
-        buf = self._buf
-        buf.extend(mono)
-        n, r = len(buf), self._ratio
-        prefix, acc = [0.0], 0.0
-        for v in buf:
-            acc += v
-            prefix.append(acc)
-
-        def integral(x: float) -> float:
-            i = int(x)
-            return prefix[n] if i >= n else prefix[i] + (x - i) * buf[i]
-
-        out, pos = [], self._pos
-        while pos + r <= n:
-            out.append((integral(pos + r) - integral(pos)) / r)
-            pos += r
-        cut = int(pos)
-        self._buf = buf[cut:]
-        self._pos = pos - cut
-        return out
-
-    def feed(self, raw: bytes) -> bytes:
-        samples = self._resample(self._decode(raw))
-        if not samples:
-            return b""
-        return array("h", (max(-32768, min(32767, int(round(v)))) for v in samples)).tobytes()
-
-
 # ----------------------------------------------------------------------
-def write_wav(path: str, pcm: bytes) -> None:
-    """Tulis WAV berheader kanonis 44 byte (yang diterima validator penerima)."""
+def write_wav(path: str, pcm: bytes, sample_rate: int = VOICENOTE_SAMPLE_RATE) -> None:
+    """Tulis WAV berheader kanonis 44 byte (default 8 kHz 16-bit mono = 128 kbps)."""
+    rate = int(sample_rate)
     n = len(pcm)
     header = (b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt "
-              + struct.pack("<IHHIIHH", 16, 1, 1, VOICE_SAMPLE_RATE, VOICE_SAMPLE_RATE * 2, 2, 16)
+              + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
               + b"data" + struct.pack("<I", n))
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -219,20 +149,32 @@ def ensure_microphone_permission(context: QObject, on_granted, on_denied) -> Non
     app.requestPermission(perm, context, _on_result)
 
 
+def call_audio_device_warning(mic_device=None, speaker_device=None) -> str:
+    """Pesan peringatan non-fatal bila mikrofon/speaker tidak tersedia atau izin ditolak."""
+    mic = resolve_device("input") if mic_device is None else mic_device
+    speaker = resolve_device("output") if speaker_device is None else speaker_device
+    mic_missing = mic.isNull()
+    speaker_missing = speaker.isNull()
+    if mic_missing and speaker_missing:
+        return "No microphone or speaker detected — call continues without audio."
+    issues = []
+    if mic_missing:
+        issues.append("No microphone detected — the other person cannot hear you.")
+    else:
+        app = QCoreApplication.instance()
+        if QMicrophonePermission is not None and app is not None \
+                and app.checkPermission(QMicrophonePermission()) != Qt.PermissionStatus.Granted:
+            issues.append("Microphone access denied — the other person cannot hear you.")
+    if speaker_missing:
+        issues.append("No speaker or headphones detected — you will not hear audio.")
+    return " ".join(issues)
+
+
 def apply_mic_volume(pcm: bytes, volume_percent: int) -> bytes:
-    """Skala PCM 16-bit mono signed (0..200%). 100% = tanpa perubahan."""
+    """Skala PCM 16-bit mono signed (0..200%) via C _call_audio_native. 100% = tanpa perubahan."""
     if not pcm or volume_percent == 100:
         return pcm
-    factor = max(0, min(200, int(volume_percent))) / 100.0
-    if factor == 0.0:
-        return b"\x00" * (len(pcm) - (len(pcm) % 2))
-    samples = array("h")
-    usable = len(pcm) - (len(pcm) % 2)
-    samples.frombytes(pcm[:usable])
-    for i, s in enumerate(samples):
-        v = int(s * factor)
-        samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
-    return samples.tobytes()
+    return _call_audio_native.scale_pcm(pcm, max(0, min(200, int(volume_percent))))
 
 
 class VoiceRecorder(QObject):
@@ -245,7 +187,7 @@ class VoiceRecorder(QObject):
         self._source = None
         self._io = None
         self._pcm = bytearray()
-        self._conv = None
+        self._capture = None
         self._raw_bytes = 0
         self._ticks = 0
         self._timer = QTimer(self)
@@ -286,7 +228,10 @@ class VoiceRecorder(QObject):
                              "exclusively and that Windows allows desktop apps to use the microphone.")
             return False
         try:
-            self._conv = _PcmConverter(fmt)
+            self._capture = _call_audio_native.new_capture(
+                fmt.sampleRate(), max(1, fmt.channelCount()), fmt.sampleFormat().name,
+                VOICENOTE_SAMPLE_RATE, BYTES_PER_MS * 20,
+            )
         except Exception:
             source.stop()
             source.deleteLater()
@@ -300,11 +245,13 @@ class VoiceRecorder(QObject):
         return True
 
     def _drain(self):
-        if self._io is not None and self._conv is not None:
+        if self._io is not None and self._capture is not None:
             raw = bytes(self._io.readAll().data())
             self._raw_bytes += len(raw)
-            pcm = self._conv.feed(raw)
-            self._pcm += apply_mic_volume(pcm, configreader.get_mic_volume())
+            if raw:
+                vol = configreader.get_mic_volume()
+                for frame in _call_audio_native.capture_frames(self._capture, raw, vol):
+                    self._pcm += frame
 
     def _elapsed_ms(self) -> int:
         return len(self._pcm) // BYTES_PER_MS
@@ -337,7 +284,7 @@ class VoiceRecorder(QObject):
         if self._source is not None:
             self._source.stop()
             self._source.deleteLater()
-        self._source = self._io = None
+        self._source = self._io = self._capture = None
         self.active = False
 
     def cancel(self):
@@ -348,7 +295,7 @@ class VoiceRecorder(QObject):
         """Hentikan dan simpan. Return path WAV, atau "" kalau terlalu pendek / tanpa suara / gagal
         (alasannya dikirim lewat sinyal failed)."""
         self._teardown()
-        pcm = bytes(self._pcm[: VOICE_MAX_SECONDS * VOICE_SAMPLE_RATE * 2])
+        pcm = bytes(self._pcm[: VOICE_MAX_SECONDS * VOICENOTE_SAMPLE_RATE * 2])
         self._pcm = bytearray()
         pcm = pcm[: len(pcm) // 2 * 2]
         if len(pcm) // BYTES_PER_MS < MIN_RECORD_MS:
@@ -383,6 +330,7 @@ class VoicePlayer(QObject):
         super().__init__(parent)
         self._path = path
         self.duration_ms = max(0, voicenote_duration_ms(path))
+        self._sample_rate = voicenote_sample_rate(path) if self.duration_ms > 0 else VOICENOTE_SAMPLE_RATE
         self._pcm = None          # dimuat lazy saat pertama kali diputar (hemat RAM di chat panjang)
         self._buf = None
         self._sink = None
@@ -460,10 +408,11 @@ class VoicePlayer(QObject):
         if device.isNull():
             return False
         self._base_ms = from_ms
-        offset = (from_ms * BYTES_PER_MS) & ~1
+        bytes_per_ms = self._sample_rate * 2 // 1000
+        offset = (from_ms * bytes_per_ms) & ~1
         # Buat QAudioSink SEBELUM QBuffer agar saat QObject::~QObject() menghancurkan child sesuai
         # urutan pembuatan, sink dihentikan/dihapus lebih dulu daripada buffer yang dibacanya.
-        sink = QAudioSink(device, voice_format(), self)
+        sink = QAudioSink(device, voice_format(self._sample_rate), self)
         buf = QBuffer(self)
         vol_lock = getattr(configreader, "_config_lock", None)
         if vol_lock is not None:

@@ -19,6 +19,7 @@ sudah diverifikasi MessageService._dispatch sebelum handler dipanggil.
 State grup (daftar anggota) dimiliki UI; layanan ini hanya membacanya lewat
 `ctx.group_lookup(group_id)` dan `ctx.group_snapshot()` (keduanya hanya-baca, dari thread jaringan).
 """
+import random
 import threading
 import time
 import uuid
@@ -30,7 +31,11 @@ from data.fixed_groups import sanitize_group_settings
 from . import shared
 from .sanitize import MAX_GROUP_MEMBERS, clean_finite_float, clean_group_id, clean_id_list, clean_str
 
-GROUP_CHECK_INTERVAL = 15.0     # detik antar putaran pemeriksaan
+GROUP_CHECK_ACTIVE_MIN = 20.0      # detik: interval minimum grup aktif (dibuka / baru ada aktivitas)
+GROUP_CHECK_ACTIVE_MAX = 30.0      # detik: interval maksimum grup aktif
+GROUP_CHECK_IDLE_INTERVAL = 50.0   # detik: interval grup idle (tidak dibuka & tidak ada aktivitas baru)
+GROUP_ACTIVE_RECENT_WINDOW = 60.0  # detik: grup dengan aktivitas baru dianggap aktif selama jendela ini
+GROUP_CHECK_INTERVAL = GROUP_CHECK_ACTIVE_MIN  # kompatibilitas nama lama
 GROUP_ACK_TIMEOUT = 8.0         # detik menunggu group_ack sebelum anggota dianggap tidak di grup
 GROUP_SEND_TIMEOUT = 5.0
 GROUP_WORKERS = 8
@@ -49,6 +54,9 @@ class GroupService:
         self._requested = set()               # group_id yang diminta diperiksa segera
         self._requested_all = False
         self._paused = False
+        self._active_group = None             # group_id yang chat-nya sedang dibuka di UI
+        self._group_last_activity = {}        # group_id -> waktu monotonic aktivitas terakhir
+        self._group_next_check = {}           # group_id -> waktu monotonic jadwal cek berikutnya
 
     def message_handlers(self) -> dict:
         return {
@@ -76,13 +84,66 @@ class GroupService:
         self._wake.set()
 
     def set_paused(self, paused: bool):
-        """Pause/resume periodic outgoing group checks (e.g. while minimized/in tray)."""
+        """Pause/resume periodic outgoing group checks (mis. saat app tidak fokus, minimize, atau di tray)."""
         self._paused = bool(paused)
         if not self._paused:
             self._wake.set()
 
+    def set_active_group(self, group_id: str | None):
+        """Set grup yang sedang dibuka di UI (None jika chat privat/broadcast/kosong)."""
+        gid = group_id or None
+        now = time.monotonic()
+        with self._lock:
+            self._active_group = gid
+            if gid:
+                due = self._group_next_check.get(gid)
+                if due is not None and due - now > GROUP_CHECK_ACTIVE_MAX:
+                    self._group_next_check[gid] = now + self._interval_for_group_locked(gid, now)
+
+    def note_group_activity(self, group_id: str):
+        """Catat aktivitas baru pada grup (pesan masuk/keluar) agar masuk mode aktif (20–30s)."""
+        if not group_id:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._group_last_activity[group_id] = now
+            due = self._group_next_check.get(group_id)
+            if due is not None and due - now > GROUP_CHECK_ACTIVE_MAX:
+                self._group_next_check[group_id] = now + self._interval_for_group_locked(group_id, now)
+
+    def _is_group_active_locked(self, gid: str, now: float) -> bool:
+        if gid == self._active_group:
+            return True
+        last_act = self._group_last_activity.get(gid)
+        return last_act is not None and (now - last_act) < GROUP_ACTIVE_RECENT_WINDOW
+
+    def _interval_for_group_locked(self, gid: str, now: float) -> float:
+        if self._is_group_active_locked(gid, now):
+            return random.uniform(GROUP_CHECK_ACTIVE_MIN, GROUP_CHECK_ACTIVE_MAX)
+        return float(GROUP_CHECK_IDLE_INTERVAL)
+
+    def interval_for_group(self, gid: str, now: float | None = None) -> float:
+        """Return interval pengecekan (detik) untuk grup: 20–30s jika aktif, 50s jika idle."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            return self._interval_for_group_locked(gid, ts)
+
+    def _due_groups(self, now: float, snap: dict) -> set:
+        due = set()
+        with self._lock:
+            for gid in list(self._group_next_check):
+                if gid not in snap:
+                    del self._group_next_check[gid]
+            for gid in snap:
+                next_at = self._group_next_check.get(gid)
+                if next_at is None:
+                    self._group_next_check[gid] = now + self._interval_for_group_locked(gid, now)
+                elif now >= next_at:
+                    due.add(gid)
+                    self._group_next_check[gid] = now + self._interval_for_group_locked(gid, now)
+        return due
+
     def _loop(self):
-        next_round = time.monotonic() + GROUP_CHECK_INTERVAL
         while self.ctx.running:
             woke = self._wake.wait(1.0)
             if not self.ctx.running:
@@ -92,16 +153,29 @@ class GroupService:
                     self._wake.clear()
                 self._reap()
                 continue
+            now = time.monotonic()
+            snap = self._snapshot()
+            checked = set()
             if woke:
                 self._wake.clear()
                 with self._lock:
                     only = None if self._requested_all else set(self._requested)
                     self._requested.clear()
                     self._requested_all = False
-                self._round(only)
-            elif time.monotonic() >= next_round:
-                next_round = time.monotonic() + GROUP_CHECK_INTERVAL
-                self._round(None)
+                if only is None:
+                    self._round(None)
+                    checked = set(snap.keys())
+                elif only:
+                    self._round(only)
+                    checked = set(only)
+                if checked:
+                    with self._lock:
+                        for gid in checked:
+                            if gid in snap:
+                                self._group_next_check[gid] = now + self._interval_for_group_locked(gid, now)
+            due = self._due_groups(now, snap) - checked
+            if due:
+                self._round(due)
             self._reap()
 
     def _snapshot(self) -> dict:
@@ -115,10 +189,16 @@ class GroupService:
             return {}
 
     def _round(self, only_group):   # only_group: set of group_id, atau None = semua
+        if self._paused:
+            return
         for gid, members in self._snapshot().items():
+            if self._paused:
+                return
             if only_group is not None and gid not in only_group:
                 continue
             for pid in members:
+                if self._paused:
+                    return
                 if pid != self.ctx.my_id:
                     self._submit(self._check_one, gid, pid, list(members))
 
@@ -196,6 +276,8 @@ class GroupService:
         return out
 
     def _check_one(self, gid: str, pid: str, members: list):
+        if self._paused:
+            return
         nonce = uuid.uuid4().hex[:16]
         with self._lock:
             if len(self._pending) >= MAX_PENDING_CHECKS:

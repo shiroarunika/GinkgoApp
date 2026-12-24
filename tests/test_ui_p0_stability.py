@@ -447,9 +447,11 @@ def test_ensure_call_audio_ready_queues_incoming_accept_when_busy(monkeypatch):
         on_denied=lambda: events.append("in_denied"),
     )
 
-    # Permission denied -> incoming call MUST receive on_denied instead of hanging silently
+    # Permission denied -> call still proceeds without mic (both outgoing and queued incoming)
     pending_callbacks[0][1]("Mic denied")
-    assert "in_denied" in events
+    assert "out_ready" in events
+    assert "in_ready" in events
+    assert "in_denied" not in events
     assert stub._call_perm_busy is False
 
 

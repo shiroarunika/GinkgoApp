@@ -5,12 +5,15 @@ from datetime import datetime
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from config import reader as configreader
 from utils import notif_helper as notif_helper
+from utils import unc_paths
 from appearance import theme
 from networking.shared import require_signed_discovery
 
 from ..helpers import RISKY_EXTENSIONS, classify_target, safe_message_box
 from ..security_dialog import SecurityDialog
+from ..album import AlbumGalleryDialog, can_collapse_with, is_collapsible_image
 from ..bubble import ChatBubble, MIN_BUBBLE_WIDTH
 from ..datechip import DateChip, day_label, day_of
 from ..constants import BUBBLE_MAX_WIDTH_RATIO, GROUP_GAP_SECONDS, MULTI_TARGET_KINDS
@@ -55,6 +58,7 @@ class ChatViewMixin:
                 self.text_input.blockSignals(False)
             if hasattr(self.text_input, "_fit_height"):
                 self.text_input._fit_height()
+            self._update_send_button()  # textChanged diblokir saat memulihkan draft.
 
     def _open_chat_with(self, target_id: str, is_group: bool = False, is_broadcast: bool = False):
         prev_id = getattr(self, "active_peer_id", None)
@@ -63,6 +67,10 @@ class ChatViewMixin:
             self._cancel_voice()
         if switching:
             self._save_chat_draft(prev_id)
+            if hasattr(self, "_exit_selection_mode"):
+                self._exit_selection_mode()
+            if hasattr(self, "_close_chat_search"):
+                self._close_chat_search(focus_input=False)
         self._typing_stop()          # beri tahu chat sebelumnya bahwa kita berhenti mengetik
         self._set_folder_mode(False)  # tombol folder kembali jadi tombol emoji
         from .. import quick_reply
@@ -76,6 +84,8 @@ class ChatViewMixin:
         kind = classify_target(target_id)
         # Hanya chat privat yang dicek presence-nya (grup/broadcast: None).
         self.net.set_active_peer(target_id if kind == "private" else None)
+        if hasattr(self.net, "set_active_group"):
+            self.net.set_active_group(target_id if kind == "group" else None)
         checking_timer = getattr(self, "_checking_timer", None)
         if checking_timer is not None:
             if kind == "private":
@@ -129,6 +139,8 @@ class ChatViewMixin:
         else:
             self.btn_add_person.setVisible(False)
         self.btn_call.setVisible(kind == "private")
+        if hasattr(self, "btn_search"):
+            self.btn_search.show()
         self._refresh_call_button()
         self._refresh_verify_button()
         self.chat_header_profile.set_clickable(kind in ("group", "private"))
@@ -198,9 +210,9 @@ class ChatViewMixin:
             if not sec.get("ed25519"):
                 missing.append("Ed25519")
             if sec.get("fs_unverified"):
-                missing.append("Forward Secrecy")
+                missing.append("EPK")
             if not sec.get("e2e_ip_id"):
-                missing.append("E2E IP + ID")
+                missing.append("E2E IPID")
             text += (" · Unverified " + ", ".join(missing)) if missing else " · verified"
         else:
             text += " · verified" if peer_info.get("key_state") == "trusted" else " · Unverified Ed25519"
@@ -260,6 +272,12 @@ class ChatViewMixin:
             self._set_folder_mode(False)
         self._sync_active_sidebar_row()
         self.net.set_active_peer(None)
+        if hasattr(self.net, "set_active_group"):
+            self.net.set_active_group(None)
+        if hasattr(self, "_exit_selection_mode"):
+            self._exit_selection_mode()
+        if hasattr(self, "_close_chat_search"):
+            self._close_chat_search(focus_input=False)
         self._clear_bubbles()
         self.empty_state_label.show()
         self.chat_header_avatar.clear()
@@ -269,6 +287,8 @@ class ChatViewMixin:
         self.chat_header_status.setStyleSheet(f"color: {theme.text.secondary}; background: transparent;")
         self.btn_add_person.hide()
         self.btn_call.hide()
+        if hasattr(self, "btn_search"):
+            self.btn_search.hide()
         self._refresh_verify_button()
         self.chat_header.hide()
         self.attachment_strip.set_paths([], animate=False)
@@ -287,8 +307,15 @@ class ChatViewMixin:
             self._show_peer_profile()
 
     def _close_active_chat(self):
-        """Esc: tutup chat yang sedang terbuka (panel kanan kembali ke keadaan kosong)."""
+        """Esc: keluar mode seleksi / tutup bar search / panel emoji dulu, baru tutup chat."""
         if not self.active_peer_id:
+            return
+        if getattr(self, "_selection_mode", False) and hasattr(self, "_exit_selection_mode"):
+            self._exit_selection_mode()
+            return
+        search_bar = getattr(self, "chat_search_bar", None)
+        if search_bar is not None and search_bar.isVisible():
+            self._close_chat_search(focus_input=True)
             return
         panel = getattr(self, "emoji_panel", None)
         if panel is not None and panel.isVisible():
@@ -311,6 +338,11 @@ class ChatViewMixin:
                 w.deleteLater()
         self._typing_bubble = None   # widgetnya ikut dihapus di atas; _sync_typing_bubble membuatnya lagi
         self.load_more_row.hide()
+        btn_jump = getattr(self, "btn_jump_present", None)
+        if btn_jump is not None:
+            btn_jump.hide()
+        if hasattr(self, "scroll_manager"):
+            self.scroll_manager.release()
         self.status_labels.clear()
         self.bubble_by_msg_id.clear()
         self.chat_images.clear()
@@ -339,6 +371,28 @@ class ChatViewMixin:
                 last_day = day
             first = False
 
+    def _iter_grouped_bubbles(self, msgs, target_id: str):
+        """Kelompokkan gambar berurutan yang boleh dilipat menjadi satu entri album.
+        Yield (msg_list, show_name, day_text)."""
+        buf = None
+        buf_show_name = False
+        buf_day_text = None
+        for msg, show_name, day_text in self._iter_with_days(msgs, target_id):
+            if buf is not None:
+                if day_text is None and can_collapse_with(buf[-1], msg):
+                    buf.append(msg)
+                    continue
+                yield buf, buf_show_name, buf_day_text
+                buf = None
+            if is_collapsible_image(msg):
+                buf = [msg]
+                buf_show_name = show_name
+                buf_day_text = day_text
+            else:
+                yield [msg], show_name, day_text
+        if buf is not None:
+            yield buf, buf_show_name, buf_day_text
+
     def _render_chat_history(self, target_id: str, keep_loaded: bool = False):
         """keep_loaded=False (buka chat): hanya BATCH_SIZE pesan terakhir, lalu ke bawah.
         keep_loaded=True (resize, hapus pesan, dll): pesan lama yang sudah dimuat
@@ -357,10 +411,13 @@ class ChatViewMixin:
         count = min(count, total)
         self.rendered_msg_count[target_id] = count
 
-        for msg, show_name, day_text in self._iter_with_days(messages[total - count:], target_id):
+        for group, show_name, day_text in self._iter_grouped_bubbles(messages[total - count:], target_id):
             if day_text:
                 self._add_day_chip(day_text)
-            self._create_bubble(msg, show_name)
+            if len(group) >= 2:
+                self._create_bubble(group[-1], show_name, album_msgs=group)
+            else:
+                self._create_bubble(group[0], show_name)
 
         self._update_load_more_row(target_id)
         self._sync_typing_bubble()
@@ -390,6 +447,14 @@ class ChatViewMixin:
             msg_data.update(extra)
 
         prev = self.history.append(target_id, msg_data)
+        if classify_target(target_id) == "group" and hasattr(self.net, "note_group_activity"):
+            self.net.note_group_activity(target_id)
+
+        if sender != "System" and classify_target(target_id) == "private":
+            if hasattr(self, "_bump_peer_order"):
+                self._bump_peer_order(target_id)
+            if hasattr(self, "_refresh_peer_list"):
+                self._refresh_peer_list()
 
         if self.active_peer_id == target_id:
             self.empty_state_label.hide()
@@ -409,7 +474,10 @@ class ChatViewMixin:
             if new_day:
                 self._add_day_chip(day_label(day))
                 show_name = True
-            self._create_bubble(msg_data, show_name)
+            if not new_day and self._try_collapse_into_last_bubble(msg_data):
+                pass
+            else:
+                self._create_bubble(msg_data, show_name)
             # hitungan "dari belakang" harus ikut naik, kalau tidak batch lama berikutnya duplikat
             self.rendered_msg_count[target_id] = self.rendered_msg_count.get(target_id, 0) + 1
             if is_me or near_bottom:
@@ -426,8 +494,37 @@ class ChatViewMixin:
             self.chat_layout.addWidget(chip)
         return chip
 
+    def _try_collapse_into_last_bubble(self, msg_data: dict) -> bool:
+        """Jika pesan baru adalah gambar yang cocok digabung dengan bubble terakhir di chat,
+        ganti bubble terakhir menjadi album yang memuat gambar baru tersebut."""
+        if not is_collapsible_image(msg_data):
+            return False
+        typing_b = getattr(self, "_typing_bubble", None)
+        last_idx = None
+        last_widget = None
+        for idx in range(self.chat_layout.count() - 1, self.BUBBLE_START_INDEX - 1, -1):
+            w = self.chat_layout.itemAt(idx).widget()
+            if w is None or w is typing_b:
+                continue
+            last_idx = idx
+            last_widget = w
+            break
+        if not isinstance(last_widget, ChatBubble):
+            return False
+        prev_msgs = list(last_widget.album_msgs) if last_widget.album_msgs else [last_widget.msg]
+        if not can_collapse_with(prev_msgs[-1], msg_data):
+            return False
+        prev_show_name = bool(getattr(last_widget, "_show_name", False))
+        self.chat_layout.takeAt(last_idx)
+        last_widget.hide()
+        last_widget.setParent(None)
+        last_widget.deleteLater()
+        combined = prev_msgs + [msg_data]
+        self._create_bubble(msg_data, prev_show_name, insert_index=last_idx, album_msgs=combined)
+        return True
+
     def _create_bubble(self, msg: dict, show_name: bool, insert_at_top: bool = False,
-                       insert_index: int = None):
+                       insert_index: int = None, album_msgs: list = None):
         avatar_pixmap = None
         if show_name:
             peer_id = msg.get("force_id", self.active_peer_id)
@@ -443,29 +540,40 @@ class ChatViewMixin:
             poll_view = self._poll_view(self.active_peer_id, msg["poll"]["id"])
         else:
             poll_view = None
-        bubble = ChatBubble(msg, show_name, avatar_pixmap, self.active_peer_id, max_w, poll_view=poll_view)
+        bubble = ChatBubble(msg, show_name, avatar_pixmap, self.active_peer_id, max_w,
+                            poll_view=poll_view, album_msgs=album_msgs)
         bubble.poll_voted.connect(self._vote_poll)
         bubble.poll_details.connect(self._show_poll_votes)
         bubble.react_clicked.connect(self._open_reaction_picker)
         bubble.set_reactions(self._reaction_view(self.active_peer_id, msg))
         bubble.reply_clicked.connect(self._start_reply)
+        bubble.forward_requested.connect(self._start_forward)
+        bubble.select_requested.connect(self._toggle_bubble_selection)
         bubble.quote_clicked.connect(self._scroll_to_message)
         bubble.delete_requested.connect(self._delete_message)
         bubble.open_link.connect(self._open_link_or_path)
         bubble.open_image.connect(self._open_local_file)
         bubble.open_file.connect(self._open_local_file)
+        bubble.album_show_more.connect(self._open_album_gallery)
         bubble.file_accept.connect(lambda m: self._answer_offer(m, "accept"))
         bubble.file_save_as.connect(lambda m: self._answer_offer(m, "save_as"))
         bubble.file_reject.connect(lambda m: self._answer_offer(m, "reject"))
         bubble.file_request.connect(self._request_file_again)
 
         msg_id = msg.get("msg_id")
-        if bubble.image_pixmap is not None:
+        if bubble.album_pixmaps:
+            self.chat_images.extend(bubble.album_pixmaps)
+        elif bubble.image_pixmap is not None:
             self.chat_images.append(bubble.image_pixmap)  # keep-alive
         if msg_id:
             if bubble.status_label is not None:
                 self.status_labels[msg_id] = bubble.status_label
             self.bubble_by_msg_id[msg_id] = bubble
+        if bubble.album_msgs:
+            for member in bubble.album_msgs:
+                mid = member.get("msg_id")
+                if mid:
+                    self.bubble_by_msg_id[mid] = bubble
 
         if insert_index is not None:
             self.chat_layout.insertWidget(insert_index, bubble)
@@ -474,6 +582,22 @@ class ChatViewMixin:
         else:
             self.chat_layout.addWidget(bubble)
             self._typing_keep_last()
+        if getattr(self, "_selection_mode", False):
+            bubble.set_selection_state(True, False)
+
+    def _open_album_gallery(self, album_msgs: list, highlight_msg_id: str = ""):
+        """Buka popup galeri 1 kolom besar untuk semua gambar di dalam satu album."""
+        if not album_msgs:
+            return
+        AlbumGalleryDialog(
+            self.window(),
+            album_msgs,
+            on_open_image=self._open_local_file,
+            on_reply=self._start_reply,
+            on_forward=self._start_forward,
+            on_delete=self._delete_message,
+            highlight_msg_id=highlight_msg_id,
+        ).exec()
 
     # ------------------------------------------------------------------
     # AKSI DARI BUBBLE
@@ -487,11 +611,12 @@ class ChatViewMixin:
         else:
             if not href:
                 return
-            # UNC network path (\\server\share): ALWAYS ask confirmation BEFORE calling
-            # os.path.exists() or os.startfile(), because either call triggers an outbound
-            # Windows SMB connection (which sends Net-NTLMv2 auth to the remote host).
-            if href.startswith("\\\\") or href.startswith("//"):
-                host = href.lstrip("\\/").split("\\", 1)[0].split("/", 1)[0]
+            # UNC network path (\\server\share): when Open UNC confirmation is enabled in
+            # Security settings, ask confirmation BEFORE calling os.path.exists() or os.startfile(),
+            # because either call triggers an outbound Windows SMB connection.
+            is_unc = href.startswith(("\\\\", "//"))
+            host = href.lstrip("\\/").split("\\", 1)[0].split("/", 1)[0] if is_unc else ""
+            if is_unc and configreader.get_open_unc_confirmation():
                 answer = safe_message_box(
                     self, QMessageBox.Icon.Question, "Open network path?",
                     f"This link points to a Windows network share on \"{host}\":\n\n{href}\n\n"
@@ -502,7 +627,13 @@ class ChatViewMixin:
                 )
                 if answer != QMessageBox.StandardButton.Yes:
                     return
-            if not os.path.exists(href):
+            # \\host menampilkan daftar share di Explorer meski os.path.exists() bisa False.
+            if is_unc:
+                href = unc_paths.normalize_unc_path(href)
+            is_host = bool(host) and href.strip("\\/") == host
+            if is_host:
+                href = "\\\\" + host
+            elif not os.path.exists(href):
                 safe_message_box(self, QMessageBox.Icon.Warning, "File not found",
                                  "This file has been moved or deleted.")
                 return
@@ -516,10 +647,15 @@ class ChatViewMixin:
                 )
                 if answer != QMessageBox.StandardButton.Yes:
                     return
+            folder = is_host or (is_unc and os.path.isdir(href))
             try:
-                os.startfile(href)
+                if folder:
+                    unc_paths.open_unc_folder(href, new_window=configreader.get_open_unc_new_window())
+                else:
+                    os.startfile(href)
             except Exception as e:
-                safe_message_box(self, QMessageBox.Icon.Warning, "Failed to open the file", str(e))
+                title = "Failed to open network path" if folder else "Failed to open the file"
+                safe_message_box(self, QMessageBox.Icon.Warning, title, str(e))
 
     def _open_local_file(self, path: str):
         """Buka file lokal dengan program bawaan. File yang bisa dijalankan sebagai

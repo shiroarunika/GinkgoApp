@@ -843,6 +843,8 @@ class NetEventsMixin:
         # Catat waktunya SEBELUM pengecekan "sedang dilihat": peer yang baru saja mengirim
         # pesan naik ke paling atas daftar, walau chat-nya sedang terbuka dan tanpa notifikasi.
         self.__dict__.setdefault("last_notified", {})[target_id] = time.monotonic()
+        if classify_target(target_id) == "private" and hasattr(self, "_bump_peer_order"):
+            self._bump_peer_order(target_id)
         top_level = self.window()
         # Chat yang sedang terbuka hanya "dibaca" kalau jendelanya benar-benar terlihat dan
         # aktif. Kalau di-minimize, tertutup aplikasi lain, atau halaman Settings yang tampil,
@@ -866,12 +868,18 @@ class NetEventsMixin:
             show_popup = prefs["notify"] and not prefs["hide_toast"]
             play_sound = prefs["sound"]
 
-            mode = getattr(configreader, "quick_reply_mode", "off")
+            mode = configreader.quick_reply_mode
             try:
                 show_context = configreader.get_show_notification_context()
             except Exception:
                 show_context = False
-            can_quick_reply = bool(configreader.notification_enabled and show_popup and show_context)
+            peer_quick_reply = bool(prefs.get("quick_reply", True))
+            can_quick_reply = bool(
+                configreader.notification_enabled
+                and show_popup
+                and show_context
+                and peer_quick_reply
+            )
             if mode != "off" and can_quick_reply:
                 from .. import quick_reply
                 app_focused = bool(top_level.isActiveWindow() and not top_level.isMinimized())
@@ -925,7 +933,9 @@ class NetEventsMixin:
             return                                   # grup sudah dihapus / ditinggalkan sejak toast muncul
         if kind == "broadcast_custom" and target_id not in self.active_broadcasts:
             return
-        if kind == "private" and getattr(configreader, "quick_reply_mode", "off") == "toast":
+        if (kind == "private"
+                and configreader.quick_reply_mode == "toast"
+                and peer_prefs.get(target_id).get("quick_reply", True)):
             self._open_quick_reply_for(target_id, None)
             return
         win = self.window()

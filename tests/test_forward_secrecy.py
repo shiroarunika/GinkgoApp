@@ -310,10 +310,9 @@ def test_peer_profile_dialog_shows_verification_notes(qapp):
         },
     )
     texts = [lbl.text() for lbl in dlg.findChildren(QLabel)]
-    assert "Verified Security" in texts
     assert "Ed25519" in texts
-    assert "Forward Secrecy" in texts
-    assert "E2E IP + ID" in texts
+    assert "Ephemeral Key" in texts
+    assert "IPID Config" in texts
     assert "Verified" in texts
     assert "Unverified" in texts
     assert all("✓" not in t and "✕" not in t for t in texts)
@@ -335,7 +334,7 @@ def test_peer_profile_dialog_shows_verification_notes(qapp):
         _status_color=lambda s: "#4CAF50",
     )
     status_text, _color = ChatViewMixin._private_status(stub, "P1", {"status": "online", "key_state": "trusted"})
-    assert status_text == "Online · Unverified Forward Secrecy"
+    assert status_text == "Online · Unverified EPK"
 
 
 def test_v3_legacy_x25519_fallback_decrypts_messages_and_files(tmp_path, monkeypatch):
@@ -423,17 +422,28 @@ def test_epk_status_transitions_anti_downgrade_and_negative_cache(tmp_path, monk
     assert probed == []
 
 
-def test_group_service_pause_skips_outgoing_but_keeps_ack(tmp_path):
+def test_group_service_pause_skips_outgoing_but_keeps_ack(tmp_path, monkeypatch):
     from networking.groups import GroupService
     from networking.messaging import MessageService
 
     ctx = NodeContext("Me", "ME", "10.0.0.1", "10.0.0.255", Callbacks())
+    ctx.group_snapshot = lambda: {"GROUP-1": ["ME", "PEER-1"]}
     reg = PeerRegistry(str(tmp_path / "peers.json"))
     msg = MessageService(ctx, reg)
+    sent = []
+    monkeypatch.setattr(msg, "_send_to_peer", lambda pid, payload, timeout=None: sent.append((pid, payload)) or True)
     gs = GroupService(ctx, reg, msg)
     try:
         gs.set_paused(True)
         assert gs._paused is True
+        gs._round(None)
+        gs._check_one("GROUP-1", "PEER-1", ["ME", "PEER-1"])
+        assert sent == []  # outgoing group_check skipped while paused/unfocused
+
+        # Incoming group_check from another peer still gets answered with group_ack
+        gs._on_check({"group_id": "GROUP-1", "id": "PEER-1", "nonce": "abc123", "members_ids": ["ME", "PEER-1"]}, ("10.0.0.2", 50000))
+        assert len(sent) == 1 and sent[0][1]["type"] == "group_ack"
+
         gs.set_paused(False)
         assert gs._paused is False
     finally:
@@ -531,6 +541,53 @@ def test_discovery_sends_hello_at_zero_and_two_seconds(tmp_path, monkeypatch):
     for packet, target in (entry.args for entry in unicast.call_args_list):
         assert target == "100.64.0.9"
         assert json.loads(packet)["invited"] is True
+
+
+def test_discovery_announce_on_restore_sends_once_with_10s_cooldown(tmp_path, monkeypatch):
+    from networking import discovery as disc_mod
+
+    ctx = NodeContext("Me", "ME", "192.168.1.5", "192.168.1.255", Callbacks())
+    reg = PeerRegistry(str(tmp_path / "peers.json"))
+    disc = DiscoveryService(ctx, reg)
+    ctx.begin()
+
+    now = [100.0]
+    sent = []
+    monkeypatch.setattr(disc_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ctx, "wait", lambda _s: False)
+    monkeypatch.setattr(disc_mod, "run_async", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(disc, "_broadcast_on_iface", lambda payload, ip, bcast: sent.append((ip, bcast)))
+    monkeypatch.setattr(disc_mod, "get_local_ipv4_networks", lambda: [("192.168.1.5", "255.255.255.0", "192.168.1.255")])
+    monkeypatch.setattr(disc_mod, "udp_broadcast_enabled", lambda: True)
+
+    try:
+        # Startup announce sends twice (0s & 2s) and starts cooldown timer
+        disc.announce()
+        assert len(sent) == 2
+        sent.clear()
+
+        # Restoring within 10s of startup is suppressed
+        now[0] = 105.0
+        assert disc.announce_on_restore() is False
+        assert sent == []
+
+        # Restoring at exactly +10s sends 1x broadcast only
+        now[0] = 110.0
+        assert disc.announce_on_restore() is True
+        assert len(sent) == 1
+        sent.clear()
+
+        # Rapid reopen 3s later is suppressed
+        now[0] = 113.0
+        assert disc.announce_on_restore() is False
+        assert sent == []
+
+        # Reopen after another 10s sends 1x broadcast again
+        now[0] = 120.0
+        assert disc.announce_on_restore() is True
+        assert len(sent) == 1
+    finally:
+        ctx.shutdown()
 
 
 @pytest.mark.parametrize("initial_bind_failed", [True, False])

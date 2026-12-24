@@ -26,17 +26,29 @@ import threading
 from .sanitize import VOICE_SAMPLE_RATE
 
 try:
-    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
     from cryptography.hazmat.primitives import serialization
     AVAILABLE = True
 except ImportError:                       # paket 'cryptography' tidak terpasang
     AVAILABLE = False
 
+from . import _net_native
+
+NATIVE_AVAILABLE = True
+
 LABEL_CALL = b"ginkgo-call-v1"
+LABEL_CALL_SCREEN = b"ginkgo-call-screen-v1"
+
+# --- Screen Share ---
+SCREEN_KIND_H264 = 1
+SCREEN_KIND_JPEG = 2
+SCREEN_KIND_AUDIO = 3
+SCREEN_FLAG_KEYFRAME = 1
+SCREEN_FLAG_AUDIO_MONO_24K = 2
+SCREEN_HEADER_LEN = 18       # >BBHH4sQ: kind, flags, width, height, call_tag, seq
+SCREEN_MAX_FRAME = 2 * 1024 * 1024
 
 # --- Audio ---
 FRAME_MS = 20
@@ -119,63 +131,45 @@ class ReplayWindow:
 
 
 class CallCipher:
-    """Enkripsi dan dekripsi paket satu panggilan (satu kunci per arah)."""
+    """Enkripsi dan dekripsi paket satu panggilan (C++17 _net_native)."""
 
     def __init__(self, send_key: bytes, recv_key: bytes, send_dir: int, recv_dir: int, call_tag: bytes):
-        self._send = ChaCha20Poly1305(send_key)
-        self._recv = ChaCha20Poly1305(recv_key)
-        self._send_dir = send_dir
-        self._recv_dir = recv_dir
         self.call_tag = call_tag
-        self._seq = 0
-        self._seq_lock = threading.Lock()
-        self._replay = ReplayWindow()
-        self._replay_lock = threading.Lock()
-
-    @staticmethod
-    def _nonce(direction: int, seq: int) -> bytes:
-        return b"\x00\x00\x00" + bytes([direction]) + struct.pack(">Q", seq)
+        self._native = _net_native.call_cipher_new(send_key, recv_key, int(send_dir), int(recv_dir), call_tag)
 
     def seal(self, kind: int, payload: bytes) -> bytes:
-        if len(payload) > MAX_PAYLOAD:
-            raise ValueError("payload is too large")
-        with self._seq_lock:
-            seq = self._seq
-            self._seq += 1
-        header = struct.pack(">B4sQ", kind, self.call_tag, seq)
-        return header + self._send.encrypt(self._nonce(self._send_dir, seq), payload, header)
+        return _net_native.call_cipher_seal(self._native, kind, payload)
 
     def open(self, datagram: bytes):
         """-> (jenis, nomor urut, payload). Raise CallPacketError (subkelas) kalau paket ditolak."""
-        if len(datagram) < HEADER_LEN + TAG_LEN:
-            raise MalformedPacket("datagram is too short")
-        header = datagram[:HEADER_LEN]
-        kind, tag, seq = struct.unpack(">B4sQ", header)
-        if tag != self.call_tag:
+        status, kind, seq, payload = _net_native.call_cipher_open(self._native, datagram)
+        if status == _net_native.STATUS_OK:
+            return kind, seq, payload
+        if status == _net_native.STATUS_FOREIGN:
             raise ForeignCall("call tag does not match")
-        if kind not in (KIND_PROBE, KIND_AUDIO):
-            raise MalformedPacket("unknown packet kind")
-        try:
-            payload = self._recv.decrypt(self._nonce(self._recv_dir, seq), datagram[HEADER_LEN:], header)
-        except InvalidTag as e:
-            raise AuthFailed("authentication failed") from e
-        with self._replay_lock:                  # dicatat SETELAH lolos autentikasi: paket palsu tidak menggeser jendela
-            if not self._replay.accept(seq):
-                raise ReplayedPacket("duplicate or too old")
-        return kind, seq, payload
+        if status == _net_native.STATUS_AUTH_FAILED:
+            raise AuthFailed("authentication failed")
+        if status == _net_native.STATUS_REPLAYED:
+            raise ReplayedPacket("duplicate or too old")
+        raise MalformedPacket("datagram is malformed")
 
 
 def call_tag_of(call_id: str) -> bytes:
     return bytes.fromhex(call_id)[:CALL_TAG_LEN]
 
 
+def exchange_secret(private, peer_public: bytes) -> bytes:
+    """Shared secret X25519 mentah. ValueError kalau kunci publik lawan tidak sah."""
+    try:
+        return private.exchange(X25519PublicKey.from_public_bytes(peer_public))
+    except Exception as e:                      # noqa: BLE001 - panjang/titik tidak sah
+        raise ValueError(f"the peer's call key is invalid: {e}") from e
+
+
 def derive_cipher(private, peer_public: bytes, call_id: str, caller_id: str, callee_id: str,
                   i_am_caller: bool) -> CallCipher:
     """Kunci per arah dari shared secret X25519. ValueError kalau kunci publik lawan tidak sah."""
-    try:
-        secret = private.exchange(X25519PublicKey.from_public_bytes(peer_public))
-    except Exception as e:                      # noqa: BLE001 - panjang/titik tidak sah
-        raise ValueError(f"the peer's call key is invalid: {e}") from e
+    secret = exchange_secret(private, peer_public)
     salt = bytes.fromhex(call_id)
     ids = b"|" + caller_id.encode("utf-8") + b"|" + callee_id.encode("utf-8")
     to_callee = _hkdf(secret, salt, LABEL_CALL + b"|caller->callee" + ids)
@@ -183,6 +177,50 @@ def derive_cipher(private, peer_public: bytes, call_id: str, caller_id: str, cal
     if i_am_caller:
         return CallCipher(to_callee, to_caller, 0, 1, call_tag_of(call_id))
     return CallCipher(to_caller, to_callee, 1, 0, call_tag_of(call_id))
+
+
+class ScreenCipher:
+    """Enkripsi/dekripsi satu stream screen-share TCP (C++17 _net_native)."""
+
+    def __init__(self, key: bytes, direction: int, call_tag: bytes):
+        self.call_tag = call_tag
+        self._native = _net_native.screen_cipher_new(key, int(direction), call_tag)
+
+    def seal_frame(self, kind: int, flags: int, width: int, height: int, payload: bytes) -> bytes:
+        """-> [4 byte total_len][18 byte header AAD][ciphertext + 16 byte tag]."""
+        return _net_native.screen_cipher_seal_frame(
+            self._native, kind, flags & 0xFF, int(width), int(height), payload,
+        )
+
+    def open_frame(self, body: bytes):
+        """-> (kind, flags, width, height, seq, payload). Raise CallPacketError jika tidak sah."""
+        status, kind, flags, width, height, seq, payload = _net_native.screen_cipher_open_frame(
+            self._native, body,
+        )
+        if status == _net_native.STATUS_OK:
+            return kind, flags, width, height, seq, payload
+        if status == _net_native.STATUS_FOREIGN:
+            raise ForeignCall("screen call tag does not match")
+        if status == _net_native.STATUS_REPLAYED:
+            raise ReplayedPacket("out-of-order or replayed screen frame")
+        if status == _net_native.STATUS_AUTH_FAILED:
+            raise AuthFailed("screen authentication failed")
+        raise MalformedPacket("screen frame is malformed")
+
+
+def derive_screen_cipher(secret: bytes, call_id: str, stream_id: str, caller_id: str,
+                         callee_id: str, sender_is_caller: bool) -> ScreenCipher:
+    """Kunci ChaCha20-Poly1305 unik per sesi stream screen share (domain & stream_id terpisah)."""
+    salt = bytes.fromhex(call_id) + bytes.fromhex(stream_id)
+    ids = b"|" + caller_id.encode("utf-8") + b"|" + callee_id.encode("utf-8")
+    direction_label = b"|caller->callee" if sender_is_caller else b"|callee->caller"
+    direction_byte = 2 if sender_is_caller else 3
+    key = _hkdf(secret, salt, LABEL_CALL_SCREEN + direction_label + ids)
+    return ScreenCipher(key, direction_byte, call_tag_of(call_id))
+
+
+def new_stream_id() -> str:
+    return os.urandom(16).hex()
 
 
 def new_call_id() -> str:
@@ -258,62 +296,43 @@ def evaluate(result: dict):
 
 
 # ----------------------------------------------------------------------
-class JitterBuffer:
-    """Menampung frame suara yang datang tidak teratur, lalu mengeluarkannya satu per 20 ms berurutan.
+class _NativeFramesView:
+    """View ringan agar `len(buf._frames)` tetap konsisten saat backed by C++."""
 
-    - Pemutaran baru mulai setelah `target` frame terkumpul (menahan sedikit untuk meratakan jitter).
-    - Frame yang hilang diganti hening, frame yang datang terlambat (sudah lewat giliran) dibuang.
-    - Isi dibatasi `max_frames`: kalau pengirim lebih cepat, yang terlama dibuang agar jeda tidak menumpuk.
-    - Habis di tengah jalan (underrun): hening, lalu menunggu `target` frame lagi dan lanjut dari frame
-      terlama yang ada, tidak memutar hening sepanjang celah yang terlewat.
-    Dipakai dari beberapa thread; semua method aman dipanggil bersamaan."""
+    __slots__ = ("_cap",)
+
+    def __init__(self, cap):
+        self._cap = cap
+
+    def __len__(self) -> int:
+        return _net_native.jitter_len(self._cap)
+
+
+class JitterBuffer:
+    """Jitter buffer suara thread-safe (C++17 _net_native)."""
 
     def __init__(self, target: int = 3, max_frames: int = 12):
-        self._target = target
-        self._max = max_frames
-        self._frames = {}
-        self._next = 0                           # nomor urut yang diputar berikutnya
-        self._floor = 0                          # nomor di bawah ini sudah lewat: dianggap terlambat
-        self._primed = False
-        self._lock = threading.Lock()
-        self.lost = 0
-        self.late = 0
-        self.underruns = 0
+        self._native = _net_native.jitter_new(target, max_frames, FRAME_BYTES)
+        self._frames = _NativeFramesView(self._native)
+
+    @property
+    def lost(self) -> int:
+        return _net_native.jitter_stats(self._native)[0]
+
+    @property
+    def late(self) -> int:
+        return _net_native.jitter_stats(self._native)[1]
+
+    @property
+    def underruns(self) -> int:
+        return _net_native.jitter_stats(self._native)[2]
 
     def push(self, seq: int, pcm: bytes):
-        with self._lock:
-            if seq < self._floor:
-                self.late += 1
-                return
-            self._frames[seq] = pcm
-            while len(self._frames) > self._max:
-                del self._frames[min(self._frames)]
-                if self._primed:
-                    self._next = self._floor = min(self._frames)
-            if not self._primed and len(self._frames) >= self._target:
-                self._primed = True
-                self._next = self._floor = min(self._frames)
+        _net_native.jitter_push(self._native, seq, pcm)
 
     def pop(self) -> bytes:
         """Frame berikutnya untuk diputar (hening kalau belum siap atau hilang)."""
-        with self._lock:
-            if not self._primed:
-                return SILENCE
-            if not self._frames:
-                self.underruns += 1
-                self._primed = False
-                return SILENCE
-            if self._next in self._frames:
-                pcm = self._frames.pop(self._next)
-            else:
-                pcm = SILENCE                    # frame ini hilang; yang berikutnya sudah ada
-                self.lost += 1
-            self._next += 1
-            self._floor = self._next
-            return pcm
+        return _net_native.jitter_pop(self._native)
 
     def clear(self):
-        with self._lock:
-            self._frames.clear()
-            self._next = self._floor = 0
-            self._primed = False
+        _net_native.jitter_clear(self._native)

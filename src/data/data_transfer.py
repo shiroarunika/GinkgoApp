@@ -511,6 +511,8 @@ def _collect_files():
             for fname in sorted(filenames):
                 if fname.endswith(".tmp") or ".corrupt-" in fname:
                     continue
+                if folder == "history" and fname in ("history.db", "history.db-wal", "history.db-shm", "history.db-journal"):
+                    continue
                 full = os.path.join(dirpath, fname)
                 if _is_reparse_or_link(full) or not os.path.isfile(full):
                     continue
@@ -562,6 +564,24 @@ def export_data(dest_path: str, password: str = "") -> dict:
                     entries.append({"path": rel, "enc": was_encrypted, "size": len(data),
                                     "sha256": hashlib.sha256(data).hexdigest()})
                     total += len(data)
+                # Ekspor chat dari SQLite history.db sebagai history/<stem>.json portabel
+                exported_rels = {e["path"] for e in entries}
+                try:
+                    from data.history_store import HistoryStore
+                    store = HistoryStore(userdata.HISTORY_DIR)
+                    try:
+                        for stem, payload in store.export_all_chats():
+                            rel = f"history/{stem}.json"
+                            if rel in exported_rels:
+                                continue
+                            zf.writestr(f"data/{rel}", payload)
+                            entries.append({"path": rel, "enc": True, "size": len(payload),
+                                            "sha256": hashlib.sha256(payload).hexdigest()})
+                            total += len(payload)
+                    finally:
+                        store.close()
+                except Exception as e:
+                    skipped.append(("history/history.db", f"{type(e).__name__}"))
                 manifest = {
                     "format": FORMAT_VERSION, "app": APP_NAME,
                     "created": time.strftime("%Y-%m-%d %H:%M:%S"),

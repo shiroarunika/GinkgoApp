@@ -17,6 +17,7 @@ from ui.chat.signals import ChatSignals
 from ui.chat.mixins.cleanup import CleanupMixin
 from ui.chat.mixins.polls import PollMixin
 from ui.chat.mixins.reactions import ReactionMixin
+from ui.chat.mixins.search import SearchMixin
 from ui.chat.mixins import (
     BuildUIMixin,
     SidebarMixin,
@@ -33,7 +34,7 @@ from ui.chat.mixins import (
 )
 
 
-class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTransferMixin, ComposerMixin, AttachmentMixin, VoiceNoteMixin, CallMixin, ChatViewMixin, ScrollingMixin, TypingMixin, CleanupMixin, PollMixin, ReactionMixin, QWidget):
+class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTransferMixin, ComposerMixin, AttachmentMixin, VoiceNoteMixin, CallMixin, ChatViewMixin, ScrollingMixin, TypingMixin, CleanupMixin, PollMixin, ReactionMixin, SearchMixin, QWidget):
     """Jendela chat utama. Perilakunya disusun dari mixin di chat/mixins/;
     class ini hanya memegang state, jaringan, dan event level-jendela."""
 
@@ -96,9 +97,13 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self._build_ui()
         unc_paths.refresh_async()        # daftar folder yang di-share dibaca di latar (untuk paste -> UNC)
         self.text_input.textChanged.connect(self._on_input_text_changed)
+        self.text_input.user_typed.connect(self._close_emoji_panel_on_typing)
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._esc_shortcut.activated.connect(self._close_active_chat)
+        self._find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
+        self._find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._find_shortcut.activated.connect(self._open_chat_search)
         self._init_resize_timer()
         self._init_checking_timer()
         self._init_cleanup()

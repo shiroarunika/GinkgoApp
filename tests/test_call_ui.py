@@ -204,17 +204,80 @@ def test_speaker_never_writes_more_than_the_free_space(qapp):
     assert written == []
 
 
-def test_starting_without_a_microphone_or_speaker_reports_why(qapp, monkeypatch):
+def test_starting_without_a_microphone_or_speaker_warns_without_failing(qapp, monkeypatch):
     from ui.chat import call_audio
-    reasons = []
+    warnings, failures = [], []
     audio = _audio(lambda f: None)
-    audio.failed.connect(reasons.append)
+    audio.warning.connect(warnings.append)
+    audio.failed.connect(failures.append)
+
+    # Both missing -> still starts cleanly and emits non-fatal warning.
     monkeypatch.setattr(call_audio, "resolve_device", lambda kind: QAudioDevice())
-    assert audio.start() is False and "microphone" in reasons[-1].lower()
+    assert audio.start() is True
+    assert audio.active is True and audio.has_mic is False and audio.has_speaker is False
+    assert failures == []
+    assert "microphone" in warnings[-1].lower() and "speaker" in warnings[-1].lower()
+
+    # Only speaker missing -> starts with mic active and warns about speaker.
+    fake_source = mock.MagicMock()
+    fake_source.start.return_value = mock.MagicMock()
+    fake_source.error.return_value = types.SimpleNamespace(name="NoError")
+    monkeypatch.setattr(call_audio, "QAudioSource", lambda *a, **kw: fake_source)
+    monkeypatch.setattr(call_audio, "_candidate_formats", lambda _dev: [call_audio.voice_format()])
     monkeypatch.setattr(call_audio, "resolve_device",
                         lambda kind: QAudioDevice() if kind == "output" else mock.MagicMock(isNull=lambda: False))
-    assert audio.start() is False and "speaker" in reasons[-1].lower()
-    assert audio.active is False
+    assert audio.start() is True
+    assert audio.active is True and audio.has_mic is True and audio.has_speaker is False
+    assert failures == []
+    assert "speaker" in warnings[-1].lower()
+    audio.stop()
+
+
+def test_mid_call_fatal_error_warns_and_keeps_other_stream_alive(qapp):
+    warnings, failures = [], []
+    audio = _audio(lambda f: None)
+    audio.warning.connect(warnings.append)
+    audio.failed.connect(failures.append)
+    audio.active = True
+    audio.has_mic = True
+    audio.has_speaker = True
+    audio._timer.start()
+
+    src = mock.MagicMock()
+    src.error.return_value = types.SimpleNamespace(name="FatalError")
+    sink = mock.MagicMock()
+    sink.error.return_value = types.SimpleNamespace(name="NoError")
+    sink.bytesFree.return_value = 0
+    sink.bufferSize.return_value = 3200
+    audio._source = src
+    audio._io = mock.MagicMock(readAll=lambda: types.SimpleNamespace(data=lambda: b""))
+    audio._sink = sink
+    audio._out = mock.MagicMock()
+
+    audio._tick()
+    assert failures == []
+    assert audio.has_mic is False and audio.has_speaker is True
+    assert audio._timer.isActive() is True
+    assert "microphone" in warnings[-1].lower()
+    audio.stop()
+
+
+def test_call_window_audio_warning_banner_and_mic_availability(qapp):
+    w = CallWindow("Alice")
+    w.show_active()
+    w.set_audio_warning("No microphone detected — the other person cannot hear you.")
+    w.set_mic_available(False)
+    assert not w._audio_warning_bar.isHidden()
+    assert "microphone" in w.lbl_audio_warning.text().lower()
+    assert not w.btn_mute.isEnabled() and w._cap_mute.text() == "No mic"
+
+    # Banner stays visible in remote screen-share video mode.
+    w.show_remote_screen(has_audio=False)
+    assert not w._audio_warning_bar.isHidden()
+
+    # Banner hides once call ends.
+    w.show_ended("Call ended.", warning=False)
+    assert w._audio_warning_bar.isHidden()
 
 
 # ======================================================================
@@ -321,14 +384,17 @@ def test_a_refused_call_shows_the_reason_and_starts_nothing_else(chat):
     assert chat.shown["warnings"] == ["This contact is offline or unreachable."]
 
 
-def test_no_microphone_stops_the_call_before_it_starts(chat, monkeypatch):
+def test_no_microphone_starts_call_with_warning_in_call_window(chat, monkeypatch):
     from ui.chat.mixins import calls as calls_mixin
     monkeypatch.setattr(calls_mixin, "resolve_device",
                         lambda kind: mock.MagicMock(isNull=lambda: kind == "input"))
     chat._open_chat_with("PEER1")
     chat.btn_call.click()
-    chat.net.start_call.assert_not_called()
-    assert "microphone" in chat.shown["warnings"][0].lower()
+    chat.net.start_call.assert_called_once_with("PEER1")
+    assert chat.shown["warnings"] == []
+    chat._handle_call_event(_event("state", state="calling", outgoing=True))
+    assert not chat._call_window._audio_warning_bar.isHidden()
+    assert "microphone" in chat._call_window.lbl_audio_warning.text().lower()
 
 
 def _event(kind, **extra):
@@ -368,13 +434,15 @@ def test_incoming_call_shows_the_window_and_a_toast_and_buttons_answer(chat):
     chat.net.hang_up_call.assert_called_once_with("c" * 32)
 
 
-def test_accepting_without_a_microphone_declines_the_call_instead(chat, monkeypatch):
+def test_accepting_without_a_microphone_proceeds_with_warning(chat, monkeypatch):
     from ui.chat.mixins import calls as calls_mixin
     monkeypatch.setattr(calls_mixin, "resolve_device", lambda kind: mock.MagicMock(isNull=lambda: True))
     chat._handle_call_event(_event("incoming"))
+    assert not chat._call_window._audio_warning_bar.isHidden()
+    assert "without audio" in chat._call_window.lbl_audio_warning.text().lower()
     chat._call_window.btn_accept.click()
-    chat.net.accept_call.assert_not_called()
-    chat.net.reject_call.assert_called_once_with("c" * 32)
+    chat.net.accept_call.assert_called_once_with("c" * 32)
+    chat.net.reject_call.assert_not_called()
 
 
 def test_a_network_failure_shows_a_persistent_warning_and_a_history_line(chat):

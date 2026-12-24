@@ -31,7 +31,7 @@ SECURITY_PRESETS = {
         ),
         "bullets": (
             "Ed25519 key change warnings OFF  ·  Auto-download files ON  ·  "
-            "IP roaming ON  ·  UDP broadcast ON  ·  Forward Secrecy OFF"
+            "IP roaming ON  ·  UDP broadcast ON  ·  Forward Secrecy OFF  ·  Open UNC confirmation OFF"
         ),
     },
     "medium": {
@@ -39,7 +39,7 @@ SECURITY_PRESETS = {
         "desc": "Use this for trusted network but not public area. Your identity are safe",
         "bullets": (
             "Ed25519 signature & key change warnings ON  ·  Auto-download files ON  ·  "
-            "IP roaming ON  ·  UDP broadcast ON  ·  Forward Secrecy OFF"
+            "IP roaming ON  ·  UDP broadcast ON  ·  Forward Secrecy OFF  ·  Open UNC confirmation OFF"
         ),
     },
     "high": {
@@ -50,7 +50,8 @@ SECURITY_PRESETS = {
         ),
         "bullets": (
             "Strict identity & IP warnings ON  ·  Auto-download files OFF  ·  IP roaming OFF  ·  "
-            "UDP broadcast OFF  ·  Allow search from broadcast OFF  ·  Forward Secrecy ON"
+            "UDP broadcast OFF  ·  Allow search from broadcast OFF  ·  Forward Secrecy ON  ·  "
+            "Open UNC confirmation ON"
         ),
     },
 }
@@ -999,7 +1000,7 @@ class SetupWizard(QWidget):
         q_row = QHBoxLayout()
         q_row.addWidget(QLabel("Quick Reply mode:"))
         self.combo_qr_mode = QComboBox()
-        cur_qr = configreader.get_quick_reply_mode()
+        cur_qr = configreader.DEFAULT_QUICK_REPLY_MODE
         for idx, (lbl, val) in enumerate(QUICK_REPLY_MODES):
             self.combo_qr_mode.addItem(lbl, val)
             if val == cur_qr:
@@ -1146,7 +1147,7 @@ class SetupWizard(QWidget):
                 theme_name="white" if self.rb_theme_white.isChecked() else "dark",
                 unc_mode=self.combo_unc_mode.currentData() or "ask",
                 unc_advanced=self.sw_unc_adv.isChecked(),
-                quick_reply_mode=self.combo_qr_mode.currentData() or "off",
+                quick_reply_mode=self.combo_qr_mode.currentData() or configreader.DEFAULT_QUICK_REPLY_MODE,
                 notif_enabled=self.sw_notif_enabled.isChecked(),
                 notif_sound_enabled=self.sw_notif_sound.isChecked(),
             )
@@ -1189,12 +1190,12 @@ def apply_setup_config(
             _set("rootacc", "pp_path", pp_path)
         if security_level is not None:
             if security_level == "low":
-                sec_vals = (True, False, True, True, True, True, False)
+                sec_vals = (True, False, True, True, True, True, False, False)
             elif security_level == "high":
-                sec_vals = (False, True, False, False, False, False, True)
+                sec_vals = (False, True, False, False, False, False, True, True)
             else:  # medium
-                sec_vals = (False, True, True, True, True, True, False)
-            ignore_kc, req_sig, auto_safe, ip_roam, udp_bcast, allow_bcast, fs = sec_vals
+                sec_vals = (False, True, True, True, True, True, False, False)
+            ignore_kc, req_sig, auto_safe, ip_roam, udp_bcast, allow_bcast, fs, open_unc_confirm = sec_vals
             _set("security", "ignore_key_change", "true" if ignore_kc else "false")
             _set("security", "require_signed_discovery", "true" if req_sig else "false")
             _set("transfer", "auto_accept_safe_files", "true" if auto_safe else "false")
@@ -1202,6 +1203,7 @@ def apply_setup_config(
             _set("network", "udp_broadcast_enabled", "true" if udp_bcast else "false")
             _set("security", "allow_broadcast_discovery", "true" if allow_bcast else "false")
             _set("security", "forward_secrecy", "true" if fs else "false")
+            _set("security", "open_unc_confirmation", "true" if open_unc_confirm else "false")
         if preferred_ip is not None:
             _set("network", "preferred_ip", (preferred_ip or "").strip())
         if theme_name is not None:

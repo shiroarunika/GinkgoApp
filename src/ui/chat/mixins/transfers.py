@@ -10,6 +10,7 @@ from data import userdata as userdata
 from networking.sanitize import safe_filename
 
 from ..helpers import format_size, is_image_file, is_voice_path
+from ..album import can_collapse_with, is_collapsible_image
 from ..bubble import REQUEST_COOLDOWN
 from ..constants import ACCEPT_STALL_SECONDS
 
@@ -66,9 +67,10 @@ class FileTransferMixin:
             target_id, force_sender = sender_id, None
             notif_name = sender_name
 
+        reply_local = self._localize_reply_to(packet.get("reply_to")) if hasattr(self, "_localize_reply_to") else None
         self._append_message(
             target_id, sender_name, "image" if is_image else "file", "", is_me=False,
-            force_sender_id=force_sender, msg_id=tid,
+            force_sender_id=force_sender, msg_id=tid, reply_to=reply_local,
             extra={"file_name": name, "file_size": size, "file_state": "offered",
                    "file_done": 0, "transfer_id": tid, "offer_sender_id": sender_id,
                    "is_folder": is_folder, "file_count": file_count,
@@ -271,9 +273,10 @@ class FileTransferMixin:
             self._file_transfers[tid] = {"target_id": target_id, "track_status": False}
             return self._file_transfers[tid]
         is_voice = bool(event.get("is_voicenote")) or is_voice_path(event.get("path", ""))
+        reply_local = self._localize_reply_to(event.get("reply_to")) if hasattr(self, "_localize_reply_to") else None
         self._append_message(
             target_id, sender_name, "image" if is_image else "file", event.get("path", ""), is_me=False,
-            force_sender_id=force_sender, msg_id=tid,
+            force_sender_id=force_sender, msg_id=tid, reply_to=reply_local,
             extra={"file_name": name, "file_size": int(event.get("total") or 0),
                    "file_state": "transferring", "file_done": 0, "transfer_id": tid,
                    "is_folder": is_folder, **({"is_voice": True} if is_voice else {}),
@@ -339,6 +342,15 @@ class FileTransferMixin:
                 self.history.save(target_id)
 
         self._refresh_file_bubble(tid)
+        if state == "done" and target_id == self.active_peer_id and is_collapsible_image(msg) \
+                and hasattr(self, "_render_chat_history"):
+            msgs = self.history.cached_messages(target_id)
+            pos = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i] is msg), None)
+            if pos is not None:
+                adj_prev = pos > 0 and can_collapse_with(msgs[pos - 1], msg)
+                adj_next = pos + 1 < len(msgs) and can_collapse_with(msg, msgs[pos + 1])
+                if adj_prev or adj_next:
+                    self._render_chat_history(target_id, keep_loaded=True)
 
     def _handle_file_send_done(self, target_id: str, _filepath: str, ok: bool, transfer_id: str):
         # Pengaman kalau laporan progres final tidak sampai.

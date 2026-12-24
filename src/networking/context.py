@@ -69,6 +69,8 @@ class NodeContext:
         self.group_lookup = None
         # group_snapshot() -> {group_id: [peer_id, ...]} semua grup yang kita pegang (salinan).
         self.group_snapshot = None
+        # on_peer_activity(peer_id, mark_online=True) -> dipasang facade ke PresenceService.note_activity.
+        self.on_peer_activity = None
         self.sockets = []
         self.threads = []
         self._res_lock = threading.Lock()
@@ -96,6 +98,16 @@ class NodeContext:
         self.local_ip = local_ip
         self.broadcast_addr = broadcast_addr
         return True
+
+    def note_peer_activity(self, peer_id: str, *, mark_online: bool = True):
+        """Catat aktivitas langsung dari peer (pesan, ACK, typing, reaction, UDP, file, call)
+        agar peer dianggap online dan timer presence-nya di-reset."""
+        fn = self.on_peer_activity
+        if fn is not None and peer_id and peer_id != self.my_id:
+            try:
+                fn(peer_id, mark_online=mark_online)
+            except Exception as e:
+                userdata.log_ignored("note_peer_activity", e)
 
     def emit_security(self, kind: str, peer_id: str, username: str = ""):
         """Laporkan kejadian keamanan ke UI lewat callbacks.on_security_event, dengan

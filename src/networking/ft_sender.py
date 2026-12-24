@@ -12,9 +12,38 @@ from .cipher import FS_MAGIC
 from .folder import scan_folder
 from .ft_helpers import (CHUNK_SIZE, MAX_APPROVAL_TIMEOUT, SEND_STALL_TIMEOUT, Throttle,
                          clamp_approval_timeout, get_file_sealer)
-from .sanitize import IMAGE_EXTENSIONS, clean_image_preview, looks_like_voicenote
+from .sanitize import IMAGE_EXTENSIONS, clean_image_preview, looks_like_voicenote, sanitize_reply_to
 from .shared import (FILE_PORT, MESSAGE_PORT, _send_framed_tcp, exchange_epk_tcp, get_channel,
                      my_pp_version, run_async, try_read_epk_response)
+
+from . import _net_native
+
+
+def _stream_send_native(sock: socket.socket, filepath: str, sealer, size: int,
+                        progress_cb=None, label: str = "") -> int:
+    getter = getattr(sealer, "native_stream_params", None)
+    if getter is not None:
+        skey, aad_prefix, seq = getter()
+        status, sent_bytes, new_seq, err = _net_native.stream_send_file(
+            sock.fileno(), filepath, skey, aad_prefix, seq, size,
+            CHUNK_SIZE, progress_cb, int(SEND_STALL_TIMEOUT * 1000),
+        )
+        sealer.advance_seq(new_seq)
+        if status != _net_native.STREAM_OK:
+            raise OSError(err or f"{label or filepath!r} native stream send failed")
+        return sent_bytes
+    # Custom/mock sealer (e.g. unit-test FakeSealer without native_stream_params)
+    sent = 0
+    with open(filepath, "rb") as f:
+        while sent < size:
+            chunk = f.read(min(CHUNK_SIZE, size - sent))
+            if not chunk:
+                raise OSError(f"{label or filepath!r} shrank while it was being sent")
+            sock.sendall(sealer.seal(chunk))
+            sent += len(chunk)
+            if progress_cb:
+                progress_cb(sent)
+    return sent
 
 
 class SendTracker:
@@ -149,7 +178,7 @@ class FileSender:
         return "accepted"
 
     def send_file(self, peer_id: str, filepath: str, is_pp: bool = False, transfer_id: str = None,
-                  is_voicenote: bool = False, image_preview: str = "") -> bool:
+                  is_voicenote: bool = False, image_preview: str = "", reply_to=None) -> bool:
         tracker = None
         if not is_pp:
             try:
@@ -170,7 +199,8 @@ class FileSender:
         # Request mengacu ke ID tawaran, yang juga dipakai bubble di chat pribadi.
         offer_id = tracker.transfer_id if tracker is not None else None
         return self._run_one(ip, filepath, tracker, 0, is_pp=is_pp, peer_id=peer_id,
-                             is_voicenote=is_voicenote, image_preview=image_preview, offer_id=offer_id) == "done"
+                             is_voicenote=is_voicenote, image_preview=image_preview,
+                             offer_id=offer_id, reply_to=reply_to) == "done"
 
     def send_group_file(self, group_id: str, members_ids: list, filepath: str, transfer_id: str = None,
                         is_voicenote: bool = False, image_preview: str = ""):
@@ -211,7 +241,8 @@ class FileSender:
         return outcome
 
     def send_file_to_ip(self, target_ip, filepath, is_pp=False, is_group=False, group_id="",
-                        tracker=None, idx=0, peer_id=None, is_voicenote=False, image_preview="", offer_id=None) -> str:
+                        tracker=None, idx=0, peer_id=None, is_voicenote=False, image_preview="",
+                        offer_id=None, reply_to=None) -> str:
         if is_voicenote and not looks_like_voicenote(filepath):
             userdata.log("[WARN] Voice message not sent: the file is not a valid 16 kHz mono 16-bit WAV.")
             return "failed"
@@ -227,6 +258,9 @@ class FileSender:
             preview = clean_image_preview(image_preview)
             if preview:
                 offer_payload["image_preview"] = preview
+        clean_rt = sanitize_reply_to(reply_to)
+        if not is_pp and clean_rt:
+            offer_payload["reply_to"] = clean_rt
         if is_voicenote:
             offer_payload["is_voicenote"] = True
         if is_group:
@@ -272,17 +306,8 @@ class FileSender:
                         sock.settimeout(SEND_STALL_TIMEOUT)
                         sock.sendall(sealer.prefix)
                         sock.sendall(sealer.seal(header))
-                        sent, remaining = 0, filesize
-                        f.seek(0)
-                        while remaining:
-                            chunk = f.read(min(CHUNK_SIZE, remaining))
-                            if not chunk:
-                                raise OSError(f"{filename!r} shrank while it was being sent")
-                            sock.sendall(sealer.seal(chunk))
-                            remaining -= len(chunk)
-                            sent += len(chunk)
-                            if tracker:
-                                tracker.progress(idx, sent)
+                        cb = (lambda done: tracker.progress(idx, done)) if tracker else None
+                        _stream_send_native(sock, filepath, sealer, filesize, cb, filename)
                         if attempt == 0 and sealer.prefix[:4] == FS_MAGIC:
                             try:
                                 sock.shutdown(socket.SHUT_WR)
@@ -425,15 +450,9 @@ class FileSender:
                             skipped += 1
                             continue
                         sock.sendall(sealer.seal(json.dumps({"rel": rel, "size": size}).encode("utf-8")))
-                        remaining = size
-                        while remaining:
-                            chunk = f.read(min(CHUNK_SIZE, remaining))
-                            if not chunk:
-                                raise OSError(f"{rel} shrank while it was being sent")
-                            sock.sendall(sealer.seal(chunk))
-                            remaining -= len(chunk)
-                            sent += len(chunk)
-                            tracker.progress(idx, sent)
+                        base_sent = sent
+                        cb = lambda done, b=base_sent: tracker.progress(idx, b + done)
+                        sent += _stream_send_native(sock, full, sealer, size, cb, rel)
                 sock.sendall(sealer.seal(json.dumps({"end": True}).encode("utf-8")))
                 if skipped:
                     userdata.log(f"[WARN] Folder {name!r} to {target_ip}: {skipped} file(s) skipped (changed/unreadable).")

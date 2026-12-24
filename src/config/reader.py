@@ -829,6 +829,29 @@ def set_unc_advanced_detection(enabled: bool):
 unc_advanced_detection = get_unc_advanced_detection()
 
 
+def get_open_unc_new_window() -> bool:
+    try:
+        return config.getboolean('app', 'open_unc_new_window', fallback=True)
+    except Exception:
+        return True
+
+
+def get_unc_use_device_name() -> bool:
+    """True = gunakan nama perangkat (hostname) alih-alih alamat IP saat membuat link UNC."""
+    try:
+        return config.getboolean('paste', 'unc_use_device_name', fallback=False)
+    except Exception:
+        return False
+
+
+def set_unc_use_device_name(enabled: bool):
+    with _config_lock:
+        if not config.has_section('paste'):
+            config.add_section('paste')
+        config.set('paste', 'unc_use_device_name', 'true' if enabled else 'false')
+    save_config()
+
+
 # --- UDP BROADCAST (Security: on/off; default True) ---
 def get_udp_broadcast_enabled() -> bool:
     try:
@@ -931,14 +954,15 @@ def set_zoom_level(percent: int):
 
 # --- QUICK REPLY ---
 QUICK_REPLY_MODES = ("off", "always", "urgent", "toast")
+DEFAULT_QUICK_REPLY_MODE = "urgent"
 
 
 def get_quick_reply_mode() -> str:
     try:
         mode = config.get('quick_reply', 'mode').strip().lower()
     except Exception:
-        return "off"
-    return mode if mode in QUICK_REPLY_MODES else "off"
+        return DEFAULT_QUICK_REPLY_MODE
+    return mode if mode in QUICK_REPLY_MODES else DEFAULT_QUICK_REPLY_MODE
 
 
 def set_quick_reply_mode(mode: str):
@@ -984,6 +1008,21 @@ def set_ignore_key_change(enabled: bool):
     if not config.has_section('security'):
         config.add_section('security')
     config.set('security', 'ignore_key_change', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_open_unc_confirmation() -> bool:
+    """True = show confirmation dialog before opening UNC network paths (\\server\\share)."""
+    try:
+        return config.getboolean('security', 'open_unc_confirmation', fallback=False)
+    except Exception:
+        return False
+
+
+def set_open_unc_confirmation(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'open_unc_confirmation', 'true' if enabled else 'false')
     save_config()
 
 

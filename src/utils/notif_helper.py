@@ -288,6 +288,22 @@ def _attach_click(notification, target_id: str):
 # Penampil toast berjalan di thread sendiri; jumlahnya dibatasi agar tidak menumpuk bila ada yang macet.
 _MAX_TOAST_THREADS = 3
 _toast_slots = threading.BoundedSemaphore(_MAX_TOAST_THREADS)
+TOAST_COOLDOWN_SECONDS = 5.0
+_toast_rate_lock = threading.Lock()
+_last_toast_at = 0.0
+
+
+def _allow_toast_popup() -> bool:
+    """Batasi toast Windows maksimal 1 kali per TOAST_COOLDOWN_SECONDS detik agar tidak banjir notifikasi."""
+    global _last_toast_at
+    if TOAST_COOLDOWN_SECONDS <= 0:
+        return True
+    now = time.monotonic()
+    with _toast_rate_lock:
+        if _last_toast_at > 0.0 and now - _last_toast_at < TOAST_COOLDOWN_SECONDS:
+            return False
+        _last_toast_at = now
+        return True
 
 
 HIDDEN_CONTEXT_TEXT = "Message"
@@ -408,6 +424,9 @@ def show_toast(title: str, message: str, enabled: bool = True, popup: bool = Tru
     icon = path gambar (foto profil pengirim, lihat avatar_file) di samping teks; tanpa icon tidak ada gambar.
     """
     if not enabled:
+        return
+
+    if popup and TOAST_AVAILABLE and not _allow_toast_popup():
         return
 
     if not _show_context():

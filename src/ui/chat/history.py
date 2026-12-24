@@ -1,31 +1,27 @@
-"""HistoryManager: baca/tulis histori chat (terenkripsi lewat history_crypto).
+"""HistoryManager: baca/tulis histori chat terenkripsi berbasis SQLite WAL (HistoryStore).
 
-Penulisan dilakukan di THREAD LATAR dan digabung (debounce ~0.3 detik): thread UI hanya menandai
-chat "kotor", sedangkan serialisasi, enkripsi, dan fsync terjadi di thread penulis. Tanpa itu,
-setiap pesan masuk dan setiap perubahan status (pending, delivered) menulis ulang seluruh file di
-thread UI. flush()/stop() menulis semua yang tertunda dan WAJIB dipanggil saat aplikasi keluar
-(sudah dipasang ke aboutToQuit dan atexit). Kalau proses mati paksa, paling banyak ~0.3 detik
-terakhir yang hilang.
+Penulisan dilakukan di THREAD LATAR secara inkremental O(1) per pesan (append/update/delete)
+dan digabung (debounce ~0.3 detik), sehingga chat puluhan ribu pesan tidak pernah menulis ulang
+seluruh file JSON saat ada pesan baru atau perubahan status.
 
-Aturan penting: histori sebuah chat SELALU dimuat dari disk sebelum diubah. Dulu append()
-membuat cache kosong bila chat belum dibuka sejak aplikasi start, lalu menyimpannya, sehingga
-satu pesan masuk menimpa seluruh histori lama (3 pesan jadi 1).
+File histori `.json` versi lama di `HISTORY_DIR` otomatis dimigrasi sekali ke `history.db`
+saat pertama kali dibuka.
 """
 import atexit
-import time
 import os
 import threading
+import time
 
 from data import history_crypto as history_crypto
 from data import userdata as userdata
+from data.history_store import HistoryStore
 
 
 SAVE_DELAY = 0.3   # detik: jeda penggabungan tulis berturut-turut ke chat yang sama
 
 
 def _is_older(msg, cutoff: float) -> bool:
-    """True kalau pesan punya waktu (epoch) dan lebih tua dari `cutoff`. Pesan tanpa waktu (histori
-    versi lama) tidak pernah dianggap tua karena umurnya tidak diketahui."""
+    """True kalau pesan punya waktu (epoch) dan lebih tua dari `cutoff`."""
     epoch = msg.get("epoch") if isinstance(msg, dict) else None
     return isinstance(epoch, (int, float)) and 0 < epoch < cutoff
 
@@ -33,83 +29,66 @@ def _is_older(msg, cutoff: float) -> bool:
 class HistoryManager:
     def __init__(self, base_dir: str = userdata.HISTORY_DIR, on_error=None):
         self.base_dir = base_dir
-        # target_id -> {"messages": [...]}. Cache hanya dikelola oleh HistoryManager.
-        self._cache = {}
-        # target_id -> pesan yang masuk saat file histori tidak bisa DIBACA (mis. terkunci).
-        # Disimpan di memori, lalu digabung ke isi file begitu file bisa dibaca lagi.
-        # Selama itu file TIDAK ditulis, supaya histori yang sehat tidak tertimpa.
-        self._unreadable = {}
+        self._store = HistoryStore(base_dir)
+        self._cache = {}             # target_id -> {"messages": [...]}
+        self._seqs = {}              # target_id -> [seq, ...] sejajar dengan messages
+        self._next_seq = {}          # target_id -> int seq berikutnya
+        self._pending_ops = {}       # target_id -> list operasi SQLite tertunda
+        self._unreadable = {}        # target_id -> pesan masuk saat DB/file sementara tak terbaca
         self._lock = threading.RLock()
-        self.on_error = on_error          # fungsi(str) untuk memberi tahu UI bila simpan gagal
+        self.on_error = on_error
         self.last_error = ""
-        # Penulis latar. Urutan kunci SELALU: _io_lock -> _lock (tidak pernah sebaliknya).
-        self._io_lock = threading.Lock()  # menyerialkan tulis/hapus file histori
-        self._cond = threading.Condition(threading.Lock())   # melindungi _dirty / _stopping
-        self._dirty = set()               # target_id yang belum tertulis ke disk
-        self._dirty_gen = 0               # naik tiap ada penjadwalan baru (memotong jeda backoff)
+        # Urutan kunci SELALU: _io_lock -> _lock (tidak pernah sebaliknya).
+        self._io_lock = threading.Lock()
+        self._cond = threading.Condition(threading.Lock())
+        self._dirty = set()
+        self._dirty_gen = 0
         self._stopping = False
-        self._writing = False             # penulis latar sedang menulis satu batch (sudah keluar dari _dirty)
-        self._writing_ids = set()         # target_id yang sedang diproses oleh penulis latar
+        self._writing = False
+        self._writing_ids = set()
         self._writer = None
         self._error_reported = False
         atexit.register(self.flush)
 
-    def _filepath(self, target_id: str) -> str:
-        os.makedirs(self.base_dir, exist_ok=True)
-        path = os.path.join(self.base_dir, f"{userdata.file_stem_for_id(target_id)}.json")
-        if not os.path.exists(path):
-            self._adopt_legacy_file(target_id, path)
-        return path
-
-    def _adopt_legacy_file(self, target_id: str, new_path: str):
-        """Versi lama menamai file dari id dengan mempertahankan huruf besar/kecil
-        (mis. BROADCAST-ALL.json). Kalau file bernama lama ada, ganti namanya SEKALI ke
-        nama baru supaya histori lama tetap terbaca. Tidak pernah menimpa file baru."""
-        legacy = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(target_id))
-        old_path = os.path.join(self.base_dir, f"{legacy}.json")
-        if old_path == new_path:
-            return
-        # NTFS tidak membedakan huruf besar/kecil: pastikan itu benar-benar file lain
-        # dengan nama sama persis di daftar folder, bukan new_path sendiri.
-        try:
-            if legacy + ".json" in os.listdir(self.base_dir) and not os.path.exists(new_path):
-                os.replace(old_path, new_path)
-                userdata.log(f"[INFO] History {legacy}.json was renamed to {os.path.basename(new_path)}")
-        except OSError as e:
-            userdata.log(f"[WARN] Failed to move the old history {old_path!r}: {type(e).__name__}: {e}")
-
     # ------------------------------------------------------------------
     # Muat
     def _read_disk_locked(self, target_id: str) -> bool:
-        """Isi cache dari disk. False kalau file ada tetapi tidak bisa dibaca."""
+        """Isi cache dari SQLite (otomatis migrasi legacy JSON jika ada)."""
         try:
-            data = history_crypto.load_history_decrypted(self._filepath(target_id))
-        except OSError as e:
+            msgs, seqs = self._store.load_chat(target_id)
+        except Exception as e:
             userdata.log(f"[WARN] History {target_id!r} cannot be read right now: {type(e).__name__}: {e}")
             self._unreadable.setdefault(target_id, [])
             self._cache.setdefault(target_id, {"messages": []})
+            self._seqs.setdefault(target_id, [])
+            self._next_seq.setdefault(target_id, 0)
             return False
+
         pending = self._unreadable.pop(target_id, [])
-        data["messages"].extend(pending)
-        self._cache[target_id] = data
+        next_seq = (seqs[-1] + 1) if seqs else 0
+        for m in pending:
+            msgs.append(m)
+            seqs.append(next_seq)
+            self._pending_ops.setdefault(target_id, []).append(("append", next_seq, m))
+            next_seq += 1
+        self._cache[target_id] = {"messages": msgs}
+        self._seqs[target_id] = seqs
+        self._next_seq[target_id] = next_seq
         if pending:
             self._schedule(target_id)
         return True
 
     def _ensure_loaded(self, target_id: str):
-        """Pastikan cache target ini berisi isi file di disk (bukan daftar kosong)."""
         with self._lock:
             if target_id in self._cache and target_id not in self._unreadable:
                 return
-        # Urutan kunci ketat: _io_lock -> _lock (tidak pernah membaca file bersamaan dengan os.replace)
         with self._io_lock:
             with self._lock:
                 if target_id not in self._cache or target_id in self._unreadable:
                     self._read_disk_locked(target_id)
 
     def load(self, target_id: str):
-        """Baca ulang dari disk (dipanggil saat chat dibuka). Perubahan yang masih menunggu
-        penulis latar ditulis dulu, supaya pembacaan ulang tidak membuangnya."""
+        """Baca ulang dari SQLite (dipanggil saat chat dibuka). Perubahan tertunda di-flush dulu."""
         deadline = time.monotonic() + 10.0
         with self._cond:
             while target_id in self._writing_ids and time.monotonic() < deadline:
@@ -117,20 +96,19 @@ class HistoryManager:
             still_writing = target_id in self._writing_ids
             is_dirty = target_id in self._dirty
         if still_writing:
-            return   # penulis latar belum selesai: pertahankan data terbaru di memori
+            return
         if is_dirty and not self._flush_ids([target_id]):
-            return   # flush gagal: pertahankan data terbaru di memori, jangan timpa dari disk
+            return
         with self._io_lock:
             with self._cond:
                 if target_id in self._dirty or target_id in self._writing_ids:
-                    return   # pesan baru tiba/mulai ditulis di sela waktu: jangan timpa memori
+                    return
             with self._lock:
                 self._read_disk_locked(target_id)
 
     # ------------------------------------------------------------------
-    # Simpan (di thread latar)
+    # Simpan inkremental (di thread latar)
     def _schedule(self, target_id: str):
-        """Tandai chat ini perlu ditulis; penulis latar menggabungkan tulis berturut-turut."""
         with self._cond:
             if self._stopping:
                 return
@@ -160,7 +138,7 @@ class HistoryManager:
                                 break
                             self._cond.wait(rem)
                     else:
-                        self._cond.wait(SAVE_DELAY)      # beri waktu pesan berikutnya ikut tergabung
+                        self._cond.wait(SAVE_DELAY)
                     stopping_now = self._stopping
                 batch = list(self._dirty)
                 self._dirty.clear()
@@ -179,51 +157,61 @@ class HistoryManager:
                 failed_gen = -1
             else:
                 if stopping_now:
-                    return   # hindari busy-loop 0 ms saat disk gagal ditulis ketika shutdown
+                    return
                 retry_delay = min(10.0, retry_delay * 2.0 if retry_delay > 0.0 else 0.5)
                 failed_gen = batch_gen
 
-    def _serialize_locked(self, target_id: str):
-        """JSON histori target ini, atau None bila tidak perlu ditulis. Pemanggil memegang _lock.
-        Buat salinan dangkal list & dict pesan agar mutasi UI di tengah serialisasi tidak merusak output."""
+    def _snapshot_ops_locked(self, target_id: str):
+        """Ambil dan salin dangkal operasi tertunda di bawah _lock agar enkripsi aman di luar _lock."""
         if target_id not in self._cache or target_id in self._unreadable:
             return None
-        for attempt in range(3):
-            try:
-                raw = self._cache[target_id]
-                msgs = list(raw.get("messages", ()))
-                snap = {"messages": [dict(m) if isinstance(m, dict) else m for m in msgs]}
-                return history_crypto.serialize_history(snap)
-            except (RuntimeError, ValueError):
-                if attempt == 2:
-                    raise
-        return None
+        raw = self._pending_ops.pop(target_id, None)
+        if not raw:
+            return None
+        snap = []
+        for op in raw:
+            kind = op[0]
+            if kind in ("append", "update"):
+                _, seq, msg = op
+                snap.append((kind, seq, dict(msg) if isinstance(msg, dict) else msg))
+            elif kind == "delete":
+                snap.append(op)
+            elif kind == "replace":
+                msgs = list(self._cache[target_id].get("messages", ()))
+                seqs = list(self._seqs.get(target_id, ()))
+                snap.append(("replace", [(s, dict(m) if isinstance(m, dict) else m) for s, m in zip(seqs, msgs)]))
+        return raw, snap
 
     def _flush_ids(self, ids) -> bool:
         all_ok = True
         for target_id in ids:
             with self._cond:
                 self._dirty.discard(target_id)
+            raw_ops = None
             try:
                 with self._io_lock:
                     with self._lock:
-                        path = self._filepath(target_id) if target_id in self._cache else None
-                        payload = self._serialize_locked(target_id) if path else None
-                    if payload is None:
+                        taken = self._snapshot_ops_locked(target_id)
+                    if taken is None:
                         continue
-                    history_crypto.write_serialized(path, payload)   # enkripsi + fsync di luar _lock
+                    raw_ops, snap_ops = taken
+                    prepared = HistoryStore.prepare_ops(snap_ops)   # enkripsi per-baris di luar _lock
+                    history_crypto.write_serialized((self._store, target_id), prepared)
                 with self._cond:
                     self._error_reported = False
             except Exception as e:
                 all_ok = False
+                if raw_ops:
+                    with self._lock:
+                        self._pending_ops[target_id] = raw_ops + self._pending_ops.get(target_id, [])
                 err_msg = f"{type(e).__name__}: {e}"
                 userdata.log(f"[WARN] Failed to save history {target_id!r}: {err_msg}")
                 notify_cb = None
                 with self._cond:
                     self.last_error = err_msg
-                    self._dirty.add(target_id)       # dicoba lagi pada flush/perubahan berikutnya
+                    self._dirty.add(target_id)
                     if self.on_error and not self._error_reported:
-                        self._error_reported = True  # satu pemberitahuan, bukan tiap percobaan
+                        self._error_reported = True
                         notify_cb = self.on_error
                 if notify_cb is not None:
                     try:
@@ -239,15 +227,14 @@ class HistoryManager:
             ids = list(self._dirty)
         if ids:
             self._flush_ids(ids)
-        # Batch yang sedang ditulis penulis latar sudah keluar dari _dirty: tunggu sampai selesai,
-        # kalau tidak flush() kembali sebelum datanya benar-benar ada di disk.
         deadline = time.monotonic() + 10.0
         with self._cond:
             while self._writing and time.monotonic() < deadline:
                 self._cond.wait(0.1)
 
     def stop(self):
-        """Tulis semua yang tertunda lalu hentikan penulis latar."""
+        """Tulis semua yang tertunda, hentikan penulis latar, lalu tutup koneksi SQLite."""
+        atexit.unregister(self.flush)
         with self._cond:
             self._stopping = True
             self._cond.notify_all()
@@ -255,24 +242,27 @@ class HistoryManager:
         if writer is not None and writer.is_alive() and writer is not threading.current_thread():
             writer.join(5.0)
         self.flush()
+        self._store.close()
 
     def save(self, target_id: str):
         with self._lock:
             if target_id not in self._cache:
                 return
             needs_reload = target_id in self._unreadable
+            if not needs_reload and not self._pending_ops.get(target_id):
+                self._pending_ops[target_id] = [("replace", None)]
         if needs_reload:
-            self._ensure_loaded(target_id)          # coba lagi di bawah _io_lock -> _lock
+            self._ensure_loaded(target_id)
             with self._lock:
                 if target_id in self._unreadable:
                     return
+                if not self._pending_ops.get(target_id):
+                    self._pending_ops[target_id] = [("replace", None)]
         self._schedule(target_id)
 
     # ------------------------------------------------------------------
     # Akses
     def cached_messages(self, target_id: str) -> list:
-        """Salinan daftar pesan di memori. Dict pesan dipakai bersama dengan bubble;
-        perubahan isinya dilakukan melalui update_message()."""
         with self._lock:
             return list(self._cache.get(target_id, {}).get("messages", ()))
 
@@ -281,12 +271,10 @@ class HistoryManager:
             return len(self._cache.get(target_id, {}).get("messages", ()))
 
     def messages(self, target_id: str) -> list:
-        """Pastikan histori dimuat sebelum mengembalikan daftar pesan."""
         self._ensure_loaded(target_id)
         return self.cached_messages(target_id)
 
     def find_message(self, target_id: str, msg_id: str, *, newest_first: bool = False) -> dict | None:
-        """Cari pesan dalam satu chat, memuat histori bila diperlukan."""
         self._ensure_loaded(target_id)
         with self._lock:
             messages = self._cache.get(target_id, {}).get("messages", ())
@@ -295,7 +283,6 @@ class HistoryManager:
             return next((msg for msg in messages if msg.get("msg_id") == msg_id), None)
 
     def find_cached_message(self, msg_id: str) -> tuple[str | None, dict | None]:
-        """Cari ID pesan di histori yang sudah dimuat, tanpa membaca disk."""
         with self._lock:
             for target_id, data in self._cache.items():
                 for msg in data.get("messages", ()):
@@ -303,69 +290,101 @@ class HistoryManager:
                         return target_id, msg
         return None, None
 
+    def _find_seq_locked(self, target_id: str, msg: dict):
+        msgs = self._cache.get(target_id, {}).get("messages", ())
+        seqs = self._seqs.get(target_id, ())
+        # Mayoritas update terjadi pada pesan terbaru -> scan mundur jauh lebih cepat
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i] is msg:
+                return seqs[i] if i < len(seqs) else None
+        return None
+
     def append(self, target_id: str, msg_data: dict) -> dict | None:
-        """Tambah pesan, jadwalkan simpan, dan kembalikan pesan sebelumnya jika ada."""
         self._ensure_loaded(target_id)
         with self._lock:
             history_list = self._cache[target_id]["messages"]
             previous = history_list[-1] if history_list else None
+            seq = self._next_seq.get(target_id, 0)
+            self._next_seq[target_id] = seq + 1
             history_list.append(msg_data)
+            self._seqs.setdefault(target_id, []).append(seq)
             if target_id in self._unreadable:
                 self._unreadable[target_id].append(msg_data)
             else:
+                self._pending_ops.setdefault(target_id, []).append(("append", seq, msg_data))
                 self._schedule(target_id)
             return previous
 
     def update_message(self, target_id: str, msg: dict, changes: dict, *,
                        remove: tuple[str, ...] = (), persist: bool = True) -> None:
-        """Ubah dict pesan di bawah lock yang juga dipakai penulis histori.
-
-        persist=False menunda penjadwalan simpan untuk progres transfer atau perubahan batch.
-        Identitas dict dipertahankan agar bubble yang sudah terender ikut menggunakan data terbaru.
-        """
         with self._lock:
             msg.update(changes)
             for key in remove:
                 msg.pop(key, None)
+            if persist and target_id in self._cache and target_id not in self._unreadable:
+                seq = self._find_seq_locked(target_id, msg)
+                if seq is not None:
+                    self._pending_ops.setdefault(target_id, []).append(("update", seq, msg))
+                else:
+                    self._pending_ops[target_id] = [("replace", None)]
         if persist:
             self.save(target_id)
 
     def remove(self, target_id: str, msg_data: dict) -> bool:
-        """Hapus satu pesan lalu simpan. False kalau pesan tidak ditemukan."""
         self._ensure_loaded(target_id)
         with self._lock:
-            try:
-                self._cache[target_id]["messages"].remove(msg_data)
-            except ValueError:
+            msgs = self._cache[target_id]["messages"]
+            seqs = self._seqs.get(target_id, [])
+            idx = None
+            for i in range(len(msgs) - 1, -1, -1):
+                if msgs[i] is msg_data or msgs[i] == msg_data:
+                    idx = i
+                    break
+            if idx is None:
                 return False
+            msgs.pop(idx)
+            seq = seqs.pop(idx) if idx < len(seqs) else None
             if target_id in self._unreadable:
                 try:
                     self._unreadable[target_id].remove(msg_data)
                 except ValueError:
                     pass
+            elif seq is not None:
+                self._pending_ops.setdefault(target_id, []).append(("delete", seq))
+            else:
+                self._pending_ops[target_id] = [("replace", None)]
         self.save(target_id)
         _cleanup_message_artifacts([msg_data])
         return True
 
     # ------------------------------------------------------------------
-    # Retensi: buang ENTRI pesan yang lebih tua dari cutoff, dan bersihkan artefak
-    # internal (voicenotes/ & clipboard/) milik pesan yang dibuang. File pengguna di
-    # folder lain (Documents/Desktop) tidak disentuh.
+    # Retensi & pembersihan
     def purge_cached(self, cutoff: float) -> set:
-        """Bersihkan chat yang ada di memori. Panggil dari thread UI. Return id chat yang berubah."""
         changed = set()
         dropped = []
         with self._lock:
             for target_id, data in self._cache.items():
                 messages = data.get("messages", [])
-                kept = []
-                for m in messages:
+                seqs = self._seqs.get(target_id, [])
+                kept_msgs, kept_seqs, del_seqs = [], [], []
+                for i, m in enumerate(messages):
+                    seq = seqs[i] if i < len(seqs) else None
                     if _is_older(m, cutoff):
                         dropped.append(m)
+                        if seq is not None:
+                            del_seqs.append(seq)
                     else:
-                        kept.append(m)
-                if len(kept) != len(messages):
-                    messages[:] = kept
+                        kept_msgs.append(m)
+                        if seq is not None:
+                            kept_seqs.append(seq)
+                if len(kept_msgs) != len(messages):
+                    messages[:] = kept_msgs
+                    self._seqs[target_id] = kept_seqs
+                    if del_seqs and len(kept_seqs) == len(kept_msgs):
+                        ops = self._pending_ops.setdefault(target_id, [])
+                        ops.extend(("delete", s) for s in del_seqs)
+                    else:
+                        self._pending_ops[target_id] = [("replace", None)]
                     changed.add(target_id)
                 if target_id in self._unreadable:
                     self._unreadable[target_id] = [
@@ -378,63 +397,31 @@ class HistoryManager:
         return changed
 
     def purge_files(self, cutoff: float, should_continue=lambda: True) -> int:
-        """Bersihkan file histori chat yang TIDAK ada di memori (aman dipanggil dari thread latar;
-        chat di memori diurus purge_cached). File yang tidak bisa dibaca sekarang dilewati.
-        Return jumlah pesan yang dibuang."""
-        try:
-            names = os.listdir(self.base_dir)
-        except OSError as _exc:
-            userdata.log_ignored("purge_files", _exc)
+        """Bersihkan pesan lama untuk chat yang TIDAK ada di memori via query SQLite terindeks."""
+        if not should_continue():
             return 0
         removed = 0
         dropped = []
-        for name in names:
-            if not name.endswith(".json"):
-                continue
-            if not should_continue():
-                break
-            path = os.path.join(self.base_dir, name)
+        with self._io_lock:
+            with self._lock:
+                cached_ids = set(self._cache.keys())
             try:
-                with self._io_lock:             # jangan tahan _lock selama I/O disk + enkripsi + fsync
-                    with self._lock:
-                        cached = {os.path.normcase(f"{userdata.file_stem_for_id(t)}.json") for t in self._cache}
-                        skip = os.path.normcase(name) in cached
-                    if skip or not os.path.isfile(path):
-                        continue
-                    data = history_crypto.load_history_decrypted(path)
-                    messages = data["messages"]
-                    kept = []
-                    file_dropped = []
-                    for m in messages:
-                        if _is_older(m, cutoff):
-                            file_dropped.append(m)
-                        else:
-                            kept.append(m)
-                    if len(kept) != len(messages):
-                        with self._lock:
-                            cached_now = {os.path.normcase(f"{userdata.file_stem_for_id(t)}.json") for t in self._cache}
-                            still_uncached = os.path.normcase(name) not in cached_now
-                        if not still_uncached:
-                            continue
-                        data["messages"] = kept
-                        history_crypto.write_serialized(path, history_crypto.serialize_history(data))
-                        dropped.extend(file_dropped)
-                        removed += len(messages) - len(kept)
+                cnt, db_dropped = self._store.purge_older_than(cutoff, exclude_targets=cached_ids)
+                removed += cnt
+                dropped.extend(db_dropped)
             except Exception as e:
-                userdata.log_exception(f"History retention for {name!r} failed", e, "WARN")
+                userdata.log_exception("SQLite history retention failed", e, "WARN")
         if dropped:
             _cleanup_message_artifacts(dropped)
         return removed
 
     def has_history(self, target_id: str) -> bool:
-        """True kalau chat ini punya pesan, ATAU filenya tidak bisa dibaca sekarang (dianggap ada,
-        supaya pemanggil tidak menghapus apa pun berdasarkan dugaan)."""
         self._ensure_loaded(target_id)
         with self._lock:
             return bool(self._cache.get(target_id, {}).get("messages")) or target_id in self._unreadable
 
     def purge_groups(self, keep_ids=None) -> int:
-        """Hapus histori grup sementara di disk, cache, dan antrean dirty. Fixed group di `keep_ids` dipertahankan."""
+        """Hapus histori grup sementara di SQLite, cache, dan antrean dirty."""
         keep_stems = {userdata.file_stem_for_id(gid).lower() for gid in (keep_ids or ())}
         removed = 0
         with self._io_lock:
@@ -443,52 +430,53 @@ class HistoryManager:
                     stem = userdata.file_stem_for_id(tid).lower()
                     if stem.startswith("group-") and stem not in keep_stems:
                         self._cache.pop(tid, None)
+                        self._seqs.pop(tid, None)
+                        self._next_seq.pop(tid, None)
+                        self._pending_ops.pop(tid, None)
                         self._unreadable.pop(tid, None)
                         with self._cond:
                             self._dirty.discard(tid)
             try:
-                names = os.listdir(self.base_dir)
+                removed += self._store.purge_groups(keep_stems)
+            except Exception as _exc:
+                userdata.log_ignored("purge_groups", _exc)
+            # Bersihkan juga file .json grup lama jika masih ada
+            try:
+                for name in os.listdir(self.base_dir):
+                    low = name.lower()
+                    if low.startswith("group-") and low.endswith(".json"):
+                        if os.path.splitext(low)[0] in keep_stems:
+                            continue
+                        try:
+                            os.remove(os.path.join(self.base_dir, name))
+                            removed += 1
+                        except OSError as _exc:
+                            userdata.log_ignored("purge_groups", _exc)
             except OSError as _exc:
                 userdata.log_ignored("purge_groups", _exc)
-                return 0
-            for name in names:
-                low = name.lower()
-                if low.startswith("group-") and low.endswith(".json"):
-                    if os.path.splitext(low)[0] in keep_stems:
-                        continue
-                    try:
-                        os.remove(os.path.join(self.base_dir, name))
-                        removed += 1
-                    except OSError as _exc:
-                        userdata.log_ignored("purge_groups", _exc)
         return removed
 
     def delete(self, target_id: str) -> bool:
-        """Hapus SELURUH histori chat ini (cache, file, dan artefak internal voicenotes/clipboard)."""
+        """Hapus SELURUH histori chat ini (cache, SQLite, dan artefak internal voicenotes/clipboard)."""
         dropped = []
-        with self._io_lock:        # tunggu penulisan yang sedang berjalan; urutan kunci: _io_lock -> _lock
+        with self._io_lock:
             with self._cond:
                 self._dirty.discard(target_id)
             with self._lock:
                 cached = self._cache.pop(target_id, None)
+                self._seqs.pop(target_id, None)
+                self._next_seq.pop(target_id, None)
+                self._pending_ops.pop(target_id, None)
                 self._unreadable.pop(target_id, None)
-                fp = self._filepath(target_id)
                 if cached and isinstance(cached.get("messages"), list):
                     dropped.extend(cached["messages"])
-                elif os.path.isfile(fp):
-                    try:
-                        disk_data = history_crypto.load_history_decrypted(fp)
-                        dropped.extend(disk_data.get("messages") or [])
-                    except Exception:
-                        pass
-                try:
-                    os.remove(fp)
-                    deleted = True
-                except FileNotFoundError:
-                    deleted = False
-                except OSError as e:
-                    userdata.log(f"[WARN] Failed to delete history {target_id!r}: {type(e).__name__}: {e}")
-                    deleted = False
+            try:
+                deleted, db_dropped = self._store.delete_chat(target_id)
+                if not dropped:
+                    dropped.extend(db_dropped)
+            except Exception as e:
+                userdata.log(f"[WARN] Failed to delete history {target_id!r}: {type(e).__name__}: {e}")
+                deleted = False
         if dropped:
             _cleanup_message_artifacts(dropped)
         return deleted

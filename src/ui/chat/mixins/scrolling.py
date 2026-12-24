@@ -8,9 +8,12 @@ dari user langsung melepas penjagaan (lihat chat/scroll.py)."""
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QTimer
 
-from appearance import theme
+from appearance import qcolor_text, theme
 
 from ..datechip import DateChip, day_of
+
+# Jarak scroll dari dasar (px) sebelum tombol "Jump to present" muncul.
+JUMP_TO_PRESENT_THRESHOLD_PX = 120
 
 
 class ScrollingMixin:
@@ -37,6 +40,7 @@ class ScrollingMixin:
             self.load_more_row.hide()
 
     def _on_chat_scroll_changed(self, value: int):
+        self._update_jump_to_present()
         if value > 20 or self.is_loading_older or self.scroll_manager.is_settling:
             return  # jangan auto-load selagi posisi masih diatur kode
         target_id = self.active_peer_id
@@ -94,11 +98,14 @@ class ScrollingMixin:
             self.chat_scroll.setUpdatesEnabled(False)
             updates_paused = True
             insert_at = self.BUBBLE_START_INDEX
-            for msg, show_name, day_text in self._iter_with_days(older_batch, target_id):
+            for group, show_name, day_text in self._iter_grouped_bubbles(older_batch, target_id):
                 if day_text:
                     self._add_day_chip(day_text, insert_index=insert_at)
                     insert_at += 1
-                self._create_bubble(msg, show_name, insert_index=insert_at)
+                if len(group) >= 2:
+                    self._create_bubble(group[-1], show_name, insert_index=insert_at, album_msgs=group)
+                else:
+                    self._create_bubble(group[0], show_name, insert_index=insert_at)
                 insert_at += 1
             if drop_top_chip:
                 self.chat_layout.removeWidget(top_chip)
@@ -143,13 +150,32 @@ class ScrollingMixin:
         if not self.scroll_manager.is_settling:
             self.chat_scroll.ensureWidgetVisible(widget, ymargin=50)
 
+        # Bila gambar yang dikutip berada di dalam bubble album: sorot ubinnya, atau
+        # buka popup galeri langsung ke gambar tersebut bila berada di urutan ke-5+.
+        if getattr(widget, "album_msgs", None) and msg_id:
+            in_grid = widget.highlight_album_image(msg_id)
+            if not in_grid and hasattr(self, "_open_album_gallery"):
+                album_snapshot = list(widget.album_msgs)
+                QTimer.singleShot(
+                    160, self,
+                    lambda msgs=album_snapshot, mid=msg_id: self._open_album_gallery(msgs, mid),
+                )
+
         orig_prop = widget.property("_quote_orig_ss")
         if orig_prop is None:
             orig_prop = widget.styleSheet()
             widget.setProperty("_quote_orig_ss", orig_prop)
         seq = int(widget.property("_quote_hl_seq") or 0) + 1
         widget.setProperty("_quote_hl_seq", seq)
-        widget.setStyleSheet(orig_prop + f" background-color: {theme.highlight.quoted_message};")
+        is_image_bubble = bool(getattr(widget, "album_msgs", None)) or (
+            isinstance(getattr(widget, "msg", None), dict) and widget.msg.get("type") == "image"
+        )
+        if is_image_bubble:
+            r, g, b, _a = qcolor_text(theme.highlight.quoted_message)
+            hl_color = f"rgba({r}, {g}, {b}, 51)"   # 80% transparan (20% opasitas)
+        else:
+            hl_color = theme.highlight.quoted_message
+        widget.setStyleSheet(orig_prop + f" background-color: {hl_color};")
 
         def restore(w=widget, s=seq, orig=orig_prop):
             try:
@@ -162,12 +188,39 @@ class ScrollingMixin:
         QTimer.singleShot(800, widget, restore)
 
     # ------------------------------------------------------------------
-    # POSISI SCROLL
+    # POSISI SCROLL & JUMP TO PRESENT
+
+    def _on_chat_range_changed(self, _lo: int, _hi: int):
+        self._update_jump_to_present()
+
+    def _update_jump_to_present(self):
+        btn = getattr(self, "btn_jump_present", None)
+        if btn is None:
+            return
+        if not self.active_peer_id or self.scroll_manager.wants_bottom:
+            btn.hide()
+            return
+        bar = self.chat_scroll.verticalScrollBar()
+        if bar.maximum() > 0 and (bar.maximum() - bar.value()) > JUMP_TO_PRESENT_THRESHOLD_PX:
+            btn.reposition()
+            if not btn.isVisible():
+                btn.show()
+                btn.raise_()
+        else:
+            btn.hide()
+
+    def _jump_to_present(self):
+        btn = getattr(self, "btn_jump_present", None)
+        if btn is not None:
+            btn.hide()
+        self.scroll_manager.begin_smooth_bottom()
 
     def _on_scroll_settle_end(self):
         self.is_loading_older = False
         self._update_load_more_row()
+        self._update_jump_to_present()
 
     def _on_user_scroll_release(self):
         self.is_loading_older = False
         self._update_load_more_row()
+        self._update_jump_to_present()

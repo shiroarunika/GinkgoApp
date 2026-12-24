@@ -5,15 +5,18 @@ Jaringan dan tes jaringan 1 detik ada di networking/calls.py; di sini hanya mene
 """
 from collections import deque
 
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 from config import reader as configreader
 from data import userdata as userdata
 from utils import notif_helper
 
+from .. import screen_native
 from ..call_window import CallWindow, format_duration
 from ..helpers import classify_target, safe_message_box
-from ..voice import ensure_microphone_permission, resolve_device
+from ..screen_share import ScreenPickerDialog, ScreenShareController
+from ..voice import call_audio_device_warning, ensure_microphone_permission, resolve_device
 
 
 class CallMixin:
@@ -47,8 +50,8 @@ class CallMixin:
         safe_message_box(self, QMessageBox.Icon.Warning, title, text)
 
     def _ensure_call_audio_ready(self, on_ready, on_denied=None):
-        """Periksa mikrofon, speaker, dan izin SEBELUM memulai atau menerima panggilan, supaya panggilan
-        tidak lolos tes jaringan lalu gagal karena tidak ada mikrofon."""
+        """Periksa izin mikrofon sebelum memulai/menerima panggilan. Tanpa mikrofon atau speaker,
+        panggilan tetap dilanjutkan dan peringatan ditampilkan di jendela panggilan."""
         if getattr(self, "_call_perm_busy", False):
             if on_denied is not None:
                 prev = getattr(self, "_call_perm_queued", None)
@@ -57,37 +60,31 @@ class CallMixin:
                     prev[1]()
             return
         if resolve_device("input").isNull():
-            self._warn_call("No microphone was found. Connect a microphone and try again.")
-        elif resolve_device("output").isNull():
-            self._warn_call("No speaker or headphones were found.")
-        else:
-            self._call_perm_busy = True
-            self._refresh_call_button()
-
-            def ready():
-                self._call_perm_busy = False
-                queued = getattr(self, "_call_perm_queued", None)
-                self._call_perm_queued = None
-                self._refresh_call_button()
-                on_ready()
-                if queued is not None:
-                    queued[0]()
-
-            def denied(message):
-                self._call_perm_busy = False
-                queued = getattr(self, "_call_perm_queued", None)
-                self._call_perm_queued = None
-                self._refresh_call_button()
-                self._warn_call(message)
-                if on_denied:
-                    on_denied()
-                if queued is not None and queued[1] is not None:
-                    queued[1]()
-
-            ensure_microphone_permission(self, ready, denied)
+            on_ready()
             return
-        if on_denied:
-            on_denied()
+        self._call_perm_busy = True
+        self._refresh_call_button()
+
+        def ready():
+            self._call_perm_busy = False
+            queued = getattr(self, "_call_perm_queued", None)
+            self._call_perm_queued = None
+            self._refresh_call_button()
+            on_ready()
+            if queued is not None:
+                queued[0]()
+
+        def denied(message):
+            self._call_perm_busy = False
+            queued = getattr(self, "_call_perm_queued", None)
+            self._call_perm_queued = None
+            self._refresh_call_button()
+            userdata.log(f"[WARN] Call audio permission: {message}")
+            on_ready()
+            if queued is not None:
+                queued[0]()
+
+        ensure_microphone_permission(self, ready, denied)
 
     def _place_call(self, peer_id: str):
         call_id, error = self.net.start_call(peer_id)
@@ -104,6 +101,12 @@ class CallMixin:
             self._call_on_state(event)
         elif kind == "ended":
             self._call_on_ended(event)
+        elif kind == "screen_remote_started":
+            self._call_on_screen_remote_started(event)
+        elif kind == "screen_remote_stopped":
+            self._call_on_screen_remote_stopped(event)
+        elif kind == "screen_local_stopped":
+            self._call_on_screen_local_stopped(event)
 
     def _call_open_window(self, event: dict) -> CallWindow:
         old = getattr(self, "_call_window", None)
@@ -113,15 +116,29 @@ class CallMixin:
                 old.close()
             except RuntimeError:
                 pass
+        # parent=None agar jendela telepon & miniplayer berdiri sendiri (tidak ikut terminimize saat MainWindow diminimize)
         window = CallWindow(event.get("name") or event["peer_id"],
-                            self.profile.get_pixmap(event["peer_id"], 120), self)
+                            self.profile.get_pixmap(event["peer_id"], 120), None)
         window.accept_clicked.connect(self._call_accept)
         window.decline_clicked.connect(self._call_decline)
         window.hangup_clicked.connect(self._call_hang_up)
         window.mute_toggled.connect(self.net.calls.set_muted)
+        window.share_clicked.connect(self._call_start_screen_share)
+        window.stop_share_clicked.connect(self._call_stop_local_screen_share)
+        window.stop_remote_video_clicked.connect(self._call_stop_remote_screen)
+        window.local_share_audio_muted_toggled.connect(self._call_set_local_share_audio_muted)
+        window.call_volume_changed.connect(self._call_set_speaker_volume)
+        window.video_volume_changed.connect(self._call_set_video_volume)
+        window.video_muted_toggled.connect(self._call_set_video_muted)
         self._call_window = window
         self._call_ui_id = event["call_id"]
         self._refresh_call_button()
+        warn_msg = call_audio_device_warning(
+            mic_device=resolve_device("input"),
+            speaker_device=resolve_device("output"),
+        )
+        if warn_msg:
+            window.set_audio_warning(warn_msg)
         window.place_on_screen()
         return window
 
@@ -185,6 +202,8 @@ class CallMixin:
                 except RuntimeError:
                     self._call_window = None
             self._call_start_audio()
+            if hasattr(self, "_call_init_screen_controller"):
+                self._call_init_screen_controller(event["call_id"])
 
     def _call_on_ended(self, event: dict):
         call_id = event.get("call_id")
@@ -193,6 +212,8 @@ class CallMixin:
         if call_id != getattr(self, "_call_ui_id", None):
             return
         self._call_stop_ringtone()
+        if hasattr(self, "_call_stop_screen_controller"):
+            self._call_stop_screen_controller()
         self._call_stop_audio()
         window, self._call_window = getattr(self, "_call_window", None), None
         self._call_ui_id = None
@@ -270,8 +291,16 @@ class CallMixin:
         self._call_stop_audio()
         audio = CallAudio(self.net.calls.send_audio_frame, self.net.calls.pull_playback_frame, self)
         audio.failed.connect(self._call_audio_failed)
+        audio.warning.connect(self._call_audio_warning)
         self._call_audio = audio
         audio.start()
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.set_audio_warning(audio.warning_message)
+                window.set_mic_available(audio.has_mic)
+            except RuntimeError:
+                pass
 
     def _call_stop_audio(self):
         audio, self._call_audio = getattr(self, "_call_audio", None), None
@@ -279,7 +308,160 @@ class CallMixin:
             audio.stop()
             audio.deleteLater()
 
+    def _call_audio_warning(self, message: str):
+        userdata.log(f"[WARN] Call audio warning: {message}")
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.set_audio_warning(message)
+                audio = getattr(self, "_call_audio", None)
+                if audio is not None:
+                    window.set_mic_available(audio.has_mic)
+            except RuntimeError:
+                pass
+
     def _call_audio_failed(self, message: str):
         userdata.log(f"[WARN] Call audio failed: {message}")
         self._call_hang_up()
         self._warn_call(message)
+
+    # ------------------------------------------------------------------
+    # Screen sharing 2-arah selama call aktif
+    def _call_init_screen_controller(self, call_id: str):
+        self._call_stop_screen_controller()
+        window = getattr(self, "_call_window", None)
+        canvas = window.video_canvas if window is not None else None
+        ctrl = ScreenShareController(self.net.calls, canvas, self)
+        ctrl.bind_call(call_id)
+        self._screen_ctrl = ctrl
+
+    def _call_stop_screen_controller(self):
+        ctrl, self._screen_ctrl = getattr(self, "_screen_ctrl", None), None
+        if ctrl is not None:
+            ctrl.stop_all()
+            ctrl.deleteLater()
+
+    def _call_start_screen_share(self):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        window = getattr(self, "_call_window", None)
+        if ctrl is None or window is None or window.state != "active":
+            return
+        if not screen_native.is_available():
+            self._warn_call(
+                "Native C++ screen share module is not available.\n"
+                "Build it first with: python scripts/build_screen_share.py --bootstrap",
+                title="Screen share",
+            )
+            return
+        monitors = screen_native.list_monitors()
+        if not monitors:
+            self._warn_call("No active monitor was detected.", title="Screen share")
+            return
+        previews = {}
+        for m in monitors:
+            idx = int(m.get("index", 0))
+            snap = screen_native.capture_monitor_preview(idx, 240)
+            if snap is not None:
+                pw, ph, bgra = snap
+                img = QImage(bgra, pw, ph, pw * 4, QImage.Format.Format_ARGB32).copy()
+                if not img.isNull():
+                    previews[idx] = QPixmap.fromImage(img)
+        dlg = ScreenPickerDialog(monitors, previews=previews, parent=window)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if getattr(self, "_screen_ctrl", None) is not ctrl or window.state != "active":
+            return
+        sel = dlg.selection()
+        ok, err = ctrl.start_outgoing(sel)
+        if not ok:
+            self._warn_call(err or "Could not start screen sharing.", title="Screen share")
+            return
+        window.set_local_sharing(True, has_audio=bool(sel.get("share_audio", True)))
+
+    def _call_stop_local_screen_share(self):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.stop_outgoing(notify=True)
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.set_local_sharing(False)
+            except RuntimeError:
+                pass
+
+    def _call_stop_remote_screen(self):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.stop_incoming()
+        if hasattr(self.net, "stop_incoming_screen"):
+            self.net.stop_incoming_screen()
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.hide_remote_screen()
+            except RuntimeError:
+                pass
+
+    def _call_set_local_share_audio_muted(self, muted: bool):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.set_outgoing_audio_muted(muted)
+
+    def _call_set_speaker_volume(self, percent: int):
+        audio = getattr(self, "_call_audio", None)
+        if audio is not None and hasattr(audio, "set_speaker_volume"):
+            audio.set_speaker_volume(percent)
+
+    def _call_set_video_volume(self, percent: int):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.set_video_volume(percent)
+
+    def _call_set_video_muted(self, muted: bool):
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.set_video_muted(muted)
+
+    def _call_on_screen_remote_started(self, event: dict):
+        if event.get("call_id") != getattr(self, "_call_ui_id", None):
+            return
+        ctrl = getattr(self, "_screen_ctrl", None)
+        window = getattr(self, "_call_window", None)
+        if ctrl is None or window is None:
+            return
+        ctrl.start_incoming(
+            codec=int(event.get("codec", screen_native.CODEC_H264)),
+            has_audio=bool(event.get("has_audio", False)),
+            audio_rate=int(event.get("audio_rate", 48000)),
+            audio_channels=int(event.get("audio_channels", 2)),
+        )
+        try:
+            window.show_remote_screen(has_audio=bool(event.get("has_audio", False)))
+        except RuntimeError:
+            pass
+
+    def _call_on_screen_remote_stopped(self, event: dict):
+        if event.get("call_id") != getattr(self, "_call_ui_id", None):
+            return
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.stop_incoming()
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.hide_remote_screen()
+            except RuntimeError:
+                pass
+
+    def _call_on_screen_local_stopped(self, event: dict):
+        if event.get("call_id") != getattr(self, "_call_ui_id", None):
+            return
+        ctrl = getattr(self, "_screen_ctrl", None)
+        if ctrl is not None:
+            ctrl.stop_outgoing(notify=False)
+        window = getattr(self, "_call_window", None)
+        if window is not None:
+            try:
+                window.set_local_sharing(False)
+            except RuntimeError:
+                pass

@@ -65,6 +65,7 @@ class LANMessenger:
         self.discovery = DiscoveryService(self.ctx, self.registry, on_pp_stale=self.files.request_pp_if_stale)
         self.messaging = MessageService(self.ctx, self.registry)
         self.presence = PresenceService(self.ctx, self.registry)  # mode darurat: online = IP membalas
+        self.ctx.on_peer_activity = self.presence.note_activity
         self.groups = GroupService(self.ctx, self.registry, self.messaging)
         self.polls = PollService(self.ctx, self.messaging)
         self.reactions = ReactionService(self.ctx, self.messaging)
@@ -194,6 +195,16 @@ class LANMessenger:
     def hang_up_call(self, call_id=None):
         self.calls.hang_up(call_id)
 
+    def start_screen_share(self, codec: int, width: int, height: int, fps: int,
+                           has_audio: bool = False, audio_rate: int = 48000, audio_channels: int = 2):
+        return self.calls.start_screen_share(codec, width, height, fps, has_audio, audio_rate, audio_channels)
+
+    def stop_screen_share(self, notify: bool = True):
+        self.calls.stop_screen_share(notify=notify)
+
+    def stop_incoming_screen(self):
+        self.calls.stop_incoming_screen()
+
     def announce(self):
         """Umumkan hello (detik 0 dan 2). Dipakai sesudah ganti nama/foto atau IP berubah."""
         self.discovery.announce()
@@ -286,6 +297,10 @@ class LANMessenger:
         """Jendela kembali aktif: segarkan jaringan, lalu cek ulang peer aktif.
         Di thread latar supaya UI tidak tertahan."""
         run_async(self._on_app_focused)
+
+    def announce_on_restore(self) -> bool:
+        """Kirim UDP broadcast hello 1x saat dibuka dari minimize/tray (jeda 10 detik)."""
+        return self.discovery.announce_on_restore()
 
     def _on_app_focused(self):
         try:
@@ -528,6 +543,10 @@ class LANMessenger:
         self.presence.set_paused(paused)
         self.groups.set_paused(paused)
 
+    def set_group_check_paused(self, paused: bool):
+        """Hentikan pengecekan grup keluar saat aplikasi tidak fokus; lanjut lagi saat fokus kembali."""
+        self.groups.set_paused(paused)
+
     # ------------------------------------------------------------------
     # Peers
     def get_peers(self) -> dict:
@@ -586,8 +605,17 @@ class LANMessenger:
         """Jalankan pemeriksaan keanggotaan grup sekarang (satu grup, atau semua)."""
         return self.groups.check_now(group_id)
 
+    def set_active_group(self, group_id):
+        """Grup yang chat-nya sedang dibuka di UI (None jika bukan grup)."""
+        return self.groups.set_active_group(group_id)
+
+    def note_group_activity(self, group_id: str):
+        """Catat aktivitas terbaru di grup agar interval cek masuk mode aktif (20–30s)."""
+        return self.groups.note_group_activity(group_id)
+
     def send_group_message(self, group_id, members_ids, text, msg_id=None, reply_to=None):
         self.mark_engaged(members_ids)
+        self.groups.note_group_activity(group_id)
         return self.messaging.send_group_message(group_id, members_ids, text, msg_id, reply_to)
 
     def get_group_delivery(self, msg_id):
@@ -625,11 +653,12 @@ class LANMessenger:
         return self.files.request_file(peer_id, transfer_id)
 
     def send_file(self, peer_id, filepath, is_pp=False, transfer_id=None, is_voicenote=False,
-                  image_preview=""):
+                  image_preview="", reply_to=None):
         if not is_pp:
             self.mark_engaged([peer_id])
         return self.files.send_file(peer_id, filepath, is_pp, transfer_id,
-                                    is_voicenote=is_voicenote, image_preview=image_preview)
+                                    is_voicenote=is_voicenote, image_preview=image_preview,
+                                    reply_to=reply_to)
 
     def send_group_file(self, group_id, members_ids, filepath, transfer_id=None, is_voicenote=False,
                         image_preview=""):

@@ -13,7 +13,7 @@ from .ft_helpers import (MAX_OFFERS_PER_SENDER, MAX_OFFERS_TOTAL, OFFER_TTL,
                          clamp_approval_timeout, default_save_path, reply_ip)
 from .sanitize import (AUTO_ACCEPT_EXTENSIONS, IMAGE_EXTENSIONS, MAX_ID_LEN, PP_EXTENSIONS,
                        VOICE_HEADER_BYTES, VOICE_MAX_BYTES, clean_group_id, clean_image_preview,
-                       clean_str, safe_filename)
+                       clean_str, safe_filename, sanitize_reply_to)
 from .shared import MAX_PP_BYTES, MESSAGE_PORT, _send_framed_tcp, allow_ip_roaming, run_async
 
 
@@ -107,10 +107,11 @@ class OfferManager:
         preview = ""
         if not is_folder and not is_pp and ext in IMAGE_EXTENSIONS:
             preview = clean_image_preview(packet.get("image_preview"))
+        reply_to = None if is_pp else sanitize_reply_to(packet.get("reply_to"))
         max_size_bytes = configreader.max_auto_download_mb * 1024 * 1024
         if not self.remember_offer(transfer_id, filesize, is_pp, sender_id, is_group, group_id, addr[0],
                                    name=name, is_folder=is_folder, file_count=file_count,
-                                   is_voicenote=is_voicenote, image_preview=preview):
+                                   is_voicenote=is_voicenote, image_preview=preview, reply_to=reply_to):
             userdata.log(f"[WARN] Too many pending file offers from {addr[0]}, new offer rejected.")
             reply_ip(addr[0], {"type": "file_reject", "id": self._ctx.my_id, "transfer_id": transfer_id},
                      sender_id)
@@ -128,6 +129,7 @@ class OfferManager:
             callback = self._ctx.callbacks.on_file_offer
             if callback:
                 callback(sender_id, {**packet, "name": name, "size": filesize, "image_preview": preview,
+                                     "reply_to": reply_to,
                                      "is_folder": is_folder, "file_count": file_count,
                                      "approval_timeout": clamp_approval_timeout(packet.get("approval_timeout"))})
 
@@ -238,8 +240,8 @@ class OfferManager:
 
     def remember_offer(self, transfer_id: str, size: int, is_pp: bool, sender_id: str,
                        is_group: bool, group_id: str, ip: str, name: str = "",
-                        is_folder: bool = False, file_count: int = 0, is_voicenote: bool = False,
-                        image_preview: str = "") -> bool:
+                       is_folder: bool = False, file_count: int = 0, is_voicenote: bool = False,
+                       image_preview: str = "", reply_to=None) -> bool:
         now = time.monotonic()
         with self._offer_lock:
             self.purge_locked(now)
@@ -252,7 +254,8 @@ class OfferManager:
             self._offered[transfer_id] = {"size": size, "is_pp": is_pp, "t": now, "ip": ip,
                                           "sender_id": sender_id, "is_group": is_group, "group_id": group_id,
                                           "name": name, "is_folder": is_folder, "count": file_count,
-                                          "is_voicenote": is_voicenote, "image_preview": image_preview}
+                                          "is_voicenote": is_voicenote, "image_preview": image_preview,
+                                          "reply_to": reply_to}
         return True
 
     def accept_file_offer(self, peer_id: str, transfer_id: str, save_path: str,
@@ -284,6 +287,7 @@ class OfferManager:
                 "name": offer.get("name", ""), "is_folder": offer.get("is_folder", False),
                 "count": offer.get("count", 0), "is_voicenote": offer.get("is_voicenote", False),
                 "image_preview": offer.get("image_preview", ""),
+                "reply_to": offer.get("reply_to"),
             }
         reply_ip(offer["ip"], {"type": "file_accept", "id": self._ctx.my_id, "transfer_id": transfer_id},
                  offer["sender_id"])

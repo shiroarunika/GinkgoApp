@@ -13,6 +13,8 @@ from .sanitize import (MAX_GROUP_MEMBERS, MAX_ID_LEN, MAX_NAME_LEN, MAX_TEXT_LEN
 INCOMING_DEDUP_SECONDS = 1800.0
 INCOMING_DEDUP_MAX = 8192
 TYPING_MIN_INTERVAL = 1.0
+TYPING_TTL_SECONDS = 15.0
+TYPING_MAX_ENTRIES = 512
 
 GROUP_SENDER_FIELD = {
     "group_invite": "sender_id",
@@ -139,6 +141,8 @@ class IncomingRouter:
             packet["id"] = sender_id
             if field == "sender_id":
                 packet["sender_id"] = sender_id
+            if msg_type not in ("message_ack", "call_end", "call_reject"):
+                self._ctx.note_peer_activity(sender_id)
             if msg_type in INTERACTION_TYPES and not (msg_type == "file_offer" and packet.get("is_pp")):
                 self._peers.mark_engaged([sender_id])
         handler(packet, addr)
@@ -210,6 +214,18 @@ class IncomingRouter:
             return
         self._submit(self._private_pool, self._send_pong, addr[0], nonce, packet.get("id"))
 
+    def _prune_typing_locked(self, now: float):
+        """Buang entri typing yang sudah kedaluwarsa (mis. paket stop hilang)."""
+        cutoff = now - TYPING_TTL_SECONDS
+        stale = [pid for pid, ts in self._typing_last.items() if ts < cutoff]
+        for pid in stale:
+            del self._typing_last[pid]
+        if len(self._typing_last) > TYPING_MAX_ENTRIES:
+            excess = len(self._typing_last) - TYPING_MAX_ENTRIES
+            oldest = sorted(self._typing_last.items(), key=lambda kv: kv[1])[:excess]
+            for pid, _ in oldest:
+                del self._typing_last[pid]
+
     def on_typing(self, packet, addr):
         callback = self._ctx.callbacks.on_typing
         state = packet.get("state")
@@ -219,6 +235,7 @@ class IncomingRouter:
         with self._typing_lock:
             if state == "start":
                 now = time.monotonic()
+                self._prune_typing_locked(now)
                 if now - self._typing_last.get(sender_id, -TYPING_MIN_INTERVAL) < TYPING_MIN_INTERVAL:
                     return
                 self._typing_last[sender_id] = now

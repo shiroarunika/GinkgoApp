@@ -68,6 +68,9 @@ class FileTransferService:
         self._profile.stop()
 
     def _emit_progress(self, **event):
+        peer_id = event.get("peer_id")
+        if peer_id and event.get("state") in ("transferring", "done"):
+            self.ctx.note_peer_activity(peer_id)
         callback = self.ctx.callbacks.on_file_progress
         if callback:
             try:
@@ -108,9 +111,10 @@ class FileTransferService:
     # ------------------------------------------------------------------
     # Pengiriman file & folder
     def send_file(self, peer_id: str, filepath: str, is_pp: bool = False, transfer_id: str = None,
-                  is_voicenote: bool = False, image_preview: str = "") -> bool:
+                  is_voicenote: bool = False, image_preview: str = "", reply_to=None) -> bool:
         return self._sender.send_file(peer_id, filepath, is_pp=is_pp, transfer_id=transfer_id,
-                                      is_voicenote=is_voicenote, image_preview=image_preview)
+                                      is_voicenote=is_voicenote, image_preview=image_preview,
+                                      reply_to=reply_to)
 
     def send_group_file(self, group_id: str, members_ids: list, filepath: str, transfer_id: str = None,
                         is_voicenote: bool = False, image_preview: str = ""):

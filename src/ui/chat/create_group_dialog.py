@@ -492,3 +492,67 @@ class CreateBroadcastDialog(_MemberDialog):
 
     def _build_result(self):
         return (self._name_input.text().strip(), self._selected_member_ids())
+
+
+class ForwardMessageDialog(_MemberDialog):
+    """Pilih satu atau beberapa peer untuk meneruskan pesan (UI mirip broadcast).
+    exec() -> [peer_id, ...] atau None."""
+
+    def __init__(self, host: QWidget, peers: dict, avatar_fn=None):
+        super().__init__(host, title="Forward Message", card_width=400)
+
+        self._layout.addWidget(self._build_members_card(peers, avatar_fn))
+
+        self._error_lbl = self._label("", size=11, subtle=False)
+        self._error_lbl.setStyleSheet(
+            f"background: transparent; color: {theme.status.failed}; font-size: 11px; font-weight: 600;"
+        )
+        self._error_lbl.hide()
+        self._layout.addWidget(self._error_lbl)
+
+        btn_row = QHBoxLayout()
+        self._select_btn = QPushButton("Select all")
+        self._select_btn.setMinimumWidth(120)
+        cancel_btn = QPushButton("Cancel")
+        forward_btn = QPushButton("Forward")
+        for btn, kind in ((self._select_btn, "normal"), (cancel_btn, "normal"), (forward_btn, "primary")):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAutoDefault(False)
+            btn.setStyleSheet(_styles.dialog_button(theme, kind, radius=10, padding="8px 18px"))
+        self._select_btn.clicked.connect(self._toggle_select_all)
+        cancel_btn.clicked.connect(lambda: self._finish(False))
+        forward_btn.clicked.connect(lambda: self._finish(True))
+        btn_row.addWidget(self._select_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(forward_btn)
+        self._layout.addLayout(btn_row)
+        for row in self._rows:
+            row.toggled.connect(self._refresh_select_button)
+
+    def _all_selected(self) -> bool:
+        return bool(self._rows) and all(row.is_selected() for row in self._rows)
+
+    def _toggle_select_all(self) -> None:
+        value = not self._all_selected()
+        for row in self._rows:
+            row.set_selected(value)
+        self._clear_error()
+        self._refresh_select_button()
+
+    def _refresh_select_button(self, *_args) -> None:
+        self._select_btn.setText("Deselect all" if self._all_selected() else "Select all")
+
+    def _after_show(self) -> None:
+        self._search_input.setFocus()
+
+    def _can_accept(self) -> bool:
+        error = "" if self._selected_member_ids() else "Please select at least 1 peer."
+        self._error_lbl.setText(error)
+        self._error_lbl.setVisible(bool(error))
+        if error:
+            self._center_card()
+        return not error
+
+    def _build_result(self):
+        return self._selected_member_ids()

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QStacked
 from appearance import qfont, theme
 from config import reader as configreader
 from ui.pages.settings_tabs import (
-    GeneralTabMixin, NetworkTabMixin, NotificationAudioTabMixin, PrivacySecurityTabMixin,
+    AppearanceTabMixin, GeneralTabMixin, NetworkTabMixin, NotificationAudioTabMixin, PrivacySecurityTabMixin,
 )
 from ui.pages.settings_widgets import (
     SOUND_ROLE_CUSTOM, _begin_section, _centered_page_box, _centered_scroll_page,
@@ -35,6 +35,7 @@ __all__ = [
 
 class SettingUI(
     GeneralTabMixin,
+    AppearanceTabMixin,
     PrivacySecurityTabMixin,
     NotificationAudioTabMixin,
     NetworkTabMixin,
@@ -43,13 +44,14 @@ class SettingUI(
     """Unified Android One tablet-style Settings with left sidebar and lazy right detail pane."""
 
     TAB_GENERAL = 0
-    TAB_PRIVACY = 1
-    TAB_NOTIFICATION = 2
-    TAB_AUDIO = 3
-    TAB_NETWORK = 4
-    TAB_SECURITY = 5
-    TAB_DATA = 6
-    _SWITCH_TABS = (TAB_GENERAL, TAB_PRIVACY, TAB_NOTIFICATION, TAB_NETWORK, TAB_SECURITY)
+    TAB_APPEARANCE = 1
+    TAB_PRIVACY = 2
+    TAB_NOTIFICATION = 3
+    TAB_AUDIO = 4
+    TAB_NETWORK = 5
+    TAB_SECURITY = 6
+    TAB_DATA = 7
+    _SWITCH_TABS = (TAB_GENERAL, TAB_APPEARANCE, TAB_PRIVACY, TAB_NOTIFICATION, TAB_NETWORK, TAB_SECURITY)
 
     def __init__(self, get_net=None, get_avatar=None, on_peer_changed=None,
                  on_before_export=None, on_retention_changed=None, parent=None):
@@ -61,6 +63,7 @@ class SettingUI(
         self._on_retention_changed = on_retention_changed
         self._selected_net = None
         self._nav_buttons = []
+        self._nav_icons = []
         self._built_tabs = set()
         self._tab_builders = []
         self._net_jobs = set()
@@ -150,17 +153,23 @@ class SettingUI(
         self.detail_stack = QStackedWidget()
 
         categories = [
-            ("General", self._build_general_page),
-            ("Privacy", self._build_privacy_page_lazy),
-            ("Notification", self._build_notification_page),
-            ("Audio", self._build_audio_page),
-            ("Network", self._build_network_page),
-            ("Security", self._build_security_page),
-            ("Data management", self._build_data_page_lazy),
+            ("General", "general", self._build_general_page),
+            ("Appearance", "theme", self._build_appearance_page),
+            ("Privacy", "privacy", self._build_privacy_page_lazy),
+            ("Notification", "notification", self._build_notification_page),
+            ("Audio", "audio", self._build_audio_page),
+            ("Network", "network", self._build_network_page),
+            ("Security", "security", self._build_security_page),
+            ("Data management", "Data", self._build_data_page_lazy),
         ]
-        self._tab_builders = [builder for _label, builder in categories]
-        for idx, (label, _builder) in enumerate(categories):
-            btn = QPushButton(label)
+        self._tab_builders = [builder for _label, _icon_name, builder in categories]
+        for idx, (label, icon_name, _builder) in enumerate(categories):
+            ic_normal = icons.icon(icon_name, 18, tint=theme.text.primary)
+            ic_active = icons.icon(icon_name, 18, tint=theme.dialog_button.primary_text)
+            btn = QPushButton(("  " + label) if ic_normal is not None else label)
+            if ic_normal is not None:
+                btn.setIcon(ic_normal)
+                btn.setIconSize(QSize(18, 18))
             btn.setCheckable(True)
             btn.setFixedHeight(40)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -168,6 +177,7 @@ class SettingUI(
             btn.clicked.connect(lambda _checked=False, i=idx: self._select_category(i))
             side_lay.addWidget(btn)
             self._nav_buttons.append(btn)
+            self._nav_icons.append((ic_normal, ic_active))
             self.detail_stack.addWidget(QWidget())
 
         side_lay.addStretch(1)
@@ -211,7 +221,15 @@ class SettingUI(
         self._ensure_tab_built(index)
         self.detail_stack.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
-            btn.setChecked(i == index)
+            active = (i == index)
+            btn.setChecked(active)
+            if i < len(self._nav_icons):
+                ic_normal, ic_active = self._nav_icons[i]
+                ic = ic_active if active else ic_normal
+                if ic is not None:
+                    btn.setIcon(ic)
+        if index == self.TAB_APPEARANCE and hasattr(self, "_appearance_stack"):
+            self._appearance_stack.setCurrentIndex(0)
         if index == self.TAB_NETWORK and hasattr(self, "_net_stack"):
             self._net_stack.setCurrentIndex(0)
         self._refresh_tab(index)
@@ -225,6 +243,7 @@ class SettingUI(
             return
         refreshers = {
             self.TAB_GENERAL: self._refresh_general_tab,
+            self.TAB_APPEARANCE: self._refresh_appearance_tab,
             self.TAB_PRIVACY: self._refresh_privacy_tab,
             self.TAB_NOTIFICATION: self._refresh_notification_tab,
             self.TAB_AUDIO: self._refresh_audio_tab,

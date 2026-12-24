@@ -23,11 +23,14 @@ class GeneralTabMixin:
         scroll, root = make_scroll_pane()
         root.addWidget(page_title("General"))
 
-        (self.sw_explorer, self.sw_unc_advanced, self.sw_close_tray, self.sw_autostart) = _switch_group(
+        (self.sw_explorer, self.sw_unc_advanced, self.sw_unc_new_window,
+         self.sw_unc_device_name, self.sw_close_tray, self.sw_autostart) = _switch_group(
             root,
             [
                 "Show copy folder link in explorer",
                 "Advanced UNC link detection algorithm",
+                "Open UNC on new window",
+                "Use device name for UNC",
                 "Close app to system tray",
                 "Launch application at startup",
             ],
@@ -36,6 +39,12 @@ class GeneralTabMixin:
         )
         self.sw_explorer.toggled.connect(self._set_explorer_menu)
         self.sw_unc_advanced.toggled.connect(self._set_unc_advanced)
+        self.sw_unc_new_window.toggled.connect(
+            lambda enabled: self._save_flag("app", "open_unc_new_window", enabled)
+        )
+        self.sw_unc_device_name.toggled.connect(
+            lambda enabled: self._save_flag("paste", "unc_use_device_name", enabled)
+        )
         self.sw_close_tray.toggled.connect(self._set_close_to_tray)
         self.sw_autostart.toggled.connect(self._set_autostart)
 
@@ -43,6 +52,12 @@ class GeneralTabMixin:
             "When you paste text that starts with \\\\ (or \"\\\\), find the real network path even if folder names "
             "contain spaces, and paste it as a link. Checks the network for up to 0.4 s, only on private IPs, "
             "short host names and Ginkgo peers."
+        )
+        self.sw_unc_new_window.setToolTip(
+            "Open network folders in a new File Explorer window. Turn off to reuse an open window when available."
+        )
+        self.sw_unc_device_name.setToolTip(
+            "Use this computer's device name instead of its IP address when creating UNC links (e.g. \\\\PC-NAME\\share)."
         )
         if not startup.supported():
             self.sw_autostart.setEnabled(False)
@@ -150,6 +165,8 @@ class GeneralTabMixin:
         sync_switches([
             (self.sw_explorer, explorer_menu.is_enabled()),
             (self.sw_unc_advanced, configreader.get_unc_advanced_detection()),
+            (self.sw_unc_new_window, configreader.get_open_unc_new_window()),
+            (self.sw_unc_device_name, configreader.get_unc_use_device_name()),
             (self.sw_close_tray, configreader.get_close_to_tray()),
             (self.sw_autostart, startup.is_enabled()),
         ])

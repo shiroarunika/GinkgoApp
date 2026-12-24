@@ -43,6 +43,9 @@ KINDS = ("hello", "ack", "bye")
 # replay yang datang berulang tidak membanjiri konsol.
 DROP_LOG_COOLDOWN = 30.0
 
+# Jeda minimal antar broadcast hello 1x saat aplikasi dibuka kembali dari minimize/tray.
+RESTORE_ANNOUNCE_COOLDOWN = 10.0
+
 
 class DiscoveryService:
     def __init__(self, ctx, peers, on_pp_stale=None):
@@ -64,6 +67,7 @@ class DiscoveryService:
         # announce(): pemanggilan baru membatalkan sisa pengulangan yang lama
         self._announce_lock = threading.Lock()
         self._announce_gen = 0
+        self._last_announce_at = None
 
         # Antrean ack berjeda: satu thread pengirim, bukan satu thread per hello.
         self._ack_cv = threading.Condition()
@@ -278,8 +282,24 @@ class DiscoveryService:
         with self._announce_lock:
             self._announce_gen += 1
             gen = self._announce_gen
+            self._last_announce_at = time.monotonic()
         delays = ANNOUNCE_DELAYS if repeat else (0.0,)
         run_async(self._announce_run, gen, delays)
+
+    def announce_on_restore(self, cooldown: float = RESTORE_ANNOUNCE_COOLDOWN) -> bool:
+        """Umumkan hello UDP 1x saat jendela dibuka kembali dari minimize/tray.
+        Dibatasi jeda minimal `cooldown` detik agar buka-tutup aplikasi tidak membanjiri jaringan."""
+        if not self.ctx.running:
+            return False
+        now = time.monotonic()
+        with self._announce_lock:
+            if self._last_announce_at is not None and (now - self._last_announce_at) < cooldown:
+                return False
+            self._last_announce_at = now
+            self._announce_gen += 1
+            gen = self._announce_gen
+        run_async(self._announce_run, gen, (0.0,))
+        return True
 
     def _unicast_known_peers_hello(self):
         """Kirim hello unicast ke peer VPN yang sedang aktif (broadcast UDP tidak melewati tunnel VPN)."""
@@ -608,6 +628,7 @@ class DiscoveryService:
             run_async(self._probe_epk_once, peer_id, sender_ip)
 
         self.peers.publish_admission(peer_id, result)
+        self.ctx.note_peer_activity(peer_id, mark_online=False)
 
         # hello dibalas ack (berjeda acak); ack TIDAK dibalas.
         # Jika 'Allow search my peer from broadcast' OFF, hanya balas peer dikenal / yang kita undang.

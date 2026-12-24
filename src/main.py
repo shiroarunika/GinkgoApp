@@ -264,17 +264,13 @@ def main() -> int:
         load_app_fonts(app)
         splash.apply_fonts()
 
-        # Tahap 1: impor modul besar (jaringan, enkripsi, UI chat, pengaturan).
+
         splash.set_step(1)
         _paint_now(app, splash)
         stage = STEPS[1]
         userdata.log("Startup: importing application components", "INFO")
         from ui.main_window import MainWindow
 
-        # Tahap 2: bangun jendela utama. Di sini LANMessenger dijalankan
-        # (termasuk listener Remote Desktop) dan UI dibuat, jadi ini bagian
-        # paling berat. Thread GUI sibuk selama tahap ini, tetapi splash
-        # tetap terlihat dengan keterangan yang jelas.
         splash.set_step(2)
         _paint_now(app, splash)
         stage = STEPS[2]

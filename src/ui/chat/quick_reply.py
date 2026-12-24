@@ -1,4 +1,6 @@
 """Floating quick-reply chat window and right-click urgent send popup."""
+import weakref
+
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
@@ -97,21 +99,25 @@ class _DraggableHeader(QWidget):
 
     def __init__(self, target_window: QWidget, parent=None):
         super().__init__(parent)
-        self._target_window = target_window
+        self._target_window = weakref.ref(target_window)
         self._drag_offset = None
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self._target_window.frameGeometry().topLeft()
-            event.accept()
-            return
+            win = self._target_window()
+            if win is not None:
+                self._drag_offset = event.globalPosition().toPoint() - win.frameGeometry().topLeft()
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self._target_window.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
+            win = self._target_window()
+            if win is not None:
+                win.move(event.globalPosition().toPoint() - self._drag_offset)
+                event.accept()
+                return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -366,7 +372,8 @@ class QuickReplyWindow(QWidget):
                 old_w.deleteLater()
         self.messages_container.adjustSize()
         self._apply_target_height(animate=animate and self.isVisible())
-        QTimer.singleShot(0, self, self._scroll_to_bottom)
+        scroll_fn = weakref.WeakMethod(self._scroll_to_bottom)
+        QTimer.singleShot(0, self, lambda ref=scroll_fn: (fn := ref()) is not None and fn())
 
     def _desired_window_height(self) -> int:
         header_h = self.header.sizeHint().height()

@@ -217,11 +217,340 @@ def test_apply_setup_config_writes_config_once_atomically(monkeypatch):
     assert len(saves) == 1  # single atomic save_config() instead of ~15 writes!
     assert cfg.get("rootacc", "username") == "Tester"
     assert cfg.get("security", "forward_secrecy") == "true"
+    assert cfg.get("security", "open_unc_confirmation") == "true"
     assert cfg.get("network", "udp_broadcast_enabled") == "false"
     assert cfg.get("theme", "current_theme") == "white"
     assert configreader.current_theme == "white"
     assert configreader.quick_reply_mode == "urgent"
     assert configreader.notification_enabled is False
+
+    # Medium & Low presets keep Open UNC confirmation OFF by default
+    apply_setup_config(security_level="medium")
+    assert cfg.get("security", "open_unc_confirmation") == "false"
+    apply_setup_config(security_level="low")
+    assert cfg.get("security", "open_unc_confirmation") == "false"
+
+
+def test_open_unc_confirmation_config_security_tab_and_chat_link(qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from config import reader as configreader
+    from ui.chat.mixins import chat_view
+    from ui.chat.mixins.chat_view import ChatViewMixin
+    from ui.pages.settings import SettingUI
+
+    cfg = configparser.ConfigParser()
+    monkeypatch.setattr(configreader, "config", cfg)
+    monkeypatch.setattr(configreader, "save_config", lambda: None)
+
+    # Default is OFF (matching Setup Medium)
+    assert configreader.get_open_unc_confirmation() is False
+    configreader.set_open_unc_confirmation(True)
+    assert configreader.get_open_unc_confirmation() is True
+    configreader.set_open_unc_confirmation(False)
+    assert configreader.get_open_unc_confirmation() is False
+
+    # Security tab exposes the switch and syncs with config
+    win = SettingUI()
+    try:
+        win._select_category(win.TAB_SECURITY)
+        assert hasattr(win, "sw_open_unc_confirm")
+        win._refresh_security_tab()
+        assert win.sw_open_unc_confirm.isChecked() is False
+        win.sw_open_unc_confirm._apply(True)
+        assert configreader.get_open_unc_confirmation() is True
+        win.sw_open_unc_confirm._apply(False)
+        assert configreader.get_open_unc_confirmation() is False
+    finally:
+        win.close()
+
+    # ChatViewMixin._open_link_or_path respects the toggle
+    prompts = []
+    started = []
+    exists_calls = []
+    monkeypatch.setattr(chat_view.os.path, "exists", lambda p: exists_calls.append(p) or True)
+    monkeypatch.setattr(chat_view.os.path, "isdir", lambda p: False)
+    monkeypatch.setattr(chat_view.os, "startfile", lambda p: started.append(p), raising=False)
+
+    def _fake_msgbox(_parent, _icon, title, _text, *_args):
+        prompts.append(title)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(chat_view, "safe_message_box", _fake_msgbox)
+
+    stub = types.SimpleNamespace()
+    # OFF -> no confirmation dialog, opens directly
+    configreader.set_open_unc_confirmation(False)
+    ChatViewMixin._open_link_or_path(stub, r"\\fileserver\share\report.pdf")
+    assert prompts == []
+    assert started == [r"\\fileserver\share\report.pdf"]
+
+    # ON -> shows confirmation dialog BEFORE os.path.exists / os.startfile, aborts on No
+    started.clear()
+    exists_calls.clear()
+    configreader.set_open_unc_confirmation(True)
+    ChatViewMixin._open_link_or_path(stub, r"\\fileserver\share\report.pdf")
+    assert prompts == ["Open network path?"]
+    assert exists_calls == []
+    assert started == []
+
+    # ON + Yes -> opens
+    monkeypatch.setattr(chat_view, "safe_message_box", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    ChatViewMixin._open_link_or_path(stub, r"\\fileserver\share\report.pdf")
+    assert started == [r"\\fileserver\share\report.pdf"]
+
+
+def test_unc_folder_reuse_and_normalization(monkeypatch):
+    from config import reader as configreader
+    from ui.chat.mixins import chat_view
+    from ui.chat.mixins.chat_view import ChatViewMixin
+    from utils import unc_paths
+
+    assert unc_paths.normalize_unc_path("//192.168.1.5/Share/Sub/") == r"\\192.168.1.5\Share\Sub"
+    assert unc_paths.normalize_unc_path(r"\\192.168.1.5\\") == r"\\192.168.1.5"
+    assert unc_paths.normalize_unc_path(r"C:\Temp") == r"C:\Temp"
+    assert unc_paths._paths_equal(r"\\192.168.1.5\Share\Docs\\", "//192.168.1.5/share/docs") is True
+    assert unc_paths._paths_equal(r"\\192.168.1.5\Share\A", r"\\192.168.1.5\Share\B") is False
+    assert unc_paths._paths_equal("", r"\\192.168.1.5\Share") is False
+
+    # open_unc_folder with new_window=False calls _reuse_explorer first and skips os.startfile when reused
+    reused = []
+    started = []
+    monkeypatch.setattr(unc_paths, "_reuse_explorer", lambda p: reused.append(p) or True)
+    monkeypatch.setattr(unc_paths.os, "startfile", lambda *a: started.append(a), raising=False)
+
+    unc_paths.open_unc_folder("//192.168.1.5/Share/", new_window=False)
+    assert reused == [r"\\192.168.1.5\Share"]
+    assert started == []
+
+    # When _reuse_explorer returns False, falls back to os.startfile(path) (no forced opennewwindow)
+    monkeypatch.setattr(unc_paths, "_reuse_explorer", lambda p: False)
+    unc_paths.open_unc_folder(r"\\192.168.1.5\Share", new_window=False)
+    assert started == [(r"\\192.168.1.5\Share",)]
+
+    # When new_window=True, skips _reuse_explorer and uses opennewwindow verb (with fallback on 1155)
+    started.clear()
+    reused.clear()
+    monkeypatch.setattr(unc_paths, "_reuse_explorer", lambda p: reused.append(p) or True)
+    unc_paths.open_unc_folder(r"\\192.168.1.5\Share", new_window=True)
+    assert reused == []
+    assert started == [(r"\\192.168.1.5\Share", "opennewwindow")]
+
+    def _fail_1155(p, verb=None):
+        if verb == "opennewwindow":
+            err = OSError("no assoc")
+            err.winerror = 1155
+            raise err
+        started.append((p, verb))
+
+    started.clear()
+    monkeypatch.setattr(unc_paths.os, "startfile", _fail_1155, raising=False)
+    unc_paths.open_unc_folder(r"\\192.168.1.5\Share", new_window=True)
+    assert started == [(r"\\192.168.1.5\Share", None)]
+
+    # ChatViewMixin._open_link_or_path routes UNC folders & \\host to open_unc_folder
+    cfg = configparser.ConfigParser()
+    monkeypatch.setattr(configreader, "config", cfg)
+    monkeypatch.setattr(configreader, "save_config", lambda: None)
+    cfg.add_section("app")
+    cfg.set("app", "open_unc_new_window", "false")
+    folder_calls = []
+    monkeypatch.setattr(chat_view.unc_paths, "open_unc_folder", lambda p, new_window=True: folder_calls.append((p, new_window)))
+    monkeypatch.setattr(chat_view.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(chat_view.os.path, "isdir", lambda p: True)
+
+    stub = types.SimpleNamespace()
+    ChatViewMixin._open_link_or_path(stub, "//192.168.1.5/Share/Docs/")
+    ChatViewMixin._open_link_or_path(stub, "//192.168.1.5/")
+    assert folder_calls == [
+        (r"\\192.168.1.5\Share\Docs", False),
+        (r"\\192.168.1.5", False),
+    ]
+
+
+def test_general_unc_window_switch_and_folder_clicks(qapp, monkeypatch):
+    from config import reader
+    from ui.chat.mixins import chat_view
+    from ui.pages.settings import SettingUI
+    from utils import unc_paths
+
+    monkeypatch.setattr(reader, "config", configparser.ConfigParser())
+    save = mock.Mock()
+    monkeypatch.setattr(reader, "save_config", save)
+    win = SettingUI()
+    try:
+        assert win.sw_unc_new_window.isChecked()
+        win.sw_unc_new_window._apply(False)
+        save.assert_called_once()
+        win._refresh_general_tab()
+        assert not win.sw_unc_new_window.isChecked()
+        assert not reader.get_open_unc_new_window()
+    finally:
+        win.close()
+
+    click = chat_view.ChatViewMixin._open_link_or_path
+    start = mock.Mock()
+    reuse = mock.Mock(return_value=True)
+    monkeypatch.setattr(os, "startfile", start, raising=False)
+    monkeypatch.setattr(unc_paths, "_reuse_explorer", reuse)
+    monkeypatch.setattr(os.path, "exists", mock.Mock(return_value=True))
+    monkeypatch.setattr(os.path, "isdir", mock.Mock(return_value=True))
+    click(None, r"\\192.168.80.1")
+    reuse.assert_called_once_with(r"\\192.168.80.1")
+    os.path.exists.assert_not_called()
+    os.path.isdir.assert_not_called()
+    start.assert_not_called()
+
+    reuse.return_value = False
+    folder = r"\\fileserver\Shared folder"
+    click(None, folder)
+    reuse.assert_called_with(folder)
+    start.assert_called_once_with(folder)
+
+    reader.config.set("app", "open_unc_new_window", "true")
+    reuse.reset_mock()
+    click(None, r"\\fileserver")
+    reuse.assert_not_called()
+    start.assert_called_with(r"\\fileserver", "opennewwindow")
+
+
+def test_unc_use_device_name_switch_and_paste_conversion(qapp, monkeypatch):
+    from config import reader
+    from ui.chat.mixins import composer
+    from ui.pages.settings import SettingUI
+    from utils import unc_paths
+
+    cfg = configparser.ConfigParser()
+    monkeypatch.setattr(reader, "config", cfg)
+    monkeypatch.setattr(reader, "save_config", lambda: None)
+    monkeypatch.setattr(reader, "unc_advanced_detection", False)
+    monkeypatch.setattr(reader, "unc_paste_mode", "always")
+    monkeypatch.setattr(unc_paths, "_shares", [(unc_paths._norm(r"D:\Shared"), "Shared")])
+    monkeypatch.setattr(unc_paths.time, "monotonic", lambda: unc_paths._shares_time)
+    monkeypatch.setenv("COMPUTERNAME", "WORKSTATION-07")
+
+    win = SettingUI()
+    try:
+        assert win.sw_unc_device_name.isChecked() is False
+        assert reader.get_unc_use_device_name() is False
+
+        stub = types.SimpleNamespace(net=types.SimpleNamespace(local_ip="192.168.1.50"))
+        # OFF -> uses IP address
+        res_ip = composer.ComposerMixin._convert_paste_to_unc(stub, r"D:\Shared\Reports")
+        assert res_ip == r"`\\192.168.1.50\Shared\Reports`"
+
+        # ON -> uses device name
+        win.sw_unc_device_name._apply(True)
+        win._refresh_general_tab()
+        assert win.sw_unc_device_name.isChecked() is True
+        assert reader.get_unc_use_device_name() is True
+
+        res_dev = composer.ComposerMixin._convert_paste_to_unc(stub, r"D:\Shared\Reports")
+        assert res_dev == r"`\\WORKSTATION-07\Shared\Reports`"
+    finally:
+        win.close()
+
+
+def test_peer_list_order_stable_across_status_changes_and_persists_temp(qapp, tmp_path, monkeypatch):
+    from ui.chat.mixins import chat_view, sidebar
+
+    order_file = str(tmp_path / "cache" / "peer_order.json")
+    monkeypatch.setattr(sidebar, "PEER_ORDER_FILE", order_file)
+
+    peers = {
+        "P-ALICE": {"username": "Alice", "ip": "10.0.0.1", "status": "online"},
+        "P-BOB": {"username": "Bob", "ip": "10.0.0.2", "status": "offline"},
+        "P-CHARLIE": {"username": "Charlie", "ip": "10.0.0.3", "status": "online"},
+    }
+
+    def _make_stub():
+        pm = QPixmap(36, 36)
+        pm.fill(QColor("#336699"))
+        s = types.SimpleNamespace(
+            active_broadcasts={},
+            active_groups={},
+            unread_peers=set(),
+            active_peer_id=None,
+            net=types.SimpleNamespace(get_peers=lambda: dict(peers)),
+            profile=types.SimpleNamespace(get_group_pixmap=lambda sz=36: None, get_pixmap=lambda pid: pm),
+            history=types.SimpleNamespace(append=lambda tid, msg: None),
+            _make_sidebar_row=lambda **kw: None,
+            _refresh_peer_list=lambda *a, **k: None,
+        )
+        for name in ("_peer_order_list", "_save_peer_order", "_bump_peer_order",
+                     "_drop_peer_order", "_collect_peer_list_specs"):
+            setattr(s, name, types.MethodType(getattr(sidebar.SidebarMixin, name), s))
+        return s
+
+    stub = _make_stub()
+    initial = [k for k, _sig, _b in stub._collect_peer_list_specs()]
+    assert initial == ["P-ALICE", "P-BOB", "P-CHARLIE"]
+
+    # Flipping online/offline MUST NOT move peers around
+    peers["P-ALICE"]["status"] = "offline"
+    peers["P-BOB"]["status"] = "online"
+    peers["P-CHARLIE"]["status"] = "unknown"
+    after_status = [k for k, _sig, _b in stub._collect_peer_list_specs()]
+    assert after_status == ["P-ALICE", "P-BOB", "P-CHARLIE"]
+
+    # System message MUST NOT bump order
+    chat_view.ChatViewMixin._append_message(stub, "P-CHARLIE", "System", "text", "Call ended", is_me=False)
+    assert [k for k, _sig, _b in stub._collect_peer_list_specs()] == ["P-ALICE", "P-BOB", "P-CHARLIE"]
+
+    # Sending chat to Charlie bumps Charlie to top
+    chat_view.ChatViewMixin._append_message(stub, "P-CHARLIE", "Me", "text", "Hi Charlie", is_me=True)
+    assert [k for k, _sig, _b in stub._collect_peer_list_specs()] == ["P-CHARLIE", "P-ALICE", "P-BOB"]
+
+    # Receiving chat from Bob bumps Bob to top
+    chat_view.ChatViewMixin._append_message(stub, "P-BOB", "Bob", "text", "Hey!", is_me=False)
+    assert [k for k, _sig, _b in stub._collect_peer_list_specs()] == ["P-BOB", "P-CHARLIE", "P-ALICE"]
+
+    # Fresh instance loads exact saved temporary order from cache/peer_order.json
+    stub2 = _make_stub()
+    assert [k for k, _sig, _b in stub2._collect_peer_list_specs()] == ["P-BOB", "P-CHARLIE", "P-ALICE"]
+
+
+def test_paste_unc_dialog_restores_focus_to_text_input(qapp, monkeypatch):
+    from PySide6.QtWidgets import QWidget
+    from config import reader
+    from ui.chat.mixins import composer
+    from utils import unc_paths
+
+    monkeypatch.setattr(reader, "unc_advanced_detection", False)
+    monkeypatch.setattr(reader, "unc_paste_mode", "ask")
+    monkeypatch.setattr(reader, "get_unc_use_device_name", lambda: False)
+    monkeypatch.setattr(unc_paths, "_shares", [(unc_paths._norm(r"D:\Shared"), "Shared")])
+    monkeypatch.setattr(unc_paths.time, "monotonic", lambda: unc_paths._shares_time)
+
+    class _FakeDialog:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def exec(self):
+            return "unc"
+
+    monkeypatch.setattr(composer, "ChoiceDialog", _FakeDialog)
+
+    focus_calls = []
+
+    class _FakeInput(QWidget):
+        def setFocus(self, *args):
+            focus_calls.append(args)
+            super().setFocus()
+
+    host = QWidget()
+    box = _FakeInput(host)
+    stub = types.SimpleNamespace(
+        net=types.SimpleNamespace(local_ip="192.168.1.50"),
+        text_input=box,
+        window=lambda: host,
+    )
+    try:
+        res = composer.ComposerMixin._convert_paste_to_unc(stub, r"D:\Shared\Sub")
+        qapp.processEvents()
+        assert res == r"`\\192.168.1.50\Shared\Sub`"
+        assert len(focus_calls) >= 1
+    finally:
+        host.close()
 
 
 def test_profile_manager_lru_cache_cap_and_no_cached_gray_fallback(qapp, tmp_path, monkeypatch):

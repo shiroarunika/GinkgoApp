@@ -172,8 +172,10 @@ class DeliveryTracker:
                     return
                 del self.late_failed[key]
         if entry is not None:
+            self._ctx.note_peer_activity(peer_id)
             self.settle(peer_id, entry.item, "delivered")
         else:
+            self._ctx.note_peer_activity(peer_id)
             self.apply_late_delivery(peer_id, late[2])
 
     def apply_late_delivery(self, peer_id: str, item: Outgoing):

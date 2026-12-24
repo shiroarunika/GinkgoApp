@@ -2,6 +2,7 @@
 import time
 import uuid
 
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
@@ -116,6 +117,12 @@ class ComposerMixin:
             self.scroll_manager.begin(("bottom",), ms=300)
         self.text_input.setFocus()
 
+    def _close_emoji_panel_on_typing(self):
+        """Tutup panel emoji secara otomatis saat user mulai mengetik pesan."""
+        panel = getattr(self, "emoji_panel", None)
+        if panel is not None and panel.is_open:
+            panel.set_open(False)
+
     def _peer_ips(self) -> set:
         """IP peer LAN yang dipercaya & tidak diblokir: host yang boleh dicek oleh deteksi UNC lanjutan."""
         try:
@@ -144,7 +151,11 @@ class ComposerMixin:
         mode = configreader.unc_paste_mode
         if mode == "off" or not unc_paths.looks_like_drive_path(text):
             return None
-        unc = unc_paths.to_unc(text, self.net.local_ip)
+        host = unc_paths.unc_host(
+            self.net.local_ip,
+            use_device_name=configreader.get_unc_use_device_name(),
+        )
+        unc = unc_paths.to_unc(text, host)
         if not unc:
             return None
         if mode == "always":
@@ -154,6 +165,10 @@ class ComposerMixin:
             f"UNC found for this folder:\n\n{unc.strip('`')}\n\nPaste the UNC link instead?",
             [("Paste UNC", "unc", False), ("Keep original", "orig", False)],
         ).exec()
+        box = getattr(self, "text_input", None)
+        if box is not None and hasattr(box, "setFocus"):
+            box.setFocus(Qt.FocusReason.OtherFocusReason)
+            QTimer.singleShot(0, box, box.setFocus)
         return unc if choice == "unc" else None
 
     def _insert_emoji(self, emoji: str):

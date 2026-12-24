@@ -53,7 +53,8 @@ class PrivacySecurityTabMixin:
         root.addWidget(page_title("Security"))
 
         (self.sw_roaming, self.sw_signed, self.sw_warn_key_change, self.sw_auto_accept,
-         self.sw_udp_broadcast, self.sw_allow_broadcast_search, self.sw_forward_secrecy) = _switch_group(
+         self.sw_udp_broadcast, self.sw_allow_broadcast_search, self.sw_forward_secrecy,
+         self.sw_open_unc_confirm) = _switch_group(
             root,
             [
                 "Allow peer IP roaming",
@@ -63,6 +64,7 @@ class PrivacySecurityTabMixin:
                 "UDP broadcast",
                 "Allow search my peer from broadcast",
                 "Forward Secrecy",
+                "Open UNC confirmation",
             ],
             spacing=2,
             vpad=6,
@@ -74,6 +76,7 @@ class PrivacySecurityTabMixin:
         self.sw_udp_broadcast.toggled.connect(self._set_udp_broadcast)
         self.sw_allow_broadcast_search.toggled.connect(self._set_allow_broadcast_search)
         self.sw_forward_secrecy.toggled.connect(self._set_forward_secrecy)
+        self.sw_open_unc_confirm.toggled.connect(self._set_open_unc_confirmation)
         root.addWidget(_hint_label(
             "When UDP broadcast is off, Ginkgo stops sending broadcast announcements and relies on direct unicast / invite tokens. "
             "Forward Secrecy is always used when both peers support it; turning this on strictly blocks peers without Forward Secrecy unless allowed per peer."
@@ -100,6 +103,7 @@ class PrivacySecurityTabMixin:
             (self.sw_udp_broadcast, configreader.get_udp_broadcast_enabled()),
             (self.sw_allow_broadcast_search, configreader.get_allow_broadcast_discovery()),
             (self.sw_forward_secrecy, configreader.get_forward_secrecy_enabled()),
+            (self.sw_open_unc_confirm, configreader.get_open_unc_confirmation()),
         ])
 
     def _toggle_typing_indicator(self, enabled: bool):
@@ -174,3 +178,11 @@ class PrivacySecurityTabMixin:
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the Forward Secrecy setting:\n{e}")
+
+    def _set_open_unc_confirmation(self, enabled: bool):
+        try:
+            self._run_config_setter("security", "open_unc_confirmation",
+                                    lambda: configreader.set_open_unc_confirmation(enabled))
+        except Exception as e:
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the Open UNC confirmation setting:\n{e}")

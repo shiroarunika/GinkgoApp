@@ -8,15 +8,47 @@ import uuid
 
 from data import userdata as userdata
 
-from .cipher import FS_FILE_PREFIX_LEN, FS_MAGIC, PREFIX_LEN, UnknownEpkError
+from .cipher import FS_FILE_PREFIX_LEN, FS_MAGIC, PREFIX_LEN, SecureChannelError, UnknownEpkError
 from .folder import safe_relpath
 from .ft_helpers import (LISTEN_MAX_ACCEPT_ERRORS, LISTEN_RETRY_MAX, LISTEN_RETRY_MIN,
                          MAX_CONCURRENT_RECEIVES, MAX_DATA_FRAME, MAX_HEADER_FRAME,
-                         Throttle, claim_unique_path, recv_frame,
-                         remove_stale_profile_files)
+                         claim_unique_path, recv_frame, remove_stale_profile_files)
 from .sanitize import MAX_ID_LEN, clean_str, looks_like_image, looks_like_voicenote, safe_filename
 from .shared import (EPK_RESP_MAGIC, FILE_PORT, _recv_exact, exchange_epk_tcp, get_channel,
                      make_epk_bundle, prepare_listen_socket, run_async)
+
+from . import _net_native
+
+
+def _stream_recv_native(conn: socket.socket, tmp_path: str, opener, expected_size: int,
+                        progress_cb=None, size_err_msg: str = "data exceeds the size promised in the header") -> int:
+    getter = getattr(opener, "native_stream_params", None)
+    if getter is not None:
+        skey, aad_prefix, seq = getter()
+        status, received, new_seq, err = _net_native.stream_recv_file(
+            conn.fileno(), tmp_path, skey, aad_prefix, seq, expected_size,
+            MAX_DATA_FRAME, progress_cb, 60000,
+        )
+        opener.advance_seq(new_seq)
+        if status == _net_native.STREAM_AUTH_ERROR:
+            raise SecureChannelError(err or "file frame failed authentication")
+        if status == _net_native.STREAM_SIZE_ERROR:
+            raise ValueError(err or size_err_msg)
+        if status != _net_native.STREAM_OK:
+            raise OSError(err or "native stream recv failed")
+        return received
+    # Custom/mock opener (e.g. unit-test FakeOpener without native_stream_params)
+    received = 0
+    with open(tmp_path, "wb") as f:
+        while received < expected_size:
+            chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
+            if received + len(chunk) > expected_size:
+                raise ValueError(size_err_msg)
+            f.write(chunk)
+            received += len(chunk)
+            if progress_cb:
+                progress_cb(received)
+    return received
 
 EPK_DESYNC_LOG_INTERVAL = 15.0
 EPK_RECOVERY_COOLDOWN = 5.0
@@ -208,7 +240,6 @@ class FileReceiver:
 
             tmp_path = f"{save_path}.{uuid.uuid4().hex[:8]}.part"
             os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
-            throttle = Throttle()
             if not is_pp:
                 base_event = dict(
                     transfer_id=transfer_id, direction="receive", name=entry.get("name") or safe_filename(filename),
@@ -216,20 +247,17 @@ class FileReceiver:
                     path=save_path, total=filesize,
                 )
                 self._emit_progress(state="transferring", done=0,
-                                    image_preview=entry.get("image_preview", ""), **base_event)
+                                    image_preview=entry.get("image_preview", ""),
+                                    reply_to=entry.get("reply_to"), **base_event)
 
             conn.settimeout(60.0)
             received = 0
             try:
-                with open(tmp_path, "wb") as f:
-                    while received < filesize:
-                        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
-                        if received + len(chunk) > filesize:
-                            raise ValueError("data exceeds the size promised in the header")
-                        f.write(chunk)
-                        received += len(chunk)
-                        if base_event and throttle.ready():
-                            self._emit_progress(state="transferring", done=received, **base_event)
+                cb = (
+                    (lambda done: self._emit_progress(state="transferring", done=done, **base_event))
+                    if base_event else None
+                )
+                received = _stream_recv_native(conn, tmp_path, opener, filesize, cb)
                 complete = received >= filesize
             finally:
                 if not complete:
@@ -313,7 +341,6 @@ class FileReceiver:
             transfer_id=transfer_id, direction="receive", name=entry.get("name") or os.path.basename(root),
             peer_id=sender_id, is_group=is_group, group_id=group_id, path=root, is_folder=True,
         )
-        throttle = Throttle()
         got_bytes = got_files = 0
         complete = False
         tmp_path = None
@@ -349,17 +376,13 @@ class FileReceiver:
                     continue
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 tmp_path = f"{dest}.{uuid.uuid4().hex[:8]}.part"
-                received = 0
-                with open(tmp_path, "wb") as f:
-                    while received < size:
-                        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
-                        if received + len(chunk) > size:
-                            raise ValueError("data exceeds the file size in its record")
-                        f.write(chunk)
-                        received += len(chunk)
-                        if throttle.ready():
-                            self._emit_progress(state="transferring", done=got_bytes + received,
-                                                total=total, **base_event)
+                base_got = got_bytes
+                cb = lambda done, b=base_got: self._emit_progress(
+                    state="transferring", done=b + done, total=total, **base_event)
+                _stream_recv_native(
+                    conn, tmp_path, opener, size, cb,
+                    size_err_msg="data exceeds the file size in its record",
+                )
                 final = claim_unique_path(dest)
                 try:
                     userdata.replace_file(tmp_path, final)

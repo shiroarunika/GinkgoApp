@@ -234,7 +234,7 @@ class AttachmentMixin:
         self._refresh_attachment_strip()
         self._send_images_now(target_id, paths, caption, reply)
 
-    def _send_images_now(self, target_id: str, paths, caption: str = "", reply=None):
+    def _send_images_now(self, target_id: str, paths, caption: str = "", reply=None, image_reply=None):
         """Kirim gambar ke target. Caption (pesan teks biasa) baru dikirim SETELAH semua gambar
         selesai terkirim, supaya penerima melihat gambar dulu lalu caption-nya."""
         kind = classify_target(target_id)
@@ -249,7 +249,8 @@ class AttachmentMixin:
                 continue
             xid = uuid.uuid4().hex
             self._append_message(
-                target_id, self.username, "image", path, is_me=True, msg_id=xid, track_status=private,
+                target_id, self.username, "image", path, is_me=True, msg_id=xid,
+                reply_to=image_reply, track_status=private,
                 extra={"file_name": os.path.basename(path), "file_size": size, "file_state": "queued",
                        "file_done": 0, "transfer_id": xid},
             )
@@ -277,12 +278,16 @@ class AttachmentMixin:
         job_id = uuid.uuid4().hex
         if caption:
             self._caption_jobs[job_id] = (caption, reply)
+        wire_img_reply = self._reply_to_wire(image_reply) if image_reply else None
 
         def worker():
             any_ok = False
             for xid, path, preview in items:
                 try:
-                    ok = self.net.send_file(target_id, path, transfer_id=xid, image_preview=preview)
+                    kwargs = {"transfer_id": xid, "image_preview": preview}
+                    if wire_img_reply is not None:
+                        kwargs["reply_to"] = wire_img_reply
+                    ok = self.net.send_file(target_id, path, **kwargs)
                 except Exception as e:
                     userdata.log_exception(f"Could not send image {os.path.basename(path)!r}", e, "WARN")
                     ok = False
@@ -384,7 +389,7 @@ class AttachmentMixin:
         self._send_non_image_file(classify_target(target_id), filepath, target_id=target_id)
 
     def _send_non_image_file(self, kind: str, filepath: str, target_id: str = None,
-                             is_voicenote: bool = False):
+                             is_voicenote: bool = False, reply_to=None):
         def _cleanup_rejected_voice():
             if is_voicenote and filepath:
                 try:
@@ -410,7 +415,7 @@ class AttachmentMixin:
         # Bubble langsung muncul (status menunggu); progres selanjutnya datang dari networking.
         self._append_message(
             target_id, self.username, "file", filepath, is_me=True, msg_id=transfer_id,
-            track_status=private,
+            reply_to=reply_to, track_status=private,
             extra={"file_name": os.path.basename(filepath), "file_size": size, "file_state": "waiting",
                    "file_done": 0, "transfer_id": transfer_id, **({"is_voice": True} if is_voicenote else {})},
         )
@@ -423,10 +428,15 @@ class AttachmentMixin:
             self.net.send_broadcast_file(self._members_for(kind, target_id), filepath,
                                          transfer_id=transfer_id, is_voicenote=is_voicenote)
         else:
+            wire_reply = self._reply_to_wire(reply_to) if reply_to else None
+
             def worker(tid=target_id, path=filepath, xid=transfer_id):
                 ok = False
                 try:
-                    ok = self.net.send_file(tid, path, transfer_id=xid, is_voicenote=is_voicenote)
+                    kwargs = {"transfer_id": xid, "is_voicenote": is_voicenote}
+                    if wire_reply is not None:
+                        kwargs["reply_to"] = wire_reply
+                    ok = self.net.send_file(tid, path, **kwargs)
                 except Exception as exc:
                     userdata.log(f"[WARN] send_file worker failed: {type(exc).__name__}: {exc}")
                 self.signals.file_send_done.emit(tid, path, ok, xid)

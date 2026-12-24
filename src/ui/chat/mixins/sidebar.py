@@ -1,17 +1,26 @@
 """Sidebar: profil sendiri, grup/broadcast, dan daftar peer."""
 import contextlib
+import json
+import os
 import threading
 import time
 import uuid
 
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except ImportError:
+    def _qt_is_valid(_obj) -> bool:
+        return True
+
 from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QMenu)
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 
 from config import reader as configreader
 from data.fixed_groups import sanitize_group_settings
 from networking.sanitize import MAX_GROUP_MEMBERS
 from appearance import theme, qfont
+from utils import icons
 
 from .. import peer_prefs
 from ..helpers import AVATAR_SIZE, classify_target, plain_label
@@ -19,6 +28,7 @@ from ..vpn_badge import make_vpn_badge
 from .build_ui import PROFILE_AVATAR_SIZE
 from ..create_group_dialog import CreateBroadcastDialog, CreateGroupDialog
 from ..dialogs import ChoiceDialog, ListDialog, MemberPickerDialog, PeerProfileDialog
+from ..peer_gallery import collect_peer_gallery_items
 from data import userdata as userdata
 
 # Jeda penggabungan permintaan refresh. Puluhan peer yang muncul bersamaan
@@ -28,13 +38,51 @@ PEER_REFRESH_DELAY_MS = 150
 # Kunci khusus baris non-peer di dalam daftar.
 _KEY_EMPTY = "__empty__"
 
-# Urutan daftar peer: online dulu, lalu tidak diketahui, lalu offline.
-_STATUS_RANK = {"online": 0, "unknown": 1, "offline": 2}
+# Penyimpanan sementara urutan daftar peer (di folder cache/temp lokal).
+PEER_ORDER_FILE = os.path.join(userdata.DATA_DIR, "cache", "peer_order.json")
+PEER_ORDER_MAX = 500
 
 
 def _groups_guard(owner):
     lock = getattr(owner, "_groups_lock", None)
     return lock if lock is not None else contextlib.nullcontext()
+
+
+class _SidebarRow(QWidget):
+    """Baris daftar peer/grup/broadcast tanpa siklus referensi pada event mouse."""
+
+    def __init__(self, on_click, on_context=None, parent=None):
+        super().__init__(parent)
+        self._on_click = on_click
+        self._on_context = on_context
+        if on_context is not None:
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self._emit_context_menu)
+
+    def _emit_context_menu(self, pt):
+        if self._on_context is not None:
+            self._on_context(self.mapToGlobal(pt))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setProperty("pressed", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if bool(self.property("pressed")):
+            self.setProperty("pressed", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            if self._on_click is not None:
+                self._on_click()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class SidebarMixin:
@@ -226,7 +274,7 @@ class SidebarMixin:
     PEER_PROFILE_PHOTO_SIZE = 96
 
     def _show_peer_profile(self):
-        """Klik header chat pribadi: popup profil kontak (foto, nama, pengaturan notifikasi)."""
+        """Klik header chat pribadi: popup profil kontak (foto, nama, notifikasi, catatan, galeri)."""
         pid = self.active_peer_id
         if not pid or classify_target(pid) != "private":
             return
@@ -234,18 +282,35 @@ class SidebarMixin:
         name = peer["username"] if peer else f"{pid[:8]}…"
         prefs = peer_prefs.get(pid)
 
-        def save(key: str, checked: bool):
+        def save(key: str, value):
             try:
-                peer_prefs.set_pref(pid, key, checked)
+                peer_prefs.set_pref(pid, key, value)
             except OSError as e:
                 self._show_error("Cannot save setting", f"The setting could not be saved:\n{e}")
 
+        messages = self.history.cached_messages(pid)
+        if not messages and hasattr(self.history, "messages"):
+            messages = self.history.messages(pid)
+        gallery_items = collect_peer_gallery_items(messages)
+
         sec_status = self.net.get_peer_security_status(pid) if hasattr(self.net, "get_peer_security_status") else None
+        quick_reply_off = configreader.quick_reply_mode == "off"
         PeerProfileDialog(
-            self.window(), name, self.profile.get_pixmap(pid, self.PEER_PROFILE_PHOTO_SIZE),
-            prefs["notify"], prefs["hide_toast"], prefs["sound"], on_change=save,
+            self.window(),
+            name,
+            self.profile.get_pixmap(pid, self.PEER_PROFILE_PHOTO_SIZE),
+            prefs["notify"],
+            prefs["hide_toast"],
+            prefs["sound"],
+            on_change=save,
             global_off=not configreader.notification_enabled,
             security_status=sec_status,
+            quick_reply=prefs.get("quick_reply", True),
+            quick_reply_off=quick_reply_off,
+            note=prefs.get("note", ""),
+            gallery_items=gallery_items,
+            on_open_image=self._open_local_file,
+            on_open_file=self._open_local_file,
         ).exec()
 
     # ------------------------------------------------------------------
@@ -495,10 +560,14 @@ class SidebarMixin:
     def _show_peer_menu(self, peer_id: str, global_pos):
         info = self.net.get_peers().get(peer_id) or {}
         menu = self._styled_menu()
-        if info.get("blocked") or (self.net.get_key_info(peer_id) or {}).get("blocked"):
-            menu.addAction("Unblock", lambda: self._unblock_peer(peer_id))
-        menu.addAction("Remove peer…", lambda: self._remove_peer(peer_id))
-        menu.exec(global_pos)
+        try:
+            if info.get("blocked") or (self.net.get_key_info(peer_id) or {}).get("blocked"):
+                menu.addAction("Unblock", lambda: self._unblock_peer(peer_id))
+            menu.addAction("Remove peer…", lambda: self._remove_peer(peer_id))
+            menu.exec(global_pos)
+        finally:
+            if _qt_is_valid(menu):
+                menu.deleteLater()
 
     def _unblock_peer(self, peer_id: str):
         self.net.unblock_peer(peer_id)
@@ -524,6 +593,7 @@ class SidebarMixin:
         self.net.remove_peer(peer_id)
         self.profile.forget_peer(peer_id)
         self.unread_peers.discard(peer_id)
+        self._drop_peer_order(peer_id)
         self.__dict__.get("_chat_drafts", {}).pop(peer_id, None)
         t_in = getattr(self, "_typing_in", {}).pop(peer_id, None)
         if t_in is not None:
@@ -549,6 +619,65 @@ class SidebarMixin:
         if self.active_peer_id == bcast_id:
             self._deactivate_chat()
         self._refresh_peer_list(immediate=True)
+
+    # ------------------------------------------------------------------
+    # URUTAN PEER STABIL (tersimpan di file sementara cache/peer_order.json)
+
+    def _peer_order_list(self) -> list:
+        order = self.__dict__.get("_peer_order")
+        if order is not None:
+            return order
+        loaded = []
+        try:
+            with open(PEER_ORDER_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, list):
+                seen = set()
+                for item in raw:
+                    if isinstance(item, str) and item and item not in seen:
+                        seen.add(item)
+                        loaded.append(item)
+                        if len(loaded) >= PEER_ORDER_MAX:
+                            break
+        except (OSError, ValueError):
+            pass
+        self._peer_order = loaded
+        return loaded
+
+    def _save_peer_order(self):
+        order = self.__dict__.get("_peer_order")
+        if order is None:
+            return
+        try:
+            os.makedirs(os.path.dirname(PEER_ORDER_FILE), exist_ok=True)
+            payload = json.dumps(order[:PEER_ORDER_MAX], ensure_ascii=False).encode("utf-8")
+            userdata.atomic_write_bytes(PEER_ORDER_FILE, payload)
+        except OSError as _exc:
+            userdata.log_ignored("_save_peer_order", _exc)
+
+    def _bump_peer_order(self, peer_id: str):
+        """Pindahkan peer ke posisi paling atas hanya saat kita mengirim/menerima chat."""
+        if not peer_id or classify_target(peer_id) != "private":
+            return
+        order = self._peer_order_list()
+        if order and order[0] == peer_id:
+            return
+        try:
+            order.remove(peer_id)
+        except ValueError:
+            pass
+        order.insert(0, peer_id)
+        if len(order) > PEER_ORDER_MAX:
+            del order[PEER_ORDER_MAX:]
+        self._save_peer_order()
+
+    def _drop_peer_order(self, peer_id: str):
+        if not peer_id:
+            return
+        order = self._peer_order_list()
+        if peer_id in order:
+            order.remove(peer_id)
+            self._save_peer_order()
 
     # ------------------------------------------------------------------
     # RENDER DAFTAR PEER
@@ -647,19 +776,23 @@ class SidebarMixin:
             specs.append((_KEY_EMPTY, ("empty", text, theme_sig), build_empty))
             return specs
 
-        # Peer yang terakhir mengirim notifikasi (pesan/file masuk) paling atas, lalu yang
-        # sebelumnya, dst. Peer yang belum pernah mengirim apa pun sejak aplikasi dibuka
-        # menyusul di bawahnya: online dulu, lalu urut nama (urutan lama).
-        notified = self.__dict__.get("last_notified", {})
+        # Daftar peer tidak bergerak saat status online/offline berubah. Urutan mengikuti
+        # riwayat chat terbaru (tersimpan di cache sementara); peer baru ditambahkan di bawah.
+        order = self._peer_order_list()
+        rank = {pid: idx for idx, pid in enumerate(order)}
+        new_peers = [
+            (pid, info) for pid, info in visible_peers.items() if pid not in rank
+        ]
+        if new_peers:
+            new_peers.sort(key=lambda kv: (str(kv[1].get("username", "")).lower(), kv[0]))
+            for pid, _info in new_peers:
+                rank[pid] = len(order)
+                order.append(pid)
+            if len(order) > PEER_ORDER_MAX:
+                del order[PEER_ORDER_MAX:]
+            self._save_peer_order()
 
-        def peer_sort_key(kv):
-            pid, info = kv
-            when = notified.get(pid)
-            if when is not None:
-                return (0, -when, "")
-            return (1, _STATUS_RANK.get(info.get("status"), 1), info.get("username", ""))
-
-        sorted_peers = sorted(visible_peers.items(), key=peer_sort_key)
+        sorted_peers = sorted(visible_peers.items(), key=lambda kv: rank.get(kv[0], len(order)))
 
         for pid, info in sorted_peers:
             status = info.get("status") or "unknown"
@@ -785,7 +918,7 @@ class SidebarMixin:
     def _make_sidebar_row(self, title, subtitle, on_click, icon=None, pixmap=None,
                            on_remove=None, status=None, show_unread=False, on_context=None,
                            vpn=False) -> QWidget:
-        row = QWidget()
+        row = _SidebarRow(on_click, on_context=on_context)
         row.setFixedHeight(52)
         row.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -843,38 +976,22 @@ class SidebarMixin:
             layout.addWidget(unread_dot)
 
         if on_remove:
-            btn_remove = QPushButton("✕")
-            btn_remove.setFixedSize(20, 20)
+            btn_remove = QPushButton()
+            btn_remove.setFixedSize(28, 28)
+            btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+            close_ic = icons.icon("close", 13, tint=theme.text.primary)
+            if close_ic is not None:
+                btn_remove.setIcon(close_ic)
+                btn_remove.setIconSize(QSize(13, 13))
+            else:
+                btn_remove.setText("✕")
             btn_remove.setStyleSheet(
-                f"QPushButton {{ color: {theme.status.failed}; background: transparent; border: none; font-weight: bold; }}"
-                f"QPushButton:hover {{ background-color: {theme.sidebar.remove_hover}; border-radius: 10px; }}"
+                f"QPushButton {{ color: {theme.text.primary}; background: transparent; border: none; font-weight: bold; padding: 0; }}"
+                f"QPushButton:hover {{ background-color: {theme.sidebar.remove_hover}; border-radius: 14px; }}"
             )
             # clicked mengirim argumen "checked" (bool); jangan sampai menimpa default lambda pemanggil
             btn_remove.clicked.connect(lambda _checked=False, cb=on_remove: cb())
             layout.addWidget(btn_remove)
-
-        def mouse_press(event, r=row):
-            if event.button() == Qt.MouseButton.LeftButton:
-                r.setProperty("pressed", True)
-                r.style().unpolish(r)
-                r.style().polish(r)
-                r.update()
-
-        def mouse_release(event, r=row, cb=on_click):
-            was_pressed = bool(r.property("pressed"))
-            if was_pressed:
-                r.setProperty("pressed", False)
-                r.style().unpolish(r)
-                r.style().polish(r)
-                r.update()
-            if event.button() == Qt.MouseButton.LeftButton and r.rect().contains(event.position().toPoint()):
-                cb()
-
-        row.mousePressEvent = mouse_press
-        row.mouseReleaseEvent = mouse_release
-        if on_context:
-            row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            row.customContextMenuRequested.connect(lambda pt, r=row, cb=on_context: cb(r.mapToGlobal(pt)))
 
         row.setObjectName("sidebarRow")
         row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)

@@ -16,8 +16,14 @@ def save_history_encrypted(filepath: str, data: dict) -> None:
     write_serialized(filepath, serialize_history(data))
 
 
-def write_serialized(filepath: str, payload: bytes) -> None:
-    """Enkripsi payload JSON yang sudah diserialisasi, lalu tulis atomik."""
+def write_serialized(filepath, payload) -> None:
+    """Simpan histori yang sudah diserialisasi:
+    - Jika `filepath` adalah `(HistoryStore, target_id)`, jalankan transaksi SQLite terenkripsi.
+    - Selain itu, enkripsi payload JSON dan tulis atomik ke file."""
+    if isinstance(filepath, tuple) and len(filepath) == 2 and hasattr(filepath[0], "apply_ops"):
+        store, target_id = filepath
+        store.apply_ops(target_id, payload)
+        return
     userdata.atomic_write_bytes(filepath, vault.encrypt(payload))
 
 
