@@ -1,0 +1,2847 @@
+/*
+ * _history_native.cpp — Native C++17 encrypted SQLite chat history engine for GinkgoApp.
+ *
+ * Features:
+ *   - Dynamic SQLite3 C API (loads Python's bundled sqlite3.dll — zero extra binary size)
+ *   - Dynamic OpenSSL EVP (loads Python's bundled libcrypto-1_1.dll / libcrypto-3.dll)
+ *     implementing 100% Fernet-compatible AES-128-CBC + HMAC-SHA256 (hardware AES-NI)
+ *   - Per-peer lazy RAM cache: initially loads 15 latest messages per peer
+ *   - On-demand older pagination (`load_older`) & direct indexed Reply Jump (`load_until_msgid`)
+ *   - Automatic RAM cache eviction: 20-minute idle TTL & 200 MB LRU cap (never evicts active peer)
+ *   - Native C++ disk search (`search_disk`: exact & fuzzy UTF-8 without loading all rows into RAM)
+ *   - Native C++ disk gallery (`gallery_disk`: indexed by msg_type without decrypting text rows)
+ *   - Incremental WAL-mode SQLite writes (INSERT/UPDATE/DELETE per row, never overwrites .db)
+ *   - Strict RAII memory & key hygiene (SecureZeroMemory on keys & plaintext scratch buffers)
+ */
+#define PY_SSIZE_T_CLEAN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <Python.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+// =========================================================================
+// Memory Hygiene & Time Helpers
+// =========================================================================
+
+inline void secure_zero(void* ptr, size_t len) noexcept {
+    if (ptr && len) SecureZeroMemory(ptr, len);
+}
+
+struct Key32 {
+    std::array<uint8_t, 32> b{};
+    Key32() = default;
+    explicit Key32(const uint8_t* src) { std::memcpy(b.data(), src, 32); }
+    Key32(const Key32&) = delete;
+    Key32& operator=(const Key32&) = delete;
+    ~Key32() { secure_zero(b.data(), b.size()); }
+    const uint8_t* sign_key() const noexcept { return b.data(); }       // 16B HMAC-SHA256 key
+    const uint8_t* enc_key() const noexcept { return b.data() + 16; }   // 16B AES-128-CBC key
+};
+
+inline bool ct_equal32(const uint8_t a[32], const uint8_t b[32]) noexcept {
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+inline int64_t steady_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static std::wstring get_python_dlls_dir() {
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0]) - 1));
+    if (n == 0) return {};
+    std::wstring exe(buf, n);
+    size_t pos = exe.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return {};
+    return exe.substr(0, pos) + L"\\DLLs\\";
+}
+
+static HMODULE load_python_or_system_dll(const wchar_t* const* names, size_t count) {
+    // 1. Already loaded in process?
+    for (size_t i = 0; i < count; ++i) {
+        if (HMODULE h = GetModuleHandleW(names[i])) return h;
+    }
+    // 2. Python DLLs directory next to python.exe / Nuitka exe directory
+    std::wstring dlls = get_python_dlls_dir();
+    wchar_t exe_dir_buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, exe_dir_buf, (DWORD)(sizeof(exe_dir_buf) / sizeof(exe_dir_buf[0]) - 1));
+    std::wstring exe_dir;
+    if (n > 0) {
+        std::wstring tmp(exe_dir_buf, n);
+        size_t pos = tmp.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) exe_dir = tmp.substr(0, pos + 1);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!exe_dir.empty()) {
+            if (HMODULE h = LoadLibraryW((exe_dir + names[i]).c_str())) return h;
+        }
+        if (!dlls.empty()) {
+            if (HMODULE h = LoadLibraryW((dlls + names[i]).c_str())) return h;
+        }
+        if (HMODULE h = LoadLibraryW(names[i])) return h;
+    }
+    return nullptr;
+}
+
+// =========================================================================
+// 1. Dynamic OpenSSL EVP Loader (Fernet AES-128-CBC + HMAC-SHA256)
+// =========================================================================
+
+struct EVP_CIPHER;
+struct EVP_CIPHER_CTX;
+struct EVP_MD;
+
+struct OpenSslApi {
+    HMODULE dll = nullptr;
+    const EVP_CIPHER* (*EVP_aes_128_cbc)() = nullptr;
+    const EVP_MD* (*EVP_sha256)() = nullptr;
+    EVP_CIPHER_CTX* (*EVP_CIPHER_CTX_new)() = nullptr;
+    void (*EVP_CIPHER_CTX_free)(EVP_CIPHER_CTX*) = nullptr;
+    int (*EVP_EncryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const uint8_t*, const uint8_t*) = nullptr;
+    int (*EVP_EncryptUpdate)(EVP_CIPHER_CTX*, uint8_t*, int*, const uint8_t*, int) = nullptr;
+    int (*EVP_EncryptFinal_ex)(EVP_CIPHER_CTX*, uint8_t*, int*) = nullptr;
+    int (*EVP_DecryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const uint8_t*, const uint8_t*) = nullptr;
+    int (*EVP_DecryptUpdate)(EVP_CIPHER_CTX*, uint8_t*, int*, const uint8_t*, int) = nullptr;
+    int (*EVP_DecryptFinal_ex)(EVP_CIPHER_CTX*, uint8_t*, int*) = nullptr;
+    uint8_t* (*HMAC)(const EVP_MD*, const void*, int, const uint8_t*, size_t, uint8_t*, unsigned int*) = nullptr;
+    int (*RAND_bytes)(uint8_t*, int) = nullptr;
+
+    std::once_flag once;
+    bool ok = false;
+
+    bool ensure_loaded() {
+        std::call_once(once, [this]() {
+            static const wchar_t* kNames[] = {
+                L"libcrypto-3-x64.dll", L"libcrypto-3.dll",
+                L"libcrypto-1_1-x64.dll", L"libcrypto-1_1.dll",
+            };
+            dll = load_python_or_system_dll(kNames, sizeof(kNames) / sizeof(kNames[0]));
+            if (!dll) return;
+            auto sym = [this](const char* name) -> void* {
+                return reinterpret_cast<void*>(GetProcAddress(dll, name));
+            };
+            EVP_aes_128_cbc = reinterpret_cast<decltype(EVP_aes_128_cbc)>(sym("EVP_aes_128_cbc"));
+            EVP_sha256 = reinterpret_cast<decltype(EVP_sha256)>(sym("EVP_sha256"));
+            EVP_CIPHER_CTX_new = reinterpret_cast<decltype(EVP_CIPHER_CTX_new)>(sym("EVP_CIPHER_CTX_new"));
+            EVP_CIPHER_CTX_free = reinterpret_cast<decltype(EVP_CIPHER_CTX_free)>(sym("EVP_CIPHER_CTX_free"));
+            EVP_EncryptInit_ex = reinterpret_cast<decltype(EVP_EncryptInit_ex)>(sym("EVP_EncryptInit_ex"));
+            EVP_EncryptUpdate = reinterpret_cast<decltype(EVP_EncryptUpdate)>(sym("EVP_EncryptUpdate"));
+            EVP_EncryptFinal_ex = reinterpret_cast<decltype(EVP_EncryptFinal_ex)>(sym("EVP_EncryptFinal_ex"));
+            EVP_DecryptInit_ex = reinterpret_cast<decltype(EVP_DecryptInit_ex)>(sym("EVP_DecryptInit_ex"));
+            EVP_DecryptUpdate = reinterpret_cast<decltype(EVP_DecryptUpdate)>(sym("EVP_DecryptUpdate"));
+            EVP_DecryptFinal_ex = reinterpret_cast<decltype(EVP_DecryptFinal_ex)>(sym("EVP_DecryptFinal_ex"));
+            HMAC = reinterpret_cast<decltype(HMAC)>(sym("HMAC"));
+            RAND_bytes = reinterpret_cast<decltype(RAND_bytes)>(sym("RAND_bytes"));
+            ok = EVP_aes_128_cbc && EVP_sha256 && EVP_CIPHER_CTX_new && EVP_CIPHER_CTX_free &&
+                 EVP_EncryptInit_ex && EVP_EncryptUpdate && EVP_EncryptFinal_ex &&
+                 EVP_DecryptInit_ex && EVP_DecryptUpdate && EVP_DecryptFinal_ex &&
+                 HMAC && RAND_bytes;
+        });
+        return ok;
+    }
+};
+
+static OpenSslApi g_ssl;
+
+struct EvpCtxGuard {
+    EVP_CIPHER_CTX* ctx = nullptr;
+    EvpCtxGuard() : ctx(g_ssl.EVP_CIPHER_CTX_new ? g_ssl.EVP_CIPHER_CTX_new() : nullptr) {}
+    EvpCtxGuard(const EvpCtxGuard&) = delete;
+    EvpCtxGuard& operator=(const EvpCtxGuard&) = delete;
+    ~EvpCtxGuard() { if (ctx && g_ssl.EVP_CIPHER_CTX_free) g_ssl.EVP_CIPHER_CTX_free(ctx); }
+};
+
+// URL-safe Base64 (RFC 4648 §5, with '=' padding — exact Fernet format)
+static std::string b64url_encode(const uint8_t* data, size_t len) {
+    static constexpr char kTab[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    out.resize(((len + 2) / 3) * 4);
+    size_t i = 0, o = 0;
+    while (i + 3 <= len) {
+        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
+        out[o++] = kTab[(v >> 18) & 63];
+        out[o++] = kTab[(v >> 12) & 63];
+        out[o++] = kTab[(v >> 6) & 63];
+        out[o++] = kTab[v & 63];
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
+        out[o++] = kTab[(v >> 18) & 63];
+        out[o++] = kTab[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? kTab[(v >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+    return out;
+}
+
+static bool b64url_decode(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+    // Trim leading/trailing whitespace
+    while (len > 0 && (data[0] == ' ' || data[0] == '\n' || data[0] == '\r' || data[0] == '\t')) { data++; len--; }
+    while (len > 0 && (data[len - 1] == ' ' || data[len - 1] == '\n' || data[len - 1] == '\r' || data[len - 1] == '\t')) { len--; }
+    if (len == 0 || (len % 4) != 0) return false;
+    static const auto dec_val = [](uint8_t c) noexcept -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '-' || c == '+') return 62;
+        if (c == '_' || c == '/') return 63;
+        return -1;
+    };
+    size_t pad = 0;
+    if (data[len - 1] == '=') pad++;
+    if (data[len - 2] == '=') pad++;
+    out.resize((len / 4) * 3 - pad);
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 4) {
+        int a = dec_val(data[i]);
+        int b = dec_val(data[i + 1]);
+        if (a < 0 || b < 0) return false;
+        bool p2 = (data[i + 2] == '=');
+        bool p3 = (data[i + 3] == '=');
+        int c = p2 ? 0 : dec_val(data[i + 2]);
+        int d = p3 ? 0 : dec_val(data[i + 3]);
+        if (c < 0 || d < 0) return false;
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        out[o++] = (uint8_t)((v >> 16) & 0xFF);
+        if (!p2 && o < out.size()) out[o++] = (uint8_t)((v >> 8) & 0xFF);
+        if (!p3 && o < out.size()) out[o++] = (uint8_t)(v & 0xFF);
+    }
+    return true;
+}
+
+static bool fernet_encrypt_evp(const Key32& key, const uint8_t* pt, size_t pt_len, std::string& token_out) {
+    if (!g_ssl.ensure_loaded()) return false;
+    uint8_t iv[16];
+    if (g_ssl.RAND_bytes(iv, 16) != 1) return false;
+
+    uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
+    // Raw binary token: 1B version(0x80) + 8B ts + 16B iv + ct (aligned to 16B, +1..16) + 32B HMAC
+    std::vector<uint8_t> raw;
+    raw.resize(1 + 8 + 16 + pt_len + 16 + 32);
+    raw[0] = 0x80u;
+    for (int i = 0; i < 8; ++i) raw[1 + i] = (uint8_t)((ts >> ((7 - i) * 8)) & 0xFFu);
+    std::memcpy(raw.data() + 9, iv, 16);
+
+    EvpCtxGuard guard;
+    if (!guard.ctx) return false;
+    if (g_ssl.EVP_EncryptInit_ex(guard.ctx, g_ssl.EVP_aes_128_cbc(), nullptr, key.enc_key(), iv) != 1) return false;
+    int len1 = 0, len2 = 0;
+    if (pt_len > 0) {
+        if (g_ssl.EVP_EncryptUpdate(guard.ctx, raw.data() + 25, &len1, pt, (int)pt_len) != 1) return false;
+    }
+    if (g_ssl.EVP_EncryptFinal_ex(guard.ctx, raw.data() + 25 + len1, &len2) != 1) return false;
+    size_t ct_len = (size_t)(len1 + len2);
+    size_t body_len = 25 + ct_len;
+
+    unsigned int mac_len = 0;
+    if (!g_ssl.HMAC(g_ssl.EVP_sha256(), key.sign_key(), 16, raw.data(), body_len, raw.data() + body_len, &mac_len) || mac_len != 32) {
+        return false;
+    }
+    token_out = b64url_encode(raw.data(), body_len + 32);
+    return true;
+}
+
+static bool fernet_decrypt_evp(const Key32& key, const uint8_t* token, size_t token_len, std::string& pt_out) {
+    if (!g_ssl.ensure_loaded()) return false;
+    std::vector<uint8_t> raw;
+    if (!b64url_decode(token, token_len, raw)) return false;
+    // Minimum Fernet binary size: 1B ver + 8B ts + 16B iv + 16B min ct + 32B hmac = 73 bytes
+    if (raw.size() < 73 || raw[0] != 0x80u) return false;
+    size_t body_len = raw.size() - 32;
+    size_t ct_len = body_len - 25;
+    if (ct_len == 0 || (ct_len % 16) != 0) return false;
+
+    uint8_t expected_mac[32];
+    unsigned int mac_len = 0;
+    if (!g_ssl.HMAC(g_ssl.EVP_sha256(), key.sign_key(), 16, raw.data(), body_len, expected_mac, &mac_len) || mac_len != 32) {
+        return false;
+    }
+    bool mac_ok = ct_equal32(expected_mac, raw.data() + body_len);
+    secure_zero(expected_mac, sizeof(expected_mac));
+    if (!mac_ok) return false;
+
+    EvpCtxGuard guard;
+    if (!guard.ctx) return false;
+    if (g_ssl.EVP_DecryptInit_ex(guard.ctx, g_ssl.EVP_aes_128_cbc(), nullptr, key.enc_key(), raw.data() + 9) != 1) {
+        return false;
+    }
+    pt_out.resize(ct_len + 16);
+    int len1 = 0, len2 = 0;
+    if (g_ssl.EVP_DecryptUpdate(guard.ctx, reinterpret_cast<uint8_t*>(pt_out.data()), &len1, raw.data() + 25, (int)ct_len) != 1) {
+        pt_out.clear();
+        return false;
+    }
+    if (g_ssl.EVP_DecryptFinal_ex(guard.ctx, reinterpret_cast<uint8_t*>(pt_out.data()) + len1, &len2) != 1) {
+        pt_out.clear();
+        return false;
+    }
+    pt_out.resize((size_t)(len1 + len2));
+    return true;
+}
+
+// =========================================================================
+// 2. Dynamic SQLite3 C API Loader (uses Python's bundled sqlite3.dll)
+// =========================================================================
+
+struct sqlite3;
+struct sqlite3_stmt;
+using sqlite3_destructor_type = void (*)(void*);
+
+static constexpr int kSQLITE_OK = 0;
+static constexpr int kSQLITE_ROW = 100;
+static constexpr int kSQLITE_DONE = 101;
+static constexpr int kSQLITE_OPEN_READWRITE = 0x00000002;
+static constexpr int kSQLITE_OPEN_CREATE = 0x00000004;
+static constexpr int kSQLITE_OPEN_FULLMUTEX = 0x00010000;
+static const sqlite3_destructor_type kSQLITE_TRANSIENT = reinterpret_cast<sqlite3_destructor_type>(-1);
+
+struct SqliteApi {
+    HMODULE dll = nullptr;
+    int (*open_v2)(const char*, sqlite3**, int, const char*) = nullptr;
+    int (*close_v2)(sqlite3*) = nullptr;
+    int (*exec)(sqlite3*, const char*, void*, void*, char**) = nullptr;
+    void (*free_fn)(void*) = nullptr;
+    int (*prepare_v2)(sqlite3*, const char*, int, sqlite3_stmt**, const char**) = nullptr;
+    int (*step)(sqlite3_stmt*) = nullptr;
+    int (*finalize)(sqlite3_stmt*) = nullptr;
+    int (*reset)(sqlite3_stmt*) = nullptr;
+    int (*clear_bindings)(sqlite3_stmt*) = nullptr;
+    int (*bind_text)(sqlite3_stmt*, int, const char*, int, sqlite3_destructor_type) = nullptr;
+    int (*bind_blob)(sqlite3_stmt*, int, const void*, int, sqlite3_destructor_type) = nullptr;
+    int (*bind_int64)(sqlite3_stmt*, int, int64_t) = nullptr;
+    int (*bind_double)(sqlite3_stmt*, int, double) = nullptr;
+    int (*bind_null)(sqlite3_stmt*, int) = nullptr;
+    int64_t (*column_int64)(sqlite3_stmt*, int) = nullptr;
+    double (*column_double)(sqlite3_stmt*, int) = nullptr;
+    const unsigned char* (*column_text)(sqlite3_stmt*, int) = nullptr;
+    const void* (*column_blob)(sqlite3_stmt*, int) = nullptr;
+    int (*column_bytes)(sqlite3_stmt*, int) = nullptr;
+    int (*changes)(sqlite3*) = nullptr;
+    const char* (*errmsg)(sqlite3*) = nullptr;
+
+    std::once_flag once;
+    bool ok = false;
+
+    bool ensure_loaded() {
+        std::call_once(once, [this]() {
+            static const wchar_t* kNames[] = { L"sqlite3.dll" };
+            dll = load_python_or_system_dll(kNames, 1);
+            if (!dll) return;
+            auto sym = [this](const char* name) -> void* {
+                return reinterpret_cast<void*>(GetProcAddress(dll, name));
+            };
+            open_v2 = reinterpret_cast<decltype(open_v2)>(sym("sqlite3_open_v2"));
+            close_v2 = reinterpret_cast<decltype(close_v2)>(sym("sqlite3_close_v2"));
+            exec = reinterpret_cast<decltype(exec)>(sym("sqlite3_exec"));
+            free_fn = reinterpret_cast<decltype(free_fn)>(sym("sqlite3_free"));
+            prepare_v2 = reinterpret_cast<decltype(prepare_v2)>(sym("sqlite3_prepare_v2"));
+            step = reinterpret_cast<decltype(step)>(sym("sqlite3_step"));
+            finalize = reinterpret_cast<decltype(finalize)>(sym("sqlite3_finalize"));
+            reset = reinterpret_cast<decltype(reset)>(sym("sqlite3_reset"));
+            clear_bindings = reinterpret_cast<decltype(clear_bindings)>(sym("sqlite3_clear_bindings"));
+            bind_text = reinterpret_cast<decltype(bind_text)>(sym("sqlite3_bind_text"));
+            bind_blob = reinterpret_cast<decltype(bind_blob)>(sym("sqlite3_bind_blob"));
+            bind_int64 = reinterpret_cast<decltype(bind_int64)>(sym("sqlite3_bind_int64"));
+            bind_double = reinterpret_cast<decltype(bind_double)>(sym("sqlite3_bind_double"));
+            bind_null = reinterpret_cast<decltype(bind_null)>(sym("sqlite3_bind_null"));
+            column_int64 = reinterpret_cast<decltype(column_int64)>(sym("sqlite3_column_int64"));
+            column_double = reinterpret_cast<decltype(column_double)>(sym("sqlite3_column_double"));
+            column_text = reinterpret_cast<decltype(column_text)>(sym("sqlite3_column_text"));
+            column_blob = reinterpret_cast<decltype(column_blob)>(sym("sqlite3_column_blob"));
+            column_bytes = reinterpret_cast<decltype(column_bytes)>(sym("sqlite3_column_bytes"));
+            changes = reinterpret_cast<decltype(changes)>(sym("sqlite3_changes"));
+            errmsg = reinterpret_cast<decltype(errmsg)>(sym("sqlite3_errmsg"));
+            ok = open_v2 && close_v2 && exec && prepare_v2 && step && finalize &&
+                 bind_text && bind_blob && bind_int64 && bind_double && bind_null &&
+                 column_int64 && column_double && column_text && column_blob && column_bytes &&
+                 changes && errmsg;
+        });
+        return ok;
+    }
+};
+
+static SqliteApi g_sql;
+
+struct StmtGuard {
+    sqlite3_stmt* stmt = nullptr;
+    StmtGuard() = default;
+    StmtGuard(const StmtGuard&) = delete;
+    StmtGuard& operator=(const StmtGuard&) = delete;
+    ~StmtGuard() { if (stmt && g_sql.finalize) g_sql.finalize(stmt); }
+};
+
+// =========================================================================
+// 3. Fast UTF-8 Exact & Fuzzy Matcher + JSON Searchable Text Extractor
+// =========================================================================
+
+inline uint32_t next_utf8(std::string_view s, size_t& i) noexcept {
+    uint8_t c0 = static_cast<uint8_t>(s[i++]);
+    if (c0 < 0x80u) return c0;
+    if ((c0 & 0xE0u) == 0xC0u && i < s.size()) {
+        uint8_t c1 = static_cast<uint8_t>(s[i]);
+        if ((c1 & 0xC0u) == 0x80u) { i++; return ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu); }
+    } else if ((c0 & 0xF0u) == 0xE0u && i + 1 < s.size()) {
+        uint8_t c1 = static_cast<uint8_t>(s[i]), c2 = static_cast<uint8_t>(s[i + 1]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            i += 2;
+            return ((uint32_t)(c0 & 0x0Fu) << 12) | ((uint32_t)(c1 & 0x3Fu) << 6) | (uint32_t)(c2 & 0x3Fu);
+        }
+    } else if ((c0 & 0xF8u) == 0xF0u && i + 2 < s.size()) {
+        uint8_t c1 = static_cast<uint8_t>(s[i]), c2 = static_cast<uint8_t>(s[i + 1]), c3 = static_cast<uint8_t>(s[i + 2]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            i += 3;
+            return ((uint32_t)(c0 & 0x07u) << 18) | ((uint32_t)(c1 & 0x3Fu) << 12) |
+                   ((uint32_t)(c2 & 0x3Fu) << 6) | (uint32_t)(c3 & 0x3Fu);
+        }
+    }
+    return 0xFFFDu;
+}
+
+inline uint32_t to_lower_cp(uint32_t cp) noexcept {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32u;
+    if ((cp >= 0xC0u && cp <= 0xD6u) || (cp >= 0xD8u && cp <= 0xDEu)) return cp + 32u;
+    if (cp >= 0x410u && cp <= 0x42Fu) return cp + 32u;
+    return cp;
+}
+
+inline bool is_word_cp(uint32_t cp) noexcept {
+    if (cp == '_') return true;
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp < 0x80u) return false;
+    if (cp == 0xA0u || (cp >= 0x2000u && cp <= 0x206Fu) || (cp >= 0x3000u && cp <= 0x303Fu)) return false;
+    return true;
+}
+
+inline bool is_space_cp(uint32_t cp) noexcept {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' || cp == 0xA0u;
+}
+
+static std::u32string decode_lower(std::string_view s) {
+    std::u32string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) out.push_back(static_cast<char32_t>(to_lower_cp(next_utf8(s, i))));
+    return out;
+}
+
+static std::u32string trim_u32(const std::u32string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && is_space_cp(static_cast<uint32_t>(s[b]))) b++;
+    while (e > b && is_space_cp(static_cast<uint32_t>(s[e - 1]))) e--;
+    return s.substr(b, e - b);
+}
+
+static std::vector<std::u32string_view> extract_words(std::u32string_view s) {
+    std::vector<std::u32string_view> words;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        while (i < n && !is_word_cp(static_cast<uint32_t>(s[i]))) i++;
+        size_t start = i;
+        while (i < n && is_word_cp(static_cast<uint32_t>(s[i]))) i++;
+        if (i > start) words.emplace_back(s.substr(start, i - start));
+    }
+    return words;
+}
+
+static bool levenshtein_within(std::u32string_view a, std::u32string_view b, int max_dist,
+                               std::vector<int>& prev, std::vector<int>& curr) noexcept {
+    const int la = (int)a.size(), lb = (int)b.size();
+    if (std::abs(la - lb) > max_dist) return false;
+    if (a == b) return true;
+    prev.resize((size_t)(lb + 1));
+    curr.resize((size_t)(lb + 1));
+    for (int j = 0; j <= lb; ++j) prev[(size_t)j] = j;
+    for (int i = 1; i <= la; ++i) {
+        curr[0] = i;
+        int row_min = i;
+        char32_t ca = a[(size_t)(i - 1)];
+        for (int j = 1; j <= lb; ++j) {
+            int cost = (ca == b[(size_t)(j - 1)]) ? 0 : 1;
+            int v = std::min({prev[(size_t)j] + 1, curr[(size_t)(j - 1)] + 1, prev[(size_t)(j - 1)] + cost});
+            curr[(size_t)j] = v;
+            if (v < row_min) row_min = v;
+        }
+        if (row_min > max_dist) return false;
+        std::swap(prev, curr);
+    }
+    return prev[(size_t)lb] <= max_dist;
+}
+
+static size_t ro_matches(std::u32string_view a, std::u32string_view b, int depth = 0) noexcept {
+    if (a.empty() || b.empty() || depth > 24) return 0;
+    size_t best_len = 0, best_i = 0, best_j = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a.size() - i <= best_len) break;
+        for (size_t j = 0; j < b.size(); ++j) {
+            if (b.size() - j <= best_len) break;
+            if (a[i] != b[j]) continue;
+            size_t k = 1;
+            while (i + k < a.size() && j + k < b.size() && a[i + k] == b[j + k]) k++;
+            if (k > best_len) { best_len = k; best_i = i; best_j = j; }
+        }
+    }
+    if (best_len == 0) return 0;
+    size_t total = best_len;
+    if (best_i > 0 && best_j > 0) total += ro_matches(a.substr(0, best_i), b.substr(0, best_j), depth + 1);
+    if (best_i + best_len < a.size() && best_j + best_len < b.size()) {
+        total += ro_matches(a.substr(best_i + best_len), b.substr(best_j + best_len), depth + 1);
+    }
+    return total;
+}
+
+struct CompiledQuery {
+    std::u32string q;
+    std::vector<std::u32string_view> tokens;
+    bool fuzzy = false;
+
+    CompiledQuery(std::string_view raw_q, bool is_fuzzy) : fuzzy(is_fuzzy) {
+        q = trim_u32(decode_lower(raw_q));
+        if (fuzzy && !q.empty()) {
+            tokens = extract_words(q);
+            if (tokens.empty()) {
+                size_t i = 0, n = q.size();
+                while (i < n) {
+                    while (i < n && is_space_cp((uint32_t)q[i])) i++;
+                    size_t s = i;
+                    while (i < n && !is_space_cp((uint32_t)q[i])) i++;
+                    if (i > s) tokens.emplace_back(q.data() + s, i - s);
+                }
+            }
+        }
+    }
+
+    bool match(std::string_view raw_text, std::vector<int>& prev, std::vector<int>& curr) const {
+        if (q.empty() || raw_text.empty()) return false;
+        std::u32string text = decode_lower(raw_text);
+        if (text.empty()) return false;
+        if (text.find(q) != std::u32string::npos) return true;
+        if (!fuzzy || tokens.empty()) return false;
+        auto words = extract_words(text);
+        if (words.empty()) return false;
+        for (std::u32string_view tok : tokens) {
+            if (text.find(tok) != std::u32string::npos) continue;
+            size_t n = tok.size();
+            if (n <= 2) return false;
+            int max_dist = (n <= 5) ? 1 : 2;
+            bool ok = false;
+            for (std::u32string_view w : words) {
+                if (w.find(tok) != std::u32string_view::npos || levenshtein_within(tok, w, max_dist, prev, curr)) {
+                    ok = true;
+                    break;
+                }
+                if (n >= 4 && w.size() >= 4 && n <= 64 && w.size() <= 64) {
+                    size_t tot = n + w.size();
+                    if (2.0 * (double)std::min(n, w.size()) >= 0.72 * (double)tot &&
+                        2.0 * (double)ro_matches(tok, w) >= 0.72 * (double)tot) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
+};
+
+// Lightweight JSON string unescape & field extraction for searchable fields (content, caption, file_name, question, text)
+static bool parse_json_string_at(std::string_view js, size_t& i, std::string& out) {
+    if (i >= js.size() || js[i] != '"') return false;
+    i++;
+    out.clear();
+    while (i < js.size()) {
+        char c = js[i++];
+        if (c == '"') return true;
+        if (c == '\\' && i < js.size()) {
+            char e = js[i++];
+            switch (e) {
+                case '"': case '\\': case '/': out.push_back(e); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (i + 4 <= js.size()) {
+                        uint32_t cp = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = js[i + k];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (uint32_t)(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (uint32_t)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (uint32_t)(h - 'A' + 10);
+                        }
+                        i += 4;
+                        if (cp < 0x80) out.push_back((char)cp);
+                        else if (cp < 0x800) {
+                            out.push_back((char)(0xC0 | (cp >> 6)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back((char)(0xE0 | (cp >> 12)));
+                            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        }
+                    }
+                    break;
+                }
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+static std::string basename_utf8(std::string_view p) {
+    size_t pos = p.find_last_of("/\\");
+    return std::string(pos == std::string_view::npos ? p : p.substr(pos + 1));
+}
+
+// Extract searchable text matching Python's `_searchable_text(msg)` directly from decrypted JSON
+static std::string extract_searchable_from_json(std::string_view js, std::string& out_type) {
+    out_type.clear();
+    std::string content, caption, file_name, question;
+    std::vector<std::string> opt_texts;
+    std::string key, val;
+    size_t i = 0;
+    int depth = 0;
+    bool in_poll = false;
+    int poll_depth = -1;
+
+    while (i < js.size()) {
+        char c = js[i];
+        if (c == '{') { depth++; i++; continue; }
+        if (c == '}') {
+            if (in_poll && depth == poll_depth) { in_poll = false; poll_depth = -1; }
+            depth--; i++; continue;
+        }
+        if (c == '"') {
+            if (!parse_json_string_at(js, i, key)) break;
+            while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' || js[i] == '\r')) i++;
+            if (i < js.size() && js[i] == ':') {
+                i++;
+                while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' || js[i] == '\r')) i++;
+                if (depth == 1 && key == "poll" && i < js.size() && js[i] == '{') {
+                    in_poll = true;
+                    poll_depth = depth + 1;
+                    continue;
+                }
+                if (i < js.size() && js[i] == '"') {
+                    if (!parse_json_string_at(js, i, val)) break;
+                    if (depth == 1) {
+                        if (key == "type") out_type = val;
+                        else if (key == "content") content = val;
+                        else if (key == "caption") caption = val;
+                        else if (key == "file_name") file_name = val;
+                    } else if (in_poll) {
+                        if (key == "question") question = val;
+                        else if (key == "text") opt_texts.push_back(val);
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+
+    if (out_type.empty()) out_type = "text";
+    std::string out;
+    auto add = [&](std::string_view s) {
+        if (s.empty()) return;
+        if (!out.empty()) out.push_back(' ');
+        out.append(s);
+    };
+    if (out_type == "text") {
+        add(content);
+    } else if (out_type == "image") {
+        add(caption);
+        if (!content.empty()) add(basename_utf8(content));
+    } else if (out_type == "file" || out_type == "folder") {
+        if (!file_name.empty()) add(file_name);
+        else if (!content.empty()) add(basename_utf8(content));
+    } else if (out_type == "poll") {
+        add(question);
+        for (const auto& t : opt_texts) add(t);
+    } else {
+        add(content);
+    }
+    return out;
+}
+
+// =========================================================================
+// 3b. Native C++17 RFC 8259 JSON <-> PyObject Parser & Serializer
+// =========================================================================
+
+static void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back((char)cp);
+    } else if (cp < 0x800u) {
+        out.push_back((char)(0xC0u | (cp >> 6)));
+        out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back((char)(0xE0u | (cp >> 12)));
+        out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back((char)(0xF0u | (cp >> 18)));
+        out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.append("\xEF\xBF\xBD", 3);
+    }
+}
+
+struct JsonToPyParser {
+    const char* s;
+    size_t n;
+    size_t i = 0;
+
+    JsonToPyParser(const char* data, size_t len) : s(data), n(len) {
+        // Strip optional UTF-8 BOM
+        if (n >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) {
+            i = 3;
+        }
+    }
+
+    inline void skip_ws() noexcept {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    }
+
+    static inline int hex4(const char* p) noexcept {
+        int v = 0;
+        for (int k = 0; k < 4; ++k) {
+            char c = p[k];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (c - 'A' + 10);
+            else return -1;
+        }
+        return v;
+    }
+
+    PyObject* parse_string() {
+        if (i >= n || s[i] != '"') return nullptr;
+        ++i;
+        size_t start = i;
+        while (i < n && s[i] != '"' && s[i] != '\\') ++i;
+        if (i < n && s[i] == '"') {
+            PyObject* u = PyUnicode_DecodeUTF8(s + start, (Py_ssize_t)(i - start), "replace");
+            ++i;
+            return u;
+        }
+        std::string buf(s + start, i - start);
+        while (i < n) {
+            char c = s[i++];
+            if (c == '"') {
+                return PyUnicode_DecodeUTF8(buf.data(), (Py_ssize_t)buf.size(), "replace");
+            }
+            if (c == '\\') {
+                if (i >= n) return nullptr;
+                char e = s[i++];
+                switch (e) {
+                    case '"': case '\\': case '/': buf.push_back(e); break;
+                    case 'b': buf.push_back('\b'); break;
+                    case 'f': buf.push_back('\f'); break;
+                    case 'n': buf.push_back('\n'); break;
+                    case 'r': buf.push_back('\r'); break;
+                    case 't': buf.push_back('\t'); break;
+                    case 'u': {
+                        if (i + 4 > n) return nullptr;
+                        int hi = hex4(s + i);
+                        if (hi < 0) return nullptr;
+                        i += 4;
+                        uint32_t cp = (uint32_t)hi;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 6 <= n && s[i] == '\\' && s[i + 1] == 'u') {
+                            int lo = hex4(s + i + 2);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                i += 6;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)lo - 0xDC00u));
+                            }
+                        }
+                        append_utf8_cp(buf, cp);
+                        break;
+                    }
+                    default: buf.push_back(e); break;
+                }
+            } else {
+                buf.push_back(c);
+            }
+        }
+        return nullptr;
+    }
+
+    PyObject* parse_number() {
+        size_t start = i;
+        bool is_float = false;
+        if (i < n && s[i] == '-') ++i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i < n && s[i] == '.') {
+            is_float = true;
+            ++i;
+            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        }
+        if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+            is_float = true;
+            ++i;
+            if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
+            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        }
+        if (i == start) return nullptr;
+        std::string tmp(s + start, i - start);
+        if (!is_float) {
+            char* endp = nullptr;
+            errno = 0;
+            long long v = std::strtoll(tmp.c_str(), &endp, 10);
+            if (errno == 0 && endp == tmp.c_str() + tmp.size()) {
+                return PyLong_FromLongLong(v);
+            }
+            return PyLong_FromString(tmp.c_str(), nullptr, 10);
+        }
+        char* endp = nullptr;
+        double d = std::strtod(tmp.c_str(), &endp);
+        if (endp != tmp.c_str() + tmp.size()) return nullptr;
+        return PyFloat_FromDouble(d);
+    }
+
+    PyObject* parse_value(int depth = 0) {
+        if (depth > 64) return nullptr;
+        skip_ws();
+        if (i >= n) return nullptr;
+        char c = s[i];
+        if (c == '"') return parse_string();
+        if (c == '{') {
+            ++i;
+            PyObject* d = PyDict_New();
+            if (!d) return nullptr;
+            skip_ws();
+            if (i < n && s[i] == '}') { ++i; return d; }
+            while (i < n) {
+                skip_ws();
+                PyObject* k = parse_string();
+                if (!k) { Py_DECREF(d); return nullptr; }
+                skip_ws();
+                if (i >= n || s[i] != ':') { Py_DECREF(k); Py_DECREF(d); return nullptr; }
+                ++i;
+                PyObject* v = parse_value(depth + 1);
+                if (!v) { Py_DECREF(k); Py_DECREF(d); return nullptr; }
+                int rc = PyDict_SetItem(d, k, v);
+                Py_DECREF(k);
+                Py_DECREF(v);
+                if (rc < 0) { Py_DECREF(d); return nullptr; }
+                skip_ws();
+                if (i < n && s[i] == ',') { ++i; continue; }
+                if (i < n && s[i] == '}') { ++i; return d; }
+                Py_DECREF(d);
+                return nullptr;
+            }
+            Py_DECREF(d);
+            return nullptr;
+        }
+        if (c == '[') {
+            ++i;
+            PyObject* lst = PyList_New(0);
+            if (!lst) return nullptr;
+            skip_ws();
+            if (i < n && s[i] == ']') { ++i; return lst; }
+            while (i < n) {
+                PyObject* v = parse_value(depth + 1);
+                if (!v) { Py_DECREF(lst); return nullptr; }
+                int rc = PyList_Append(lst, v);
+                Py_DECREF(v);
+                if (rc < 0) { Py_DECREF(lst); return nullptr; }
+                skip_ws();
+                if (i < n && s[i] == ',') { ++i; continue; }
+                if (i < n && s[i] == ']') { ++i; return lst; }
+                Py_DECREF(lst);
+                return nullptr;
+            }
+            Py_DECREF(lst);
+            return nullptr;
+        }
+        if (c == 't' && i + 4 <= n && std::memcmp(s + i, "true", 4) == 0) {
+            i += 4; Py_INCREF(Py_True); return Py_True;
+        }
+        if (c == 'f' && i + 5 <= n && std::memcmp(s + i, "false", 5) == 0) {
+            i += 5; Py_INCREF(Py_False); return Py_False;
+        }
+        if (c == 'n' && i + 4 <= n && std::memcmp(s + i, "null", 4) == 0) {
+            i += 4; Py_INCREF(Py_None); return Py_None;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
+        return nullptr;
+    }
+};
+
+// Parse JSON bytes into a Python dict (returns nullptr on invalid/non-dict without leaving PyErr set)
+static PyObject* json_parse_dict(std::string_view js) {
+    JsonToPyParser p(js.data(), js.size());
+    PyObject* obj = p.parse_value(0);
+    if (!obj) { PyErr_Clear(); return nullptr; }
+    if (!PyDict_Check(obj)) { Py_DECREF(obj); return nullptr; }
+    return obj;
+}
+
+static void json_escape_str(std::string_view sv, std::string& out) {
+    out.push_back('"');
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default:
+                if (c < 0x20u) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out.append(buf, 6);
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+static bool py_to_json(PyObject* obj, std::string& out, int depth = 0) {
+    if (depth > 64) { PyErr_SetString(PyExc_ValueError, "JSON nesting too deep"); return false; }
+    if (obj == Py_None) { out.append("null", 4); return true; }
+    if (PyBool_Check(obj)) {
+        if (obj == Py_True) out.append("true", 4);
+        else out.append("false", 5);
+        return true;
+    }
+    if (PyLong_Check(obj)) {
+        int ov = 0;
+        long long v = PyLong_AsLongLongAndOverflow(obj, &ov);
+        if (ov == 0 && !(v == -1 && PyErr_Occurred())) {
+            char buf[32];
+            int n = std::snprintf(buf, sizeof(buf), "%lld", v);
+            out.append(buf, (size_t)n);
+            return true;
+        }
+        PyErr_Clear();
+        PyObject* s = PyObject_Str(obj);
+        if (!s) return false;
+        Py_ssize_t len = 0;
+        const char* p = PyUnicode_AsUTF8AndSize(s, &len);
+        if (!p) { Py_DECREF(s); return false; }
+        out.append(p, (size_t)len);
+        Py_DECREF(s);
+        return true;
+    }
+    if (PyFloat_Check(obj)) {
+        double d = PyFloat_AS_DOUBLE(obj);
+        if (!std::isfinite(d)) { out.append("null", 4); return true; }
+        char* s = PyOS_double_to_string(d, 'r', 0, Py_DTSF_ADD_DOT_0, nullptr);
+        if (!s) return false;
+        out.append(s);
+        PyMem_Free(s);
+        return true;
+    }
+    if (PyUnicode_Check(obj)) {
+        Py_ssize_t len = 0;
+        const char* p = PyUnicode_AsUTF8AndSize(obj, &len);
+        if (!p) return false;
+        json_escape_str(std::string_view(p, (size_t)len), out);
+        return true;
+    }
+    if (PyDict_Check(obj)) {
+        out.push_back('{');
+        PyObject *k = nullptr, *v = nullptr;
+        Py_ssize_t pos = 0;
+        bool first = true;
+        while (PyDict_Next(obj, &pos, &k, &v)) {
+            if (!first) out.push_back(',');
+            first = false;
+            if (PyUnicode_Check(k)) {
+                Py_ssize_t kl = 0;
+                const char* kp = PyUnicode_AsUTF8AndSize(k, &kl);
+                if (!kp) return false;
+                json_escape_str(std::string_view(kp, (size_t)kl), out);
+            } else {
+                PyObject* ks = PyObject_Str(k);
+                if (!ks) return false;
+                Py_ssize_t kl = 0;
+                const char* kp = PyUnicode_AsUTF8AndSize(ks, &kl);
+                if (!kp) { Py_DECREF(ks); return false; }
+                json_escape_str(std::string_view(kp, (size_t)kl), out);
+                Py_DECREF(ks);
+            }
+            out.push_back(':');
+            if (!py_to_json(v, out, depth + 1)) return false;
+        }
+        out.push_back('}');
+        return true;
+    }
+    if (PyList_Check(obj) || PyTuple_Check(obj)) {
+        out.push_back('[');
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(obj);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (i > 0) out.push_back(',');
+            if (!py_to_json(PySequence_Fast_GET_ITEM(obj, i), out, depth + 1)) return false;
+        }
+        out.push_back(']');
+        return true;
+    }
+    PyErr_SetString(PyExc_TypeError, "Object is not JSON serializable");
+    return false;
+}
+
+static bool extract_msg_dict_meta(PyObject* msg_dict, std::string& msg_id, double& epoch,
+                                  bool& has_epoch, std::string& msg_type, std::string& json_out) {
+    msg_id.clear();
+    epoch = 0.0;
+    has_epoch = false;
+    msg_type = "text";
+    json_out.clear();
+    if (!PyDict_Check(msg_dict)) {
+        PyErr_SetString(PyExc_TypeError, "message must be a dict");
+        return false;
+    }
+    if (PyObject* mid = PyDict_GetItemString(msg_dict, "msg_id")) {
+        if (mid != Py_None && PyObject_IsTrue(mid) == 1) {
+            if (PyUnicode_Check(mid)) {
+                Py_ssize_t l = 0;
+                const char* p = PyUnicode_AsUTF8AndSize(mid, &l);
+                if (p) msg_id.assign(p, (size_t)l);
+            } else {
+                PyObject* s = PyObject_Str(mid);
+                if (s) {
+                    Py_ssize_t l = 0;
+                    const char* p = PyUnicode_AsUTF8AndSize(s, &l);
+                    if (p) msg_id.assign(p, (size_t)l);
+                    Py_DECREF(s);
+                }
+            }
+        }
+    }
+    if (PyObject* ep = PyDict_GetItemString(msg_dict, "epoch")) {
+        if ((PyFloat_Check(ep) || PyLong_Check(ep)) && !PyBool_Check(ep)) {
+            double v = PyFloat_AsDouble(ep);
+            if (!PyErr_Occurred() && v > 0.0) {
+                epoch = v;
+                has_epoch = true;
+            } else {
+                PyErr_Clear();
+            }
+        }
+    }
+    if (PyObject* mt = PyDict_GetItemString(msg_dict, "type")) {
+        if (mt != Py_None && PyObject_IsTrue(mt) == 1) {
+            if (PyUnicode_Check(mt)) {
+                Py_ssize_t l = 0;
+                const char* p = PyUnicode_AsUTF8AndSize(mt, &l);
+                if (p && l > 0) msg_type.assign(p, (size_t)l);
+            } else {
+                PyObject* s = PyObject_Str(mt);
+                if (s) {
+                    Py_ssize_t l = 0;
+                    const char* p = PyUnicode_AsUTF8AndSize(s, &l);
+                    if (p && l > 0) msg_type.assign(p, (size_t)l);
+                    Py_DECREF(s);
+                }
+            }
+        }
+    }
+    json_out.reserve(256);
+    return py_to_json(msg_dict, json_out, 0);
+}
+
+// =========================================================================
+// 4. Encrypted SQLite + Native RAM Cache Engine (15 initial, 20m TTL, 200MB LRU)
+// =========================================================================
+
+struct CachedRow {
+    int64_t seq = 0;
+    std::string msg_id;
+    std::string msg_type;
+    double epoch = 0.0;
+    std::string json;
+
+    size_t mem_bytes() const noexcept {
+        return sizeof(*this) + msg_id.capacity() + msg_type.capacity() + json.capacity() + 32;
+    }
+};
+
+struct PeerCache {
+    std::deque<CachedRow> rows;      // ordered ascending by seq
+    int64_t total_count = 0;         // exact total rows in SQLite + staged for this peer
+    int64_t next_seq = 0;            // next monotonically increasing seq
+    int64_t last_access_ms = 0;
+    size_t est_bytes = 0;
+    int dirty_ops = 0;               // >0 protects peer from eviction until flushed
+};
+
+static const char* kSchemaSql =
+    "PRAGMA journal_mode=WAL;"
+    "PRAGMA synchronous=NORMAL;"
+    "PRAGMA temp_store=MEMORY;"
+    "PRAGMA busy_timeout=15000;"
+    "CREATE TABLE IF NOT EXISTS messages ("
+    "  id        INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  target_id TEXT NOT NULL,"
+    "  stem      TEXT NOT NULL,"
+    "  seq       INTEGER NOT NULL,"
+    "  msg_id    TEXT,"
+    "  epoch     REAL,"
+    "  msg_type  TEXT DEFAULT '',"
+    "  payload   BLOB NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_messages_target_seq ON messages(target_id, seq);"
+    "CREATE INDEX IF NOT EXISTS idx_messages_target_msgid ON messages(target_id, msg_id);"
+    "CREATE INDEX IF NOT EXISTS idx_messages_stem ON messages(stem);"
+    "CREATE INDEX IF NOT EXISTS idx_messages_epoch ON messages(epoch) WHERE epoch IS NOT NULL AND epoch > 0;";
+
+struct HistoryEngine {
+    std::string db_path;
+    Key32 key;
+    sqlite3* db = nullptr;
+    std::mutex mtx;
+
+    int initial_limit = 15;
+    int64_t ttl_ms = 20ll * 60ll * 1000ll;                 // 20 minutes
+    size_t max_ram_bytes = 200ull * 1024ull * 1024ull;     // 200 MB
+
+    std::string active_peer;
+    std::unordered_map<std::string, PeerCache> cache;
+    size_t total_ram_bytes = 0;
+
+    bool open(const std::string& path, const uint8_t* raw_key32) {
+        if (!g_sql.ensure_loaded() || !g_ssl.ensure_loaded()) return false;
+        db_path = path;
+        std::memcpy(key.b.data(), raw_key32, 32);
+        int flags = kSQLITE_OPEN_READWRITE | kSQLITE_OPEN_CREATE | kSQLITE_OPEN_FULLMUTEX;
+        if (g_sql.open_v2(db_path.c_str(), &db, flags, nullptr) != kSQLITE_OK || !db) {
+            if (db) { g_sql.close_v2(db); db = nullptr; }
+            return false;
+        }
+        char* err = nullptr;
+        if (g_sql.exec(db, kSchemaSql, nullptr, nullptr, &err) != kSQLITE_OK) {
+            if (err && g_sql.free_fn) g_sql.free_fn(err);
+            close();
+            return false;
+        }
+        // Upgrade older history.db tables cleanly by adding msg_type column if missing
+        g_sql.exec(db, "ALTER TABLE messages ADD COLUMN msg_type TEXT DEFAULT '';", nullptr, nullptr, nullptr);
+        g_sql.exec(db, "CREATE INDEX IF NOT EXISTS idx_messages_target_type_seq ON messages(target_id, msg_type, seq);", nullptr, nullptr, nullptr);
+        return true;
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lk(mtx);
+        cache.clear();
+        total_ram_bytes = 0;
+        if (db) {
+            g_sql.close_v2(db);
+            db = nullptr;
+        }
+    }
+
+    ~HistoryEngine() { close(); }
+
+    int64_t query_total_count_locked(const std::string& target_id) {
+        StmtGuard st;
+        if (g_sql.prepare_v2(db, "SELECT COUNT(*) FROM messages WHERE target_id = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+            return 0;
+        }
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        return (g_sql.step(st.stmt) == kSQLITE_ROW) ? g_sql.column_int64(st.stmt, 0) : 0;
+    }
+
+    int evict_locked(int64_t override_ttl_ms = -1, size_t override_max_bytes = 0) {
+        const int64_t use_ttl = (override_ttl_ms >= 0) ? override_ttl_ms : ttl_ms;
+        const size_t use_max = (override_max_bytes > 0) ? override_max_bytes : max_ram_bytes;
+        const int64_t now = steady_now_ms();
+        int evicted = 0;
+
+        // 1. TTL eviction: drop inactive, clean peers idle >= 20 minutes
+        for (auto it = cache.begin(); it != cache.end(); ) {
+            if (it->first != active_peer && it->second.dirty_ops <= 0 &&
+                (now - it->second.last_access_ms) >= use_ttl) {
+                total_ram_bytes -= std::min(total_ram_bytes, it->second.est_bytes);
+                it = cache.erase(it);
+                evicted++;
+            } else {
+                ++it;
+            }
+        }
+
+        // 2. LRU RAM cap eviction: if total > 200 MB, evict oldest inactive, clean peers down to 85%
+        if (total_ram_bytes > use_max) {
+            size_t target_bytes = (use_max * 85) / 100;
+            std::vector<std::pair<int64_t, std::string>> victims;
+            victims.reserve(cache.size());
+            for (const auto& kv : cache) {
+                if (kv.first != active_peer && kv.second.dirty_ops <= 0) {
+                    victims.emplace_back(kv.second.last_access_ms, kv.first);
+                }
+            }
+            std::sort(victims.begin(), victims.end());
+            for (const auto& v : victims) {
+                if (total_ram_bytes <= target_bytes) break;
+                auto it = cache.find(v.second);
+                if (it != cache.end() && it->second.dirty_ops <= 0) {
+                    total_ram_bytes -= std::min(total_ram_bytes, it->second.est_bytes);
+                    cache.erase(it);
+                    evicted++;
+                }
+            }
+        }
+        return evicted;
+    }
+
+    int64_t query_max_seq_locked(const std::string& target_id) {
+        StmtGuard st;
+        if (g_sql.prepare_v2(db, "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE target_id = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+            return -1;
+        }
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        return (g_sql.step(st.stmt) == kSQLITE_ROW) ? g_sql.column_int64(st.stmt, 0) : -1;
+    }
+
+    PeerCache& ensure_loaded_locked(const std::string& target_id, int limit = 0) {
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            it->second.last_access_ms = steady_now_ms();
+            return it->second;
+        }
+        int want = (limit > 0) ? limit : initial_limit;
+        PeerCache pc;
+        pc.total_count = query_total_count_locked(target_id);
+        pc.next_seq = query_max_seq_locked(target_id) + 1;
+        pc.last_access_ms = steady_now_ms();
+        StmtGuard st;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                "WHERE target_id = ? ORDER BY seq DESC LIMIT ?",
+                -1, &st.stmt, nullptr) == kSQLITE_OK) {
+            g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(st.stmt, 2, want);
+            while (g_sql.step(st.stmt) == kSQLITE_ROW) {
+                CachedRow row;
+                if (decode_row(st.stmt, row)) {
+                    pc.est_bytes += row.mem_bytes();
+                    pc.rows.push_front(std::move(row));
+                }
+            }
+        }
+        if (!pc.rows.empty() && pc.rows.back().seq + 1 > pc.next_seq) {
+            pc.next_seq = pc.rows.back().seq + 1;
+        }
+        total_ram_bytes += pc.est_bytes;
+        auto res = cache.emplace(target_id, std::move(pc));
+        evict_locked();
+        return res.first->second;
+    }
+
+    bool decode_row(sqlite3_stmt* stmt, CachedRow& out) const {
+        out.seq = g_sql.column_int64(stmt, 0);
+        const auto* mid = g_sql.column_text(stmt, 1);
+        out.msg_id = mid ? reinterpret_cast<const char*>(mid) : "";
+        const auto* mtype = g_sql.column_text(stmt, 2);
+        out.msg_type = mtype ? reinterpret_cast<const char*>(mtype) : "";
+        out.epoch = g_sql.column_double(stmt, 3);
+        const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(stmt, 4));
+        int blen = g_sql.column_bytes(stmt, 4);
+        if (!blob || blen <= 0) return false;
+        return fernet_decrypt_evp(key, blob, (size_t)blen, out.json);
+    }
+
+    void get_recent(const std::string& target_id, int limit, int64_t& total_out,
+                    std::vector<std::pair<int64_t, std::string>>& rows_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        rows_out.clear();
+        if (!db) { total_out = 0; return; }
+        PeerCache& pc = ensure_loaded_locked(target_id, limit);
+        if (pc.dirty_ops <= 0) {
+            pc.total_count = std::max<int64_t>((int64_t)pc.rows.size(), query_total_count_locked(target_id));
+        }
+        total_out = pc.total_count;
+        rows_out.reserve(pc.rows.size());
+        for (const auto& r : pc.rows) {
+            rows_out.emplace_back(r.seq, r.json);
+        }
+    }
+
+    void get_cached_only(const std::string& target_id, std::vector<std::string>& rows_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        rows_out.clear();
+        auto it = cache.find(target_id);
+        if (it == cache.end()) return;
+        it->second.last_access_ms = steady_now_ms();
+        rows_out.reserve(it->second.rows.size());
+        for (const auto& r : it->second.rows) rows_out.push_back(r.json);
+    }
+
+    int64_t get_cached_count(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = cache.find(target_id);
+        return (it == cache.end()) ? 0 : (int64_t)it->second.rows.size();
+    }
+
+    int64_t get_total_count(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = cache.find(target_id);
+        if (it != cache.end()) return std::max<int64_t>((int64_t)it->second.rows.size(), it->second.total_count);
+        if (!db) return 0;
+        return query_total_count_locked(target_id);
+    }
+
+    bool find_cached_message(const std::string& msg_id, std::string& tid_out, std::string& json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (msg_id.empty()) return false;
+        for (const auto& kv : cache) {
+            for (const auto& r : kv.second.rows) {
+                if (r.msg_id == msg_id) {
+                    tid_out = kv.first;
+                    json_out = r.json;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool find_message(const std::string& target_id, const std::string& msg_id, bool newest_first, std::string& json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db || msg_id.empty()) return false;
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            const auto& rows = it->second.rows;
+            if (newest_first) {
+                for (auto rit = rows.rbegin(); rit != rows.rend(); ++rit) {
+                    if (rit->msg_id == msg_id) { json_out = rit->json; return true; }
+                }
+            } else {
+                for (const auto& r : rows) {
+                    if (r.msg_id == msg_id) { json_out = r.json; return true; }
+                }
+            }
+        }
+        // Fallback: single indexed SQLite lookup without loading thousands of messages into RAM
+        StmtGuard st;
+        const char* sql = newest_first
+            ? "SELECT payload FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1"
+            : "SELECT payload FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq ASC LIMIT 1";
+        if (g_sql.prepare_v2(db, sql, -1, &st.stmt, nullptr) != kSQLITE_OK) return false;
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        g_sql.bind_text(st.stmt, 2, msg_id.c_str(), (int)msg_id.size(), kSQLITE_TRANSIENT);
+        if (g_sql.step(st.stmt) == kSQLITE_ROW) {
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(st.stmt, 0));
+            int blen = g_sql.column_bytes(st.stmt, 0);
+            if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, json_out)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int64_t stage_append(const std::string& target_id, const std::string& msg_id, double epoch,
+                         const std::string& msg_type, const std::string& json,
+                         bool& has_prev_out, std::string& prev_json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        has_prev_out = false;
+        prev_json_out.clear();
+        if (!db) return -1;
+        PeerCache& pc = ensure_loaded_locked(target_id);
+        if (!pc.rows.empty()) {
+            has_prev_out = true;
+            prev_json_out = pc.rows.back().json;
+        }
+        int64_t seq = pc.next_seq++;
+        CachedRow row{seq, msg_id, msg_type, epoch, json};
+        size_t b = row.mem_bytes();
+        pc.rows.push_back(std::move(row));
+        pc.est_bytes += b;
+        total_ram_bytes += b;
+        pc.total_count++;
+        pc.dirty_ops++;
+        pc.last_access_ms = steady_now_ms();
+        return seq;
+    }
+
+    int64_t stage_update(const std::string& target_id, const std::string& msg_id,
+                         const std::string& old_json, const std::string& new_msg_id,
+                         double new_epoch, const std::string& new_msg_type, const std::string& new_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db) return -1;
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            PeerCache& pc = it->second;
+            for (auto rit = pc.rows.rbegin(); rit != pc.rows.rend(); ++rit) {
+                bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!old_json.empty() && rit->json == old_json);
+                if (matched) {
+                    size_t old_b = rit->mem_bytes();
+                    rit->msg_id = new_msg_id;
+                    rit->msg_type = new_msg_type;
+                    rit->epoch = new_epoch;
+                    rit->json = new_json;
+                    size_t new_b = rit->mem_bytes();
+                    total_ram_bytes = total_ram_bytes - std::min(total_ram_bytes, old_b) + new_b;
+                    pc.est_bytes = pc.est_bytes - std::min(pc.est_bytes, old_b) + new_b;
+                    pc.dirty_ops++;
+                    pc.last_access_ms = steady_now_ms();
+                    return rit->seq;
+                }
+            }
+        }
+        // Not in RAM cache: look up seq directly in SQLite by msg_id so old message updates work incrementally
+        if (!msg_id.empty()) {
+            StmtGuard st;
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1",
+                    -1, &st.stmt, nullptr) == kSQLITE_OK) {
+                g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_text(st.stmt, 2, msg_id.c_str(), (int)msg_id.size(), kSQLITE_TRANSIENT);
+                if (g_sql.step(st.stmt) == kSQLITE_ROW) {
+                    return g_sql.column_int64(st.stmt, 0);
+                }
+            }
+        }
+        return -1;
+    }
+
+    int64_t stage_remove(const std::string& target_id, const std::string& msg_id, const std::string& match_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db) return -1;
+        PeerCache& pc = ensure_loaded_locked(target_id);
+        for (auto rit = pc.rows.rbegin(); rit != pc.rows.rend(); ++rit) {
+            bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!match_json.empty() && rit->json == match_json);
+            if (matched) {
+                int64_t seq = rit->seq;
+                size_t old_b = rit->mem_bytes();
+                pc.rows.erase(std::next(rit).base());
+                total_ram_bytes -= std::min(total_ram_bytes, old_b);
+                pc.est_bytes -= std::min(pc.est_bytes, old_b);
+                if (pc.total_count > 0) pc.total_count--;
+                pc.dirty_ops++;
+                pc.last_access_ms = steady_now_ms();
+                return seq;
+            }
+        }
+        // Fallback: if message exists on disk outside RAM window, find its seq via msg_id index
+        if (!msg_id.empty()) {
+            StmtGuard st;
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1",
+                    -1, &st.stmt, nullptr) == kSQLITE_OK) {
+                g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_text(st.stmt, 2, msg_id.c_str(), (int)msg_id.size(), kSQLITE_TRANSIENT);
+                if (g_sql.step(st.stmt) == kSQLITE_ROW) {
+                    if (pc.total_count > 0) pc.total_count--;
+                    pc.dirty_ops++;
+                    return g_sql.column_int64(st.stmt, 0);
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Window pagination for Jump to Message: loads ONLY (before + 1 + after) rows around target msg_id
+    // without pulling thousands of intermediate rows into RAM cache!
+    bool load_window_msgid(const std::string& target_id, const std::string& msg_id,
+                           int before, int after, int64_t& target_seq_out, int64_t& total_out,
+                           bool& is_jump_window_out, std::vector<std::pair<int64_t, std::string>>& rows_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        rows_out.clear();
+        target_seq_out = -1;
+        is_jump_window_out = false;
+        if (!db || msg_id.empty()) { total_out = 0; return false; }
+
+        // 1. Check if already in RAM cache (zero SQLite needed!)
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            for (const auto& r : it->second.rows) {
+                if (r.msg_id == msg_id) {
+                    target_seq_out = r.seq;
+                    total_out = it->second.total_count;
+                    it->second.last_access_ms = steady_now_ms();
+                    return true;
+                }
+            }
+        }
+
+        // 2. Direct indexed SQLite lookup for target_seq
+        StmtGuard find_st;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1",
+                -1, &find_st.stmt, nullptr) != kSQLITE_OK) {
+            return false;
+        }
+        g_sql.bind_text(find_st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        g_sql.bind_text(find_st.stmt, 2, msg_id.c_str(), (int)msg_id.size(), kSQLITE_TRANSIENT);
+        if (g_sql.step(find_st.stmt) != kSQLITE_ROW) {
+            total_out = query_total_count_locked(target_id);
+            return false;
+        }
+        target_seq_out = g_sql.column_int64(find_st.stmt, 0);
+        total_out = query_total_count_locked(target_id);
+        is_jump_window_out = true;
+
+        std::deque<std::pair<int64_t, std::string>> win;
+        // Fetch `before + 1` rows <= target_seq (descending, pushed to front -> ascending)
+        StmtGuard st_before;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                "WHERE target_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?",
+                -1, &st_before.stmt, nullptr) == kSQLITE_OK) {
+            g_sql.bind_text(st_before.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(st_before.stmt, 2, target_seq_out);
+            g_sql.bind_int64(st_before.stmt, 3, std::max(1, before + 1));
+            while (g_sql.step(st_before.stmt) == kSQLITE_ROW) {
+                CachedRow row;
+                if (decode_row(st_before.stmt, row)) {
+                    win.emplace_front(row.seq, std::move(row.json));
+                }
+            }
+        }
+        // Fetch `after` rows > target_seq (ascending)
+        if (after > 0) {
+            StmtGuard st_after;
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                    "WHERE target_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                    -1, &st_after.stmt, nullptr) == kSQLITE_OK) {
+                g_sql.bind_text(st_after.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_int64(st_after.stmt, 2, target_seq_out);
+                g_sql.bind_int64(st_after.stmt, 3, after);
+                while (g_sql.step(st_after.stmt) == kSQLITE_ROW) {
+                    CachedRow row;
+                    if (decode_row(st_after.stmt, row)) {
+                        win.emplace_back(row.seq, std::move(row.json));
+                    }
+                }
+            }
+        }
+        rows_out.reserve(win.size());
+        for (auto& p : win) rows_out.push_back(std::move(p));
+        return true;
+    }
+
+    void load_older(const std::string& target_id, int limit, int64_t& total_out,
+                    std::vector<std::pair<int64_t, std::string>>& added_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        added_out.clear();
+        if (!db) { total_out = 0; return; }
+
+        auto it = cache.find(target_id);
+        if (it == cache.end()) {
+            get_recent_unlocked_missing:
+            PeerCache pc;
+            pc.total_count = query_total_count_locked(target_id);
+            pc.last_access_ms = steady_now_ms();
+            it = cache.emplace(target_id, std::move(pc)).first;
+        }
+        (void)&&get_recent_unlocked_missing; // silence unused label if any
+
+        PeerCache& pc = it->second;
+        pc.last_access_ms = steady_now_ms();
+        pc.total_count = query_total_count_locked(target_id);
+        total_out = pc.total_count;
+
+        StmtGuard st;
+        if (pc.rows.empty()) {
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                    "WHERE target_id = ? ORDER BY seq DESC LIMIT ?",
+                    -1, &st.stmt, nullptr) != kSQLITE_OK) return;
+            g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(st.stmt, 2, std::max(1, limit));
+        } else {
+            int64_t before_seq = pc.rows.front().seq;
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                    "WHERE target_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    -1, &st.stmt, nullptr) != kSQLITE_OK) return;
+            g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(st.stmt, 2, before_seq);
+            g_sql.bind_int64(st.stmt, 3, std::max(1, limit));
+        }
+
+        std::deque<CachedRow> fetched;
+        size_t added_bytes = 0;
+        while (g_sql.step(st.stmt) == kSQLITE_ROW) {
+            CachedRow row;
+            if (decode_row(st.stmt, row)) {
+                added_bytes += row.mem_bytes();
+                fetched.push_front(std::move(row));
+            }
+        }
+        added_out.reserve(fetched.size());
+        for (const auto& r : fetched) added_out.emplace_back(r.seq, r.json);
+        // Prepend fetched (ascending) before existing pc.rows
+        for (auto rit = fetched.rbegin(); rit != fetched.rend(); ++rit) {
+            pc.rows.push_front(std::move(*rit));
+        }
+        pc.est_bytes += added_bytes;
+        total_ram_bytes += added_bytes;
+        evict_locked();
+    }
+
+    // Direct SQLite Reply Jump: find msg_id by index and load all messages from (target_seq - context) up to oldest cached
+    bool load_until_msgid(const std::string& target_id, const std::string& msg_id, int context_before,
+                          int64_t& target_seq_out, int64_t& total_out,
+                          std::vector<std::pair<int64_t, std::string>>& added_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        added_out.clear();
+        target_seq_out = -1;
+        if (!db || msg_id.empty()) { total_out = 0; return false; }
+
+        StmtGuard find_st;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq FROM messages WHERE target_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1",
+                -1, &find_st.stmt, nullptr) != kSQLITE_OK) {
+            return false;
+        }
+        g_sql.bind_text(find_st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        g_sql.bind_text(find_st.stmt, 2, msg_id.c_str(), (int)msg_id.size(), kSQLITE_TRANSIENT);
+        if (g_sql.step(find_st.stmt) != kSQLITE_ROW) {
+            total_out = query_total_count_locked(target_id);
+            return false;
+        }
+        target_seq_out = g_sql.column_int64(find_st.stmt, 0);
+
+        auto it = cache.find(target_id);
+        if (it == cache.end()) {
+            PeerCache pc;
+            pc.total_count = query_total_count_locked(target_id);
+            pc.last_access_ms = steady_now_ms();
+            it = cache.emplace(target_id, std::move(pc)).first;
+        }
+        PeerCache& pc = it->second;
+        pc.last_access_ms = steady_now_ms();
+        pc.total_count = query_total_count_locked(target_id);
+        total_out = pc.total_count;
+
+        // Already loaded in RAM cache?
+        if (!pc.rows.empty() && target_seq_out >= pc.rows.front().seq) {
+            return true;
+        }
+
+        // Find lower bound seq = max(0, target_seq - context_before)
+        int64_t min_seq = std::max<int64_t>(0, target_seq_out - std::max(0, context_before));
+        StmtGuard range_st;
+        if (pc.rows.empty()) {
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                    "WHERE target_id = ? AND seq >= ? ORDER BY seq ASC",
+                    -1, &range_st.stmt, nullptr) != kSQLITE_OK) return false;
+            g_sql.bind_text(range_st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(range_st.stmt, 2, min_seq);
+        } else {
+            int64_t before_seq = pc.rows.front().seq;
+            if (g_sql.prepare_v2(
+                    db,
+                    "SELECT seq, msg_id, msg_type, epoch, payload FROM messages "
+                    "WHERE target_id = ? AND seq >= ? AND seq < ? ORDER BY seq ASC",
+                    -1, &range_st.stmt, nullptr) != kSQLITE_OK) return false;
+            g_sql.bind_text(range_st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            g_sql.bind_int64(range_st.stmt, 2, min_seq);
+            g_sql.bind_int64(range_st.stmt, 3, before_seq);
+        }
+
+        std::deque<CachedRow> fetched;
+        size_t added_bytes = 0;
+        while (g_sql.step(range_st.stmt) == kSQLITE_ROW) {
+            CachedRow row;
+            if (decode_row(range_st.stmt, row)) {
+                added_bytes += row.mem_bytes();
+                fetched.push_back(std::move(row));
+            }
+        }
+        added_out.reserve(fetched.size());
+        for (const auto& r : fetched) added_out.emplace_back(r.seq, r.json);
+        for (auto rit = fetched.rbegin(); rit != fetched.rend(); ++rit) {
+            pc.rows.push_front(std::move(*rit));
+        }
+        pc.est_bytes += added_bytes;
+        total_ram_bytes += added_bytes;
+        evict_locked();
+        return true;
+    }
+
+    // Native disk search: streams directly from SQLite in C++ (newest-first), zero RAM cache bloat!
+    void search_disk(const std::string& target_id, const std::string& query, bool fuzzy,
+                     std::vector<std::tuple<int64_t, std::string, std::string>>& results_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        results_out.clear();
+        if (!db || query.empty()) return;
+        CompiledQuery cq(query, fuzzy);
+        if (cq.q.empty()) return;
+
+        StmtGuard st;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq, msg_id, payload FROM messages WHERE target_id = ? ORDER BY seq DESC",
+                -1, &st.stmt, nullptr) != kSQLITE_OK) {
+            return;
+        }
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+
+        std::string plain, mtype;
+        std::vector<int> prev, curr;
+        while (g_sql.step(st.stmt) == kSQLITE_ROW) {
+            int64_t seq = g_sql.column_int64(st.stmt, 0);
+            const auto* mid = g_sql.column_text(st.stmt, 1);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(st.stmt, 2));
+            int blen = g_sql.column_bytes(st.stmt, 2);
+            if (!blob || blen <= 0) continue;
+            if (!fernet_decrypt_evp(key, blob, (size_t)blen, plain)) continue;
+            std::string searchable = extract_searchable_from_json(plain, mtype);
+            if (cq.match(searchable, prev, curr)) {
+                results_out.emplace_back(seq, mid ? reinterpret_cast<const char*>(mid) : "", plain);
+            }
+        }
+        secure_zero(plain.data(), plain.size());
+    }
+
+    // Native gallery from disk: uses msg_type index to skip text rows!
+    void gallery_disk(const std::string& target_id, std::vector<std::pair<int64_t, std::string>>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        if (!db) return;
+
+        StmtGuard st;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT seq, msg_type, payload FROM messages "
+                "WHERE target_id = ? AND (msg_type IN ('image','file','folder') OR msg_type IS NULL OR msg_type = '') "
+                "ORDER BY seq ASC",
+                -1, &st.stmt, nullptr) != kSQLITE_OK) {
+            return;
+        }
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+
+        std::string plain, mtype;
+        while (g_sql.step(st.stmt) == kSQLITE_ROW) {
+            int64_t seq = g_sql.column_int64(st.stmt, 0);
+            const auto* mt_col = g_sql.column_text(st.stmt, 1);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(st.stmt, 2));
+            int blen = g_sql.column_bytes(st.stmt, 2);
+            if (!blob || blen <= 0) continue;
+            if (!fernet_decrypt_evp(key, blob, (size_t)blen, plain)) continue;
+            if (!mt_col || !*mt_col) {
+                extract_searchable_from_json(plain, mtype);
+                if (mtype != "image" && mtype != "file" && mtype != "folder") continue;
+            }
+            out.emplace_back(seq, plain);
+        }
+        secure_zero(plain.data(), plain.size());
+    }
+
+    struct WriteOp {
+        int kind = 0; // 1=append, 2=update, 3=delete (never replace/clear!)
+        int64_t seq = 0;
+        std::string msg_id;
+        double epoch = 0.0;
+        bool has_epoch = false;
+        std::string msg_type;
+        std::string json;
+    };
+
+    bool apply_ops(const std::string& target_id, const std::string& stem, const std::vector<WriteOp>& ops) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db || ops.empty()) return true;
+
+        if (g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != kSQLITE_OK) return false;
+
+        bool ok = true;
+        std::string enc;
+        for (const auto& op : ops) {
+            if (op.kind == 1) {
+                if (!fernet_encrypt_evp(key, reinterpret_cast<const uint8_t*>(op.json.data()), op.json.size(), enc)) {
+                    ok = false; break;
+                }
+                StmtGuard st;
+                if (g_sql.prepare_v2(
+                        db,
+                        "INSERT INTO messages (target_id, stem, seq, msg_id, epoch, msg_type, payload) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+                    ok = false; break;
+                }
+                g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_text(st.stmt, 2, stem.c_str(), (int)stem.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_int64(st.stmt, 3, op.seq);
+                if (op.msg_id.empty()) g_sql.bind_null(st.stmt, 4);
+                else g_sql.bind_text(st.stmt, 4, op.msg_id.c_str(), (int)op.msg_id.size(), kSQLITE_TRANSIENT);
+                if (op.has_epoch) g_sql.bind_double(st.stmt, 5, op.epoch);
+                else g_sql.bind_null(st.stmt, 5);
+                g_sql.bind_text(st.stmt, 6, op.msg_type.c_str(), (int)op.msg_type.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_blob(st.stmt, 7, enc.data(), (int)enc.size(), kSQLITE_TRANSIENT);
+                if (g_sql.step(st.stmt) != kSQLITE_DONE) { ok = false; break; }
+            } else if (op.kind == 2) {
+                if (!fernet_encrypt_evp(key, reinterpret_cast<const uint8_t*>(op.json.data()), op.json.size(), enc)) {
+                    ok = false; break;
+                }
+                StmtGuard st;
+                if (g_sql.prepare_v2(
+                        db,
+                        "UPDATE messages SET msg_id = ?, epoch = ?, msg_type = ?, payload = ? "
+                        "WHERE target_id = ? AND seq = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+                    ok = false; break;
+                }
+                if (op.msg_id.empty()) g_sql.bind_null(st.stmt, 1);
+                else g_sql.bind_text(st.stmt, 1, op.msg_id.c_str(), (int)op.msg_id.size(), kSQLITE_TRANSIENT);
+                if (op.has_epoch) g_sql.bind_double(st.stmt, 2, op.epoch);
+                else g_sql.bind_null(st.stmt, 2);
+                g_sql.bind_text(st.stmt, 3, op.msg_type.c_str(), (int)op.msg_type.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_blob(st.stmt, 4, enc.data(), (int)enc.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_text(st.stmt, 5, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_int64(st.stmt, 6, op.seq);
+                if (g_sql.step(st.stmt) != kSQLITE_DONE) { ok = false; break; }
+                if (g_sql.changes(db) == 0) {
+                    StmtGuard ins;
+                    if (g_sql.prepare_v2(
+                            db,
+                            "INSERT INTO messages (target_id, stem, seq, msg_id, epoch, msg_type, payload) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)", -1, &ins.stmt, nullptr) != kSQLITE_OK) {
+                        ok = false; break;
+                    }
+                    g_sql.bind_text(ins.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(ins.stmt, 2, stem.c_str(), (int)stem.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_int64(ins.stmt, 3, op.seq);
+                    if (op.msg_id.empty()) g_sql.bind_null(ins.stmt, 4);
+                    else g_sql.bind_text(ins.stmt, 4, op.msg_id.c_str(), (int)op.msg_id.size(), kSQLITE_TRANSIENT);
+                    if (op.has_epoch) g_sql.bind_double(ins.stmt, 5, op.epoch);
+                    else g_sql.bind_null(ins.stmt, 5);
+                    g_sql.bind_text(ins.stmt, 6, op.msg_type.c_str(), (int)op.msg_type.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_blob(ins.stmt, 7, enc.data(), (int)enc.size(), kSQLITE_TRANSIENT);
+                    if (g_sql.step(ins.stmt) != kSQLITE_DONE) { ok = false; break; }
+                }
+            } else if (op.kind == 3) {
+                StmtGuard st;
+                if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ? AND seq = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+                    ok = false; break;
+                }
+                g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_int64(st.stmt, 2, op.seq);
+                if (g_sql.step(st.stmt) != kSQLITE_DONE) { ok = false; break; }
+            }
+        }
+
+        if (!ok) {
+            g_sql.exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return false;
+        }
+        if (g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr) != kSQLITE_OK) {
+            g_sql.exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return false;
+        }
+
+        // Sync C++ RAM cache idempotently for this peer if currently cached
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            PeerCache& pc = it->second;
+            pc.last_access_ms = steady_now_ms();
+            for (const auto& op : ops) {
+                if (op.kind == 1) {
+                    bool exists = false;
+                    for (const auto& r : pc.rows) {
+                        if (r.seq == op.seq) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        CachedRow row{op.seq, op.msg_id, op.msg_type, op.epoch, op.json};
+                        size_t b = row.mem_bytes();
+                        pc.rows.push_back(std::move(row));
+                        pc.est_bytes += b;
+                        total_ram_bytes += b;
+                        pc.total_count++;
+                    }
+                    if (op.seq + 1 > pc.next_seq) pc.next_seq = op.seq + 1;
+                } else if (op.kind == 2) {
+                    for (auto& r : pc.rows) {
+                        if (r.seq == op.seq) {
+                            size_t old_b = r.mem_bytes();
+                            r.msg_id = op.msg_id;
+                            r.msg_type = op.msg_type;
+                            r.epoch = op.epoch;
+                            r.json = op.json;
+                            size_t new_b = r.mem_bytes();
+                            total_ram_bytes = total_ram_bytes - std::min(total_ram_bytes, old_b) + new_b;
+                            pc.est_bytes = pc.est_bytes - std::min(pc.est_bytes, old_b) + new_b;
+                            break;
+                        }
+                    }
+                } else if (op.kind == 3) {
+                    for (auto rit = pc.rows.begin(); rit != pc.rows.end(); ++rit) {
+                        if (rit->seq == op.seq) {
+                            size_t old_b = rit->mem_bytes();
+                            pc.rows.erase(rit);
+                            total_ram_bytes -= std::min(total_ram_bytes, old_b);
+                            pc.est_bytes -= std::min(pc.est_bytes, old_b);
+                            if (pc.total_count > 0) pc.total_count--;
+                            break;
+                        }
+                    }
+                }
+            }
+            pc.dirty_ops = std::max(0, pc.dirty_ops - (int)ops.size());
+            evict_locked();
+        }
+        return true;
+    }
+
+    int64_t max_seq(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db) return -1;
+        StmtGuard st;
+        if (g_sql.prepare_v2(db, "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE target_id = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+            return -1;
+        }
+        g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        return (g_sql.step(st.stmt) == kSQLITE_ROW) ? g_sql.column_int64(st.stmt, 0) : -1;
+    }
+
+    bool delete_chat(const std::string& target_id, std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        dropped_out.clear();
+        if (!db) return false;
+        auto it = cache.find(target_id);
+        if (it != cache.end()) {
+            total_ram_bytes -= std::min(total_ram_bytes, it->second.est_bytes);
+            cache.erase(it);
+        }
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT payload FROM messages WHERE target_id = ?", -1, &sel.stmt, nullptr) == kSQLITE_OK) {
+            g_sql.bind_text(sel.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+            std::string plain;
+            while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+                const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 0));
+                int blen = g_sql.column_bytes(sel.stmt, 0);
+                if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                    dropped_out.push_back(plain);
+                }
+            }
+        }
+        StmtGuard del;
+        if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ?", -1, &del.stmt, nullptr) != kSQLITE_OK) return false;
+        g_sql.bind_text(del.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
+        g_sql.step(del.stmt);
+        return g_sql.changes(db) > 0;
+    }
+
+    // Purge expired rows from C++ RAM cache (returns affected target_ids, seqs to delete, dropped jsons)
+    void purge_cached_ram(double cutoff, std::vector<std::string>& affected_out,
+                          std::vector<std::pair<std::string, std::vector<int64_t>>>& del_seqs_out,
+                          std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        affected_out.clear();
+        del_seqs_out.clear();
+        dropped_out.clear();
+        for (auto& kv : cache) {
+            PeerCache& pc = kv.second;
+            std::vector<int64_t> del_seqs;
+            for (auto rit = pc.rows.begin(); rit != pc.rows.end(); ) {
+                if (rit->epoch > 0.0 && rit->epoch < cutoff) {
+                    size_t b = rit->mem_bytes();
+                    del_seqs.push_back(rit->seq);
+                    dropped_out.push_back(std::move(rit->json));
+                    rit = pc.rows.erase(rit);
+                    total_ram_bytes -= std::min(total_ram_bytes, b);
+                    pc.est_bytes -= std::min(pc.est_bytes, b);
+                    if (pc.total_count > 0) pc.total_count--;
+                } else {
+                    ++rit;
+                }
+            }
+            if (!del_seqs.empty()) {
+                pc.dirty_ops += (int)del_seqs.size();
+                affected_out.push_back(kv.first);
+                del_seqs_out.emplace_back(kv.first, std::move(del_seqs));
+            }
+        }
+    }
+
+    int purge_older_than(double cutoff, const std::unordered_set<std::string>& exclude,
+                         std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        dropped_out.clear();
+        if (!db) return 0;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT id, target_id, seq, payload FROM messages WHERE epoch IS NOT NULL AND epoch > 0 AND epoch < ?",
+                -1, &sel.stmt, nullptr) != kSQLITE_OK) return 0;
+        g_sql.bind_double(sel.stmt, 1, cutoff);
+        std::vector<int64_t> del_ids;
+        std::unordered_set<std::string> touched_targets;
+        std::string plain;
+        while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+            int64_t id = g_sql.column_int64(sel.stmt, 0);
+            const auto* tid_c = g_sql.column_text(sel.stmt, 1);
+            std::string tid = tid_c ? reinterpret_cast<const char*>(tid_c) : "";
+            if (exclude.count(tid)) continue;
+            del_ids.push_back(id);
+            touched_targets.insert(tid);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 3));
+            int blen = g_sql.column_bytes(sel.stmt, 3);
+            if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                dropped_out.push_back(plain);
+            }
+        }
+        if (del_ids.empty()) return 0;
+        g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        StmtGuard del;
+        if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE id = ?", -1, &del.stmt, nullptr) == kSQLITE_OK) {
+            for (int64_t id : del_ids) {
+                g_sql.reset(del.stmt);
+                g_sql.bind_int64(del.stmt, 1, id);
+                g_sql.step(del.stmt);
+            }
+        }
+        g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        // Prune matching rows in RAM cache in-place and refresh exact total_count for touched peers
+        for (const auto& tid : touched_targets) {
+            auto it = cache.find(tid);
+            if (it == cache.end()) continue;
+            PeerCache& pc = it->second;
+            for (auto rit = pc.rows.begin(); rit != pc.rows.end(); ) {
+                if (rit->epoch > 0.0 && rit->epoch < cutoff) {
+                    size_t b = rit->mem_bytes();
+                    rit = pc.rows.erase(rit);
+                    total_ram_bytes -= std::min(total_ram_bytes, b);
+                    pc.est_bytes -= std::min(pc.est_bytes, b);
+                } else {
+                    ++rit;
+                }
+            }
+            pc.total_count = std::max<int64_t>((int64_t)pc.rows.size(), query_total_count_locked(tid));
+        }
+        return (int)del_ids.size();
+    }
+
+    int purge_groups(const std::unordered_set<std::string>& keep_stems_lower) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!db) return 0;
+        std::vector<std::string> drop_stems;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT DISTINCT stem FROM messages WHERE lower(stem) LIKE 'group-%'", -1, &sel.stmt, nullptr) == kSQLITE_OK) {
+            while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+                const auto* s = g_sql.column_text(sel.stmt, 0);
+                if (!s) continue;
+                std::string st(reinterpret_cast<const char*>(s));
+                std::string low = st;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (!keep_stems_lower.count(low)) drop_stems.push_back(std::move(st));
+            }
+        }
+        if (drop_stems.empty()) return 0;
+        g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        StmtGuard del;
+        if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE stem = ?", -1, &del.stmt, nullptr) == kSQLITE_OK) {
+            for (const auto& s : drop_stems) {
+                g_sql.reset(del.stmt);
+                g_sql.bind_text(del.stmt, 1, s.c_str(), (int)s.size(), kSQLITE_TRANSIENT);
+                g_sql.step(del.stmt);
+            }
+        }
+        g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        for (auto it = cache.begin(); it != cache.end(); ) {
+            std::string low = it->first;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            if (low.rfind("group-", 0) == 0 && !keep_stems_lower.count(low)) {
+                total_ram_bytes -= std::min(total_ram_bytes, it->second.est_bytes);
+                it = cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return (int)drop_stems.size();
+    }
+
+    void export_all(std::vector<std::pair<std::string, std::vector<std::string>>>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        if (!db) return;
+        std::vector<std::pair<std::string, std::string>> targets;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT DISTINCT target_id, stem FROM messages ORDER BY stem ASC", -1, &sel.stmt, nullptr) == kSQLITE_OK) {
+            while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+                const auto* t = g_sql.column_text(sel.stmt, 0);
+                const auto* s = g_sql.column_text(sel.stmt, 1);
+                if (t && s) targets.emplace_back(reinterpret_cast<const char*>(t), reinterpret_cast<const char*>(s));
+            }
+        }
+        for (const auto& ts : targets) {
+            std::vector<std::string> jsons;
+            StmtGuard rows;
+            if (g_sql.prepare_v2(db, "SELECT payload FROM messages WHERE target_id = ? ORDER BY seq ASC", -1, &rows.stmt, nullptr) == kSQLITE_OK) {
+                g_sql.bind_text(rows.stmt, 1, ts.first.c_str(), (int)ts.first.size(), kSQLITE_TRANSIENT);
+                std::string plain;
+                while (g_sql.step(rows.stmt) == kSQLITE_ROW) {
+                    const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(rows.stmt, 0));
+                    int blen = g_sql.column_bytes(rows.stmt, 0);
+                    if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                        jsons.push_back(plain);
+                    }
+                }
+            }
+            out.emplace_back(ts.second, std::move(jsons));
+        }
+    }
+};
+
+// =========================================================================
+// 5. Python C-API Bindings
+// =========================================================================
+
+constexpr const char* CAP_ENGINE = "ginkgo.data.HistoryEngine";
+
+static void engine_dtor(PyObject* cap) {
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) { PyErr_Clear(); return; }
+    delete eng;
+}
+
+static PyObject* py_fernet_encrypt(PyObject*, PyObject* args) {
+    const char *k, *pt;
+    Py_ssize_t klen, ptlen;
+    if (!PyArg_ParseTuple(args, "y#y#", &k, &klen, &pt, &ptlen)) return nullptr;
+    if (klen != 32) { PyErr_SetString(PyExc_ValueError, "key must be 32 bytes"); return nullptr; }
+    Key32 key(reinterpret_cast<const uint8_t*>(k));
+    std::string tok;
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = fernet_encrypt_evp(key, reinterpret_cast<const uint8_t*>(pt), (size_t)ptlen, tok);
+    Py_END_ALLOW_THREADS
+    if (!ok) { PyErr_SetString(PyExc_RuntimeError, "OpenSSL EVP Fernet encrypt failed"); return nullptr; }
+    return PyBytes_FromStringAndSize(tok.data(), (Py_ssize_t)tok.size());
+}
+
+static PyObject* py_fernet_decrypt(PyObject*, PyObject* args) {
+    const char *k, *tok;
+    Py_ssize_t klen, toklen;
+    if (!PyArg_ParseTuple(args, "y#y#", &k, &klen, &tok, &toklen)) return nullptr;
+    if (klen != 32) { PyErr_SetString(PyExc_ValueError, "key must be 32 bytes"); return nullptr; }
+    Key32 key(reinterpret_cast<const uint8_t*>(k));
+    std::string pt;
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = fernet_decrypt_evp(key, reinterpret_cast<const uint8_t*>(tok), (size_t)toklen, pt);
+    Py_END_ALLOW_THREADS
+    if (!ok) Py_RETURN_NONE;
+    PyObject* out = PyBytes_FromStringAndSize(pt.data(), (Py_ssize_t)pt.size());
+    secure_zero(pt.data(), pt.size());
+    return out;
+}
+
+static PyObject* py_engine_open(PyObject*, PyObject* args) {
+    const char *db_path, *k;
+    Py_ssize_t klen;
+    int initial_limit = 15;
+    long long ttl_sec = 1200;
+    unsigned long long max_ram = 200ull * 1024ull * 1024ull;
+    if (!PyArg_ParseTuple(args, "sy#|iLK", &db_path, &k, &klen, &initial_limit, &ttl_sec, &max_ram)) {
+        return nullptr;
+    }
+    if (klen != 32) { PyErr_SetString(PyExc_ValueError, "key must be 32 bytes"); return nullptr; }
+    auto eng = std::make_unique<HistoryEngine>();
+    eng->initial_limit = std::max(1, initial_limit);
+    eng->ttl_ms = std::max<int64_t>(1000, (int64_t)ttl_sec * 1000ll);
+    eng->max_ram_bytes = std::max<size_t>(1024ull * 1024ull, (size_t)max_ram);
+    bool ok = false;
+    std::string path_s(db_path);
+    Py_BEGIN_ALLOW_THREADS
+    ok = eng->open(path_s, reinterpret_cast<const uint8_t*>(k));
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        PyErr_SetString(PyExc_OSError, "Could not open SQLite history database via native sqlite3/OpenSSL EVP");
+        return nullptr;
+    }
+    PyObject* cap = PyCapsule_New(eng.get(), CAP_ENGINE, engine_dtor);
+    if (!cap) return nullptr;
+    eng.release();
+    return cap;
+}
+
+static PyObject* py_engine_set_active(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(eng->mtx);
+    eng->active_peer = tid ? tid : "";
+    auto it = eng->cache.find(eng->active_peer);
+    if (it != eng->cache.end()) it->second.last_access_ms = steady_now_ms();
+    eng->evict_locked();
+    Py_RETURN_NONE;
+}
+
+static PyObject* build_dict_list(const std::vector<std::string>& jsons) {
+    PyObject* lst = PyList_New(0);
+    if (!lst) return nullptr;
+    for (const auto& js : jsons) {
+        PyObject* d = json_parse_dict(js);
+        if (d) {
+            int rc = PyList_Append(lst, d);
+            Py_DECREF(d);
+            if (rc < 0) { Py_DECREF(lst); return nullptr; }
+        }
+    }
+    return lst;
+}
+
+static PyObject* build_seq_dict_list(const std::vector<std::pair<int64_t, std::string>>& rows) {
+    PyObject* lst = PyList_New(0);
+    if (!lst) return nullptr;
+    for (const auto& r : rows) {
+        PyObject* d = json_parse_dict(r.second);
+        if (!d) continue;
+        PyObject* tup = Py_BuildValue("(LO)", (long long)r.first, d);
+        Py_DECREF(d);
+        if (!tup) { Py_DECREF(lst); return nullptr; }
+        int rc = PyList_Append(lst, tup);
+        Py_DECREF(tup);
+        if (rc < 0) { Py_DECREF(lst); return nullptr; }
+    }
+    return lst;
+}
+
+static PyObject* py_json_loads(PyObject*, PyObject* args) {
+    const char* s;
+    Py_ssize_t len;
+    if (!PyArg_ParseTuple(args, "s#", &s, &len)) return nullptr;
+    JsonToPyParser p(s, (size_t)len);
+    PyObject* obj = p.parse_value(0);
+    if (!obj) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "Invalid JSON");
+        return nullptr;
+    }
+    return obj;
+}
+
+static PyObject* py_json_dumps(PyObject*, PyObject* args) {
+    PyObject* obj;
+    if (!PyArg_ParseTuple(args, "O", &obj)) return nullptr;
+    std::string out;
+    out.reserve(256);
+    if (!py_to_json(obj, out, 0)) return nullptr;
+    return PyBytes_FromStringAndSize(out.data(), (Py_ssize_t)out.size());
+}
+
+static PyObject* py_engine_get_recent(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    int limit = 15;
+    if (!PyArg_ParseTuple(args, "Os|i", &cap, &tid, &limit)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t total = 0;
+    std::vector<std::pair<int64_t, std::string>> rows;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    eng->get_recent(target, limit, total, rows);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_seq_dict_list(rows);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(LO)", (long long)total, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_cached_messages(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::string> rows;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    eng->get_cached_only(target, rows);
+    Py_END_ALLOW_THREADS
+    return build_dict_list(rows);
+}
+
+static PyObject* py_engine_cached_count(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t cnt = eng->get_cached_count(tid);
+    return PyLong_FromLongLong((long long)cnt);
+}
+
+static PyObject* py_engine_total_count(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t cnt = 0;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    cnt = eng->get_total_count(target);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLongLong((long long)cnt);
+}
+
+static PyObject* py_engine_find_cached_message(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* mid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &mid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::string tid_out, js_out;
+    bool ok = false;
+    std::string m(mid);
+    Py_BEGIN_ALLOW_THREADS
+    ok = eng->find_cached_message(m, tid_out, js_out);
+    Py_END_ALLOW_THREADS
+    if (!ok) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* d = json_parse_dict(js_out);
+    if (!d) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* res = Py_BuildValue("(sO)", tid_out.c_str(), d);
+    Py_DECREF(d);
+    return res;
+}
+
+static PyObject* py_engine_find_message(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *mid;
+    int newest_first = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &mid, &newest_first)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::string js_out;
+    bool ok = false;
+    std::string target(tid), m(mid);
+    Py_BEGIN_ALLOW_THREADS
+    ok = eng->find_message(target, m, newest_first != 0, js_out);
+    Py_END_ALLOW_THREADS
+    if (!ok) Py_RETURN_NONE;
+    PyObject* d = json_parse_dict(js_out);
+    if (!d) Py_RETURN_NONE;
+    return d;
+}
+
+static PyObject* py_engine_stage_append(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    bool has_prev = false;
+    std::string prev_js;
+    int64_t seq = -1;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    seq = eng->stage_append(target, mid, epoch, mtype, js, has_prev, prev_js);
+    Py_END_ALLOW_THREADS
+    PyObject* prev_obj = (has_prev ? json_parse_dict(prev_js) : nullptr);
+    if (!prev_obj) { Py_INCREF(Py_None); prev_obj = Py_None; }
+    PyObject* res = Py_BuildValue("(LO)", (long long)seq, prev_obj);
+    Py_DECREF(prev_obj);
+    return res;
+}
+
+static PyObject* py_engine_stage_update(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char *tid, *old_mid;
+    const char *old_js = "";
+    Py_ssize_t old_js_len = 0;
+    if (!PyArg_ParseTuple(args, "Ossy#O", &cap, &tid, &old_mid, &old_js, &old_js_len, &msg_dict)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid), omid(old_mid ? old_mid : ""), ojs(old_js ? old_js : "", (size_t)old_js_len);
+    int64_t seq = -1;
+    Py_BEGIN_ALLOW_THREADS
+    seq = eng->stage_update(target, omid, ojs, mid, epoch, mtype, js);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLongLong((long long)seq);
+}
+
+static PyObject* py_engine_stage_remove(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid);
+    int64_t seq = -1;
+    Py_BEGIN_ALLOW_THREADS
+    seq = eng->stage_remove(target, mid, js);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLongLong((long long)seq);
+}
+
+static PyObject* py_engine_load_older(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    int limit = 30;
+    if (!PyArg_ParseTuple(args, "Os|i", &cap, &tid, &limit)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t total = 0;
+    std::vector<std::pair<int64_t, std::string>> added;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    eng->load_older(target, limit, total, added);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_seq_dict_list(added);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(LO)", (long long)total, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_load_until_msgid(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *mid;
+    int ctx = 5;
+    if (!PyArg_ParseTuple(args, "Oss|i", &cap, &tid, &mid, &ctx)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t target_seq = -1, total = 0;
+    std::vector<std::pair<int64_t, std::string>> added;
+    bool found = false;
+    std::string target(tid), msgid(mid);
+    Py_BEGIN_ALLOW_THREADS
+    found = eng->load_until_msgid(target, msgid, ctx, target_seq, total, added);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_seq_dict_list(added);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(OLLO)", found ? Py_True : Py_False, (long long)target_seq, (long long)total, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_load_window_msgid(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *mid;
+    int before = 15, after = 15;
+    if (!PyArg_ParseTuple(args, "Oss|ii", &cap, &tid, &mid, &before, &after)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t target_seq = -1, total = 0;
+    bool is_jump_window = false;
+    std::vector<std::pair<int64_t, std::string>> rows;
+    bool found = false;
+    std::string target(tid), msgid(mid);
+    Py_BEGIN_ALLOW_THREADS
+    found = eng->load_window_msgid(target, msgid, before, after, target_seq, total, is_jump_window, rows);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_seq_dict_list(rows);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(OLLO O)", found ? Py_True : Py_False,
+                                  (long long)target_seq, (long long)total,
+                                  is_jump_window ? Py_True : Py_False, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_search_disk(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *query;
+    int fuzzy = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &query, &fuzzy)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::tuple<int64_t, std::string, std::string>> hits;
+    std::string target(tid), q(query);
+    Py_BEGIN_ALLOW_THREADS
+    eng->search_disk(target, q, fuzzy != 0, hits);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = PyList_New(0);
+    if (!lst) return nullptr;
+    for (const auto& h : hits) {
+        PyObject* d = json_parse_dict(std::get<2>(h));
+        if (!d) continue;
+        PyObject* tup = Py_BuildValue("(LsO)", (long long)std::get<0>(h), std::get<1>(h).c_str(), d);
+        Py_DECREF(d);
+        if (!tup) { Py_DECREF(lst); return nullptr; }
+        int rc = PyList_Append(lst, tup);
+        Py_DECREF(tup);
+        if (rc < 0) { Py_DECREF(lst); return nullptr; }
+    }
+    return lst;
+}
+
+static PyObject* py_engine_gallery_disk(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::pair<int64_t, std::string>> rows;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    eng->gallery_disk(target, rows);
+    Py_END_ALLOW_THREADS
+    return build_seq_dict_list(rows);
+}
+
+static PyObject* py_engine_apply_ops(PyObject*, PyObject* args) {
+    PyObject *cap, *ops_obj;
+    const char *tid, *stem;
+    if (!PyArg_ParseTuple(args, "OssO", &cap, &tid, &stem, &ops_obj)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    PyObject* fast = PySequence_Fast(ops_obj, "ops must be a sequence");
+    if (!fast) return nullptr;
+
+    std::vector<HistoryEngine::WriteOp> ops;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    ops.reserve((size_t)n);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PySequence_Fast_GET_ITEM(fast, i);
+        if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) < 2) {
+            Py_DECREF(fast);
+            PyErr_SetString(PyExc_TypeError, "each op must be a tuple (kind, seq, ...)");
+            return nullptr;
+        }
+        int kind = (int)PyLong_AsLong(PyTuple_GET_ITEM(item, 0));
+        long long seq = PyLong_AsLongLong(PyTuple_GET_ITEM(item, 1));
+        if (PyErr_Occurred()) { Py_DECREF(fast); return nullptr; }
+        HistoryEngine::WriteOp op;
+        op.kind = kind;
+        op.seq = (int64_t)seq;
+        Py_ssize_t tlen = PyTuple_GET_SIZE(item);
+        if ((kind == 1 || kind == 2) && tlen == 3 && PyDict_Check(PyTuple_GET_ITEM(item, 2))) {
+            // Fast native path: (OP_APPEND/OP_UPDATE, seq, msg_dict) — serialize in C++!
+            if (!extract_msg_dict_meta(PyTuple_GET_ITEM(item, 2), op.msg_id, op.epoch, op.has_epoch, op.msg_type, op.json)) {
+                Py_DECREF(fast);
+                return nullptr;
+            }
+        } else if (kind == 1 || kind == 2) {
+            // Legacy tuple shape: (kind, seq, msg_id, epoch, msg_type, json_bytes)
+            const char* mid = nullptr;
+            PyObject* ep_obj = Py_None;
+            const char* mtype = "";
+            const char* js = "";
+            Py_ssize_t jslen = 0;
+            if (!PyArg_ParseTuple(item, "iL|zOsy#", &kind, &seq, &mid, &ep_obj, &mtype, &js, &jslen)) {
+                Py_DECREF(fast);
+                return nullptr;
+            }
+            if (mid) op.msg_id = mid;
+            if (ep_obj && ep_obj != Py_None) {
+                op.has_epoch = true;
+                op.epoch = PyFloat_AsDouble(ep_obj);
+                if (PyErr_Occurred()) { Py_DECREF(fast); return nullptr; }
+            }
+            if (mtype) op.msg_type = mtype;
+            if (js && jslen > 0) op.json.assign(js, (size_t)jslen);
+        } else if (kind != 3) {
+            Py_DECREF(fast);
+            PyErr_SetString(PyExc_ValueError, "unsupported history op kind");
+            return nullptr;
+        }
+        ops.push_back(std::move(op));
+    }
+    Py_DECREF(fast);
+
+    bool ok = false;
+    std::string target(tid), stem_s(stem);
+    Py_BEGIN_ALLOW_THREADS
+    ok = eng->apply_ops(target, stem_s, ops);
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        PyErr_SetString(PyExc_OSError, "SQLite native apply_ops failed");
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_engine_max_seq(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t ms = -1;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    ms = eng->max_seq(target);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLongLong((long long)ms);
+}
+
+static PyObject* py_engine_evict(PyObject*, PyObject* args) {
+    PyObject* cap;
+    long long ttl_sec = -1;
+    unsigned long long max_bytes = 0;
+    if (!PyArg_ParseTuple(args, "O|LK", &cap, &ttl_sec, &max_bytes)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int evicted = 0;
+    size_t ram = 0;
+    {
+        std::lock_guard<std::mutex> lk(eng->mtx);
+        evicted = eng->evict_locked(ttl_sec >= 0 ? (int64_t)ttl_sec * 1000ll : -1, (size_t)max_bytes);
+        ram = eng->total_ram_bytes;
+    }
+    return Py_BuildValue("(iK)", evicted, (unsigned long long)ram);
+}
+
+static PyObject* py_engine_stats(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(eng->mtx);
+    return Py_BuildValue("{s:K,s:K,s:s}",
+                         "peers", (unsigned long long)eng->cache.size(),
+                         "ram_bytes", (unsigned long long)eng->total_ram_bytes,
+                         "active_peer", eng->active_peer.c_str());
+}
+
+static PyObject* py_engine_delete_chat(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::string> dropped;
+    bool deleted = false;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    deleted = eng->delete_chat(target, dropped);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_dict_list(dropped);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(OO)", deleted ? Py_True : Py_False, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_purge_cached(PyObject*, PyObject* args) {
+    PyObject* cap;
+    double cutoff;
+    if (!PyArg_ParseTuple(args, "Od", &cap, &cutoff)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::string> affected;
+    std::vector<std::pair<std::string, std::vector<int64_t>>> del_seqs;
+    std::vector<std::string> dropped;
+    Py_BEGIN_ALLOW_THREADS
+    eng->purge_cached_ram(cutoff, affected, del_seqs, dropped);
+    Py_END_ALLOW_THREADS
+    PyObject* aff_set = PySet_New(nullptr);
+    PyObject* ops_dict = PyDict_New();
+    PyObject* drop_lst = build_dict_list(dropped);
+    if (!aff_set || !ops_dict || !drop_lst) {
+        Py_XDECREF(aff_set); Py_XDECREF(ops_dict); Py_XDECREF(drop_lst);
+        return nullptr;
+    }
+    for (const auto& t : affected) {
+        PyObject* u = PyUnicode_FromStringAndSize(t.data(), (Py_ssize_t)t.size());
+        if (!u || PySet_Add(aff_set, u) < 0) {
+            Py_XDECREF(u); Py_DECREF(aff_set); Py_DECREF(ops_dict); Py_DECREF(drop_lst);
+            return nullptr;
+        }
+        Py_DECREF(u);
+    }
+    for (const auto& kv : del_seqs) {
+        PyObject* seq_lst = PyList_New((Py_ssize_t)kv.second.size());
+        if (!seq_lst) { Py_DECREF(aff_set); Py_DECREF(ops_dict); Py_DECREF(drop_lst); return nullptr; }
+        for (size_t i = 0; i < kv.second.size(); ++i) {
+            PyList_SET_ITEM(seq_lst, (Py_ssize_t)i, PyLong_FromLongLong((long long)kv.second[i]));
+        }
+        PyDict_SetItemString(ops_dict, kv.first.c_str(), seq_lst);
+        Py_DECREF(seq_lst);
+    }
+    PyObject* res = Py_BuildValue("(OOO)", aff_set, ops_dict, drop_lst);
+    Py_DECREF(aff_set);
+    Py_DECREF(ops_dict);
+    Py_DECREF(drop_lst);
+    return res;
+}
+
+static PyObject* py_engine_purge_older(PyObject*, PyObject* args) {
+    PyObject *cap, *excl_obj;
+    double cutoff;
+    if (!PyArg_ParseTuple(args, "OdO", &cap, &cutoff, &excl_obj)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    PyObject* fast = PySequence_Fast(excl_obj, "exclude must be sequence");
+    if (!fast) return nullptr;
+    std::unordered_set<std::string> excl;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); ++i) {
+        const char* s = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(fast, i));
+        if (s) excl.insert(s);
+    }
+    Py_DECREF(fast);
+
+    std::vector<std::string> dropped;
+    int cnt = 0;
+    Py_BEGIN_ALLOW_THREADS
+    cnt = eng->purge_older_than(cutoff, excl, dropped);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = build_dict_list(dropped);
+    if (!lst) return nullptr;
+    PyObject* res = Py_BuildValue("(iO)", cnt, lst);
+    Py_DECREF(lst);
+    return res;
+}
+
+static PyObject* py_engine_purge_groups(PyObject*, PyObject* args) {
+    PyObject *cap, *keep_obj;
+    if (!PyArg_ParseTuple(args, "OO", &cap, &keep_obj)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    PyObject* fast = PySequence_Fast(keep_obj, "keep_stems must be sequence");
+    if (!fast) return nullptr;
+    std::unordered_set<std::string> keep;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); ++i) {
+        const char* s = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(fast, i));
+        if (s) keep.insert(s);
+    }
+    Py_DECREF(fast);
+    int removed = 0;
+    Py_BEGIN_ALLOW_THREADS
+    removed = eng->purge_groups(keep);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLong(removed);
+}
+
+static PyObject* py_engine_export_all(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    std::vector<std::pair<std::string, std::vector<std::string>>> chats;
+    Py_BEGIN_ALLOW_THREADS
+    eng->export_all(chats);
+    Py_END_ALLOW_THREADS
+    PyObject* lst = PyList_New((Py_ssize_t)chats.size());
+    if (!lst) return nullptr;
+    for (size_t i = 0; i < chats.size(); ++i) {
+        PyObject* msgs = build_dict_list(chats[i].second);
+        if (!msgs) { Py_DECREF(lst); return nullptr; }
+        PyObject* tup = Py_BuildValue("(sO)", chats[i].first.c_str(), msgs);
+        Py_DECREF(msgs);
+        if (!tup) { Py_DECREF(lst); return nullptr; }
+        PyList_SET_ITEM(lst, (Py_ssize_t)i, tup);
+    }
+    return lst;
+}
+
+static PyObject* py_engine_close(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    Py_BEGIN_ALLOW_THREADS
+    eng->close();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef kMethods[] = {
+    {"fernet_encrypt", py_fernet_encrypt, METH_VARARGS, "OpenSSL EVP AES-128-CBC + HMAC-SHA256 Fernet encrypt."},
+    {"fernet_decrypt", py_fernet_decrypt, METH_VARARGS, "OpenSSL EVP AES-128-CBC + HMAC-SHA256 Fernet decrypt."},
+    {"json_loads", py_json_loads, METH_VARARGS, "Native C++17 RFC 8259 JSON parser to Python objects."},
+    {"json_dumps", py_json_dumps, METH_VARARGS, "Native C++17 compact UTF-8 JSON serializer."},
+    {"engine_open", py_engine_open, METH_VARARGS, "Open native SQLite + OpenSSL EVP history engine."},
+    {"engine_set_active", py_engine_set_active, METH_VARARGS, "Set active peer (protected from RAM cache eviction)."},
+    {"engine_get_recent", py_engine_get_recent, METH_VARARGS, "Load/return recent messages (default 15) as dicts from native cache/SQLite."},
+    {"engine_cached_messages", py_engine_cached_messages, METH_VARARGS, "Return currently RAM-cached messages for target_id without disk I/O."},
+    {"engine_cached_count", py_engine_cached_count, METH_VARARGS, "Return count of RAM-cached messages for target_id."},
+    {"engine_total_count", py_engine_total_count, METH_VARARGS, "Return exact total message count for target_id."},
+    {"engine_find_cached_message", py_engine_find_cached_message, METH_VARARGS, "Find message by msg_id across all RAM-cached peers."},
+    {"engine_find_message", py_engine_find_message, METH_VARARGS, "Find message by msg_id in RAM cache or via indexed SQLite lookup."},
+    {"engine_stage_append", py_engine_stage_append, METH_VARARGS, "Stage append in native RAM cache and return (seq, prev_msg)."},
+    {"engine_stage_update", py_engine_stage_update, METH_VARARGS, "Stage update in native RAM cache and return matched seq (-1 if missing)."},
+    {"engine_stage_remove", py_engine_stage_remove, METH_VARARGS, "Stage remove in native RAM cache and return matched seq (-1 if missing)."},
+    {"engine_load_older", py_engine_load_older, METH_VARARGS, "Lazy-load older messages from SQLite into native RAM cache."},
+    {"engine_load_until_msgid", py_engine_load_until_msgid, METH_VARARGS, "Load messages from SQLite up to msg_id into cache."},
+    {"engine_load_window_msgid", py_engine_load_window_msgid, METH_VARARGS, "Window pagination: load only (before+1+after) rows around msg_id."},
+    {"engine_search_disk", py_engine_search_disk, METH_VARARGS, "Search encrypted SQLite history natively in C++ (exact/fuzzy)."},
+    {"engine_gallery_disk", py_engine_gallery_disk, METH_VARARGS, "Fetch all attachment messages directly from SQLite via msg_type index."},
+    {"engine_apply_ops", py_engine_apply_ops, METH_VARARGS, "Apply incremental SQLite WAL transaction (append/update/delete only)."},
+    {"engine_max_seq", py_engine_max_seq, METH_VARARGS, "Return highest seq in SQLite for target_id (-1 if empty)."},
+    {"engine_evict", py_engine_evict, METH_VARARGS, "Run 20-min TTL & 200MB LRU RAM cache eviction."},
+    {"engine_stats", py_engine_stats, METH_VARARGS, "Return native RAM cache stats."},
+    {"engine_delete_chat", py_engine_delete_chat, METH_VARARGS, "Delete all SQLite rows for target_id."},
+    {"engine_purge_cached", py_engine_purge_cached, METH_VARARGS, "Purge expired messages from native RAM cache."},
+    {"engine_purge_older", py_engine_purge_older, METH_VARARGS, "Purge rows older than epoch cutoff across all peers via indexed SQL."},
+    {"engine_purge_groups", py_engine_purge_groups, METH_VARARGS, "Purge temporary group chats from SQLite."},
+    {"engine_export_all", py_engine_export_all, METH_VARARGS, "Export decrypted message dicts for all chats."},
+    {"engine_close", py_engine_close, METH_VARARGS, "Close SQLite handle and release RAM cache."},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+static struct PyModuleDef kModule = {
+    PyModuleDef_HEAD_INIT,
+    "_history_native",
+    "Native C++17 encrypted SQLite chat history engine (OpenSSL EVP AES + native JSON + single RAM cache + disk search).",
+    -1,
+    kMethods,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+} // namespace
+
+PyMODINIT_FUNC PyInit__history_native(void) {
+    PyObject* m = PyModule_Create(&kModule);
+    if (!m) return nullptr;
+    PyModule_AddIntConstant(m, "OP_APPEND", 1);
+    PyModule_AddIntConstant(m, "OP_UPDATE", 2);
+    PyModule_AddIntConstant(m, "OP_DELETE", 3);
+    return m;
+}

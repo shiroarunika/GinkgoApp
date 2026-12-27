@@ -1,0 +1,14 @@
+{
+  "app_name": "GinkgoApp LanChat",
+  "fields": {
+    "GinkgoApp Version": "1.00.1",
+    "Developed by": "Shiro Arunika",
+    "With": "Claude, Gemini, ChatGPT",
+    "GitHub": "ShiroArunika",
+    "Release date": "2026.12.27",
+    "Python": "3.10.11",
+    "C++": "C++17",
+    "OS": "Windows x64",
+    "Language": "English US"
+  }
+}

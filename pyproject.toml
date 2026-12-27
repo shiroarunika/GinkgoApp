@@ -1,0 +1,8 @@
+[project]
+name = "ginkgoapp"
+version = "1.00.1"
+description = "LAN Chat & File Transfer Desktop Application (PySide6)"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
