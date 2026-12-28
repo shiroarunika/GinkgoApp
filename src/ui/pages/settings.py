@@ -13,7 +13,8 @@ from data.handled_log import log_handled as _log_handled
 from appearance import qfont, theme
 from config import reader as configreader
 from ui.pages.settings_tabs import (
-    AppearanceTabMixin, GeneralTabMixin, NetworkTabMixin, NotificationAudioTabMixin, PrivacySecurityTabMixin,
+    AddonTabMixin, AppearanceTabMixin, GeneralTabMixin, NetworkTabMixin,
+    NotificationAudioTabMixin, PrivacySecurityTabMixin,
 )
 from ui.pages.settings_widgets import (
     SOUND_ROLE_CUSTOM, _begin_section, _centered_page_box, _centered_scroll_page,
@@ -130,6 +131,7 @@ class SettingUI(
     PrivacySecurityTabMixin,
     NotificationAudioTabMixin,
     NetworkTabMixin,
+    AddonTabMixin,
     QWidget,
 ):
     TAB_GENERAL = 0
@@ -140,7 +142,10 @@ class SettingUI(
     TAB_NETWORK = 5
     TAB_SECURITY = 6
     TAB_DATA = 7
-    _SWITCH_TABS = (TAB_GENERAL, TAB_APPEARANCE, TAB_PRIVACY, TAB_NOTIFICATION, TAB_NETWORK, TAB_SECURITY)
+    TAB_ADDON = 8
+    _SWITCH_TABS = (
+        TAB_GENERAL, TAB_APPEARANCE, TAB_PRIVACY, TAB_NOTIFICATION, TAB_NETWORK, TAB_SECURITY, TAB_ADDON,
+    )
 
     def __init__(self, get_net=None, get_avatar=None, on_peer_changed=None,
                  on_before_export=None, on_retention_changed=None, parent=None):
@@ -238,6 +243,7 @@ class SettingUI(
             ("Network", "network", self._build_network_page),
             ("Security", "security", self._build_security_page),
             ("Data management", "Data", self._build_data_page_lazy),
+            ("Add-on", "addon", self._build_addon_page),
         ]
         self._tab_builders = [builder for _label, _icon_name, builder in categories]
         for idx, (label, icon_name, _builder) in enumerate(categories):
@@ -619,6 +625,7 @@ class SettingUI(
             self.TAB_NETWORK: self._refresh_network_tab,
             self.TAB_SECURITY: self._refresh_security_tab,
             self.TAB_DATA: lambda: self.data_panel._refresh_storage() if hasattr(self, "data_panel") else None,
+            self.TAB_ADDON: self._refresh_addon_tab,
         }
         fn = refreshers.get(index)
         if fn is not None:

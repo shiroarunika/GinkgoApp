@@ -1121,3 +1121,148 @@ def set_screen_share_settings(
         config.set('screen_share', 'true_color', 'true' if tc_val else 'false')
         config.set('screen_share', 'share_audio', 'true' if aud_val else 'false')
     save_config()
+
+
+def get_added_addons() -> list[str]:
+    try:
+        raw = config.get('addons', 'added', fallback='')
+    except Exception:
+        return []
+    seen = set()
+    result = []
+    for part in raw.split(','):
+        aid = part.strip().lower()
+        if aid and aid not in seen:
+            seen.add(aid)
+            result.append(aid)
+    return result
+
+
+def set_added_addons(addon_ids: list[str]):
+    seen = set()
+    clean = []
+    for item in addon_ids:
+        aid = str(item or '').strip().lower()
+        if aid and aid not in seen:
+            seen.add(aid)
+            clean.append(aid)
+    with _config_lock:
+        had_sec = config.has_section('addons')
+        prev = config.get('addons', 'added', fallback=None)
+        if not had_sec:
+            config.add_section('addons')
+        config.set('addons', 'added', ','.join(clean))
+    try:
+        save_config()
+    except Exception:
+        with _config_lock:
+            if prev is not None:
+                config.set('addons', 'added', prev)
+            elif had_sec and config.has_section('addons'):
+                config.remove_option('addons', 'added')
+            elif not had_sec and config.has_section('addons') and not config.options('addons'):
+                config.remove_section('addons')
+        raise
+
+
+def is_addon_added(addon_id: str) -> bool:
+    aid = str(addon_id or '').strip().lower()
+    return bool(aid) and aid in get_added_addons()
+
+
+def get_addon_enabled(addon_id: str) -> bool:
+    aid = str(addon_id or '').strip().lower()
+    if not aid:
+        return False
+    try:
+        return config.getboolean('addons', f'{aid}_enabled', fallback=False)
+    except Exception:
+        return False
+
+
+def set_addon_enabled(addon_id: str, enabled: bool):
+    aid = str(addon_id or '').strip().lower()
+    if not aid:
+        raise ValueError("addon_id cannot be empty")
+    key = f'{aid}_enabled'
+    with _config_lock:
+        had_sec = config.has_section('addons')
+        prev = config.get('addons', key, fallback=None)
+        if not had_sec:
+            config.add_section('addons')
+        config.set('addons', key, 'true' if enabled else 'false')
+    try:
+        save_config()
+    except Exception:
+        with _config_lock:
+            if prev is not None:
+                config.set('addons', key, prev)
+            elif had_sec and config.has_section('addons'):
+                config.remove_option('addons', key)
+            elif not had_sec and config.has_section('addons') and not config.options('addons'):
+                config.remove_section('addons')
+        raise
+
+
+def add_addon(addon_id: str):
+    aid = str(addon_id or '').strip().lower()
+    if not aid:
+        raise ValueError("addon_id cannot be empty")
+    current = get_added_addons()
+    if aid not in current:
+        current.append(aid)
+    key = f'{aid}_enabled'
+    with _config_lock:
+        had_sec = config.has_section('addons')
+        prev_added = config.get('addons', 'added', fallback=None)
+        prev_enabled = config.get('addons', key, fallback=None)
+        if not had_sec:
+            config.add_section('addons')
+        config.set('addons', 'added', ','.join(current))
+        config.set('addons', key, 'true')
+    try:
+        save_config()
+    except Exception:
+        with _config_lock:
+            if prev_added is not None:
+                config.set('addons', 'added', prev_added)
+            elif config.has_section('addons'):
+                config.remove_option('addons', 'added')
+            if prev_enabled is not None:
+                config.set('addons', key, prev_enabled)
+            elif config.has_section('addons'):
+                config.remove_option('addons', key)
+            if not had_sec and config.has_section('addons') and not config.options('addons'):
+                config.remove_section('addons')
+        raise
+
+
+def remove_addon(addon_id: str):
+    aid = str(addon_id or '').strip().lower()
+    if not aid:
+        return
+    current = [x for x in get_added_addons() if x != aid]
+    key = f'{aid}_enabled'
+    with _config_lock:
+        had_sec = config.has_section('addons')
+        prev_added = config.get('addons', 'added', fallback=None)
+        prev_enabled = config.get('addons', key, fallback=None)
+        if not had_sec:
+            config.add_section('addons')
+        config.set('addons', 'added', ','.join(current))
+        config.set('addons', key, 'false')
+    try:
+        save_config()
+    except Exception:
+        with _config_lock:
+            if prev_added is not None:
+                config.set('addons', 'added', prev_added)
+            elif config.has_section('addons'):
+                config.remove_option('addons', 'added')
+            if prev_enabled is not None:
+                config.set('addons', key, prev_enabled)
+            elif config.has_section('addons'):
+                config.remove_option('addons', key)
+            if not had_sec and config.has_section('addons') and not config.options('addons'):
+                config.remove_section('addons')
+        raise

@@ -11,6 +11,7 @@ env/
 build/
 docs/
 build_nuitka/
+dist_installer/
 dist/
 dist_nuitka/
 installer/
@@ -26,3 +27,4 @@ map-project.bat
 count_loc.py
 agent.md
 color_pallete.txt
+Raw Viewer.exe

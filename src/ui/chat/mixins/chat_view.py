@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from config import reader as configreader
+from core import addons as addons
 from utils import notif_helper as notif_helper
 from utils import unc_paths
 from appearance import theme
@@ -642,7 +643,7 @@ class ChatViewMixin:
             try:
                 if folder:
                     unc_paths.open_unc_folder(href, new_window=configreader.get_open_unc_new_window())
-                else:
+                elif not addons.open_photo_with_addon(href):
                     os.startfile(href)
             except Exception as e:
                 title = "Failed to open network path" if folder else "Failed to open the file"
@@ -664,7 +665,8 @@ class ChatViewMixin:
             if answer != QMessageBox.StandardButton.Yes:
                 return
         try:
-            os.startfile(path)
+            if not addons.open_photo_with_addon(path):
+                os.startfile(path)
         except Exception as e:
             safe_message_box(self, QMessageBox.Icon.Warning, "Failed to open the file", str(e))
 
