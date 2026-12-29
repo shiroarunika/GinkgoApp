@@ -33,9 +33,9 @@ if len(sys.argv) > 1 and sys.argv[1] == "--net-profile-action":
     sys.exit(network_profiles.run_elevated_cli(sys.argv[2:]))
 
 try:
-    from data import userdata as _profile
     from core import process_hardening as _process_hardening
     _process_hardening.harden_current_process()
+    from data import userdata as _profile
     from core import single_instance
     if not single_instance.acquire():
         from PySide6.QtWidgets import QApplication, QMessageBox
@@ -49,7 +49,7 @@ except Exception as exc:
     from PySide6.QtWidgets import QApplication, QMessageBox
     _app = QApplication.instance() or QApplication(sys.argv)
     QMessageBox.critical(None, "GinkgoApp - Profile unavailable",
-                         f"Profile startup stopped. No new identity was created.\n{exc}")
+                         f"Profile startup stopped. No new identity was created.\n\n{exc}")
     sys.exit(1)
 
 try:

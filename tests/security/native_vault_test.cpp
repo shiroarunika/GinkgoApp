@@ -40,16 +40,29 @@ int main() {
             require(fernet_encrypt_evp(created, (const BYTE*)"chat", 4, token));
             vaultipc::append(batch, token.data(), DWORD(token.size()));
         }
+        require(countBatch(batch) == 128);
         require(decryptBatch(restored, batch, response) == 128);
         std::string_view frame(response), part;
         for (int i = 0; i < 128; ++i) require(vaultipc::pop(frame, part) && part == "chat");
         require(frame.empty());
+        require(isClientDebugged(0));
         require(!isClientDebugged(GetCurrentProcessId()));
+        require(!clientHardeningActive(GetCurrentProcessId()));
+        using SetPolicyFn = BOOL(WINAPI*)(int, PVOID, SIZE_T);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        auto setPolicy = k32 ? reinterpret_cast<SetPolicyFn>(GetProcAddress(k32, "SetProcessMitigationPolicy")) : nullptr;
+        DWORD extFlags = 1, imgFlags = 0x1 | 0x2 | 0x4;
+        if (setPolicy && setPolicy(6, &extFlags, sizeof extFlags) && setPolicy(10, &imgFlags, sizeof imgFlags)) {
+            require(clientHardeningActive(GetCurrentProcessId()));
+        }
+        auto shared1 = limiterForSid("S-1-5-21-test");
+        auto shared2 = limiterForSid("S-1-5-21-test");
+        require(shared1.get() == shared2.get());
         DecryptLimiter limiter(64.0, 2000.0);
         require(limiter.consume(32.0, nullptr, nullptr));
         require(limiter.consume(32.0, nullptr, nullptr));
         require(limiter.consume(10.0, nullptr, nullptr));
-        std::cout << "OK: unsigned process rejected, DPAPI wrap, legacy migration, mode integrity, batch 128, rate limiter\n";
+        std::cout << "OK: unsigned process rejected, DPAPI wrap, legacy migration, mode integrity, fail-closed debug, hardening policy, shared limiter\n";
         if (hasTpm2()) {
             PlatformKey ephemeral;
             ephemeral.create(nullptr);

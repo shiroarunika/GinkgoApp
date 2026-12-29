@@ -377,6 +377,7 @@ class ChatViewMixin:
             yield buf, buf_show_name, buf_day_text
 
     def _render_chat_history(self, target_id: str, keep_loaded: bool = False):
+        self._ram_wiped_while_hidden = False
         prev_value = self.scroll_manager.value
         was_at_bottom = self.scroll_manager.at_bottom
 
@@ -438,6 +439,8 @@ class ChatViewMixin:
                 self._refresh_peer_list()
 
         if self.active_peer_id == target_id:
+            if getattr(self, "_ram_wiped_while_hidden", False):
+                return msg_data
             if getattr(self, "_in_jump_window", False):
                 if is_me:
                     self._in_jump_window = False

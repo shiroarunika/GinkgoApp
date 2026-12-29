@@ -288,6 +288,8 @@ _avatar_pruned = False
 
 
 def _avatar_dir() -> str:
+    if userdata is not None:
+        return os.path.join(userdata.DATA_DIR, "cache", "toast_avatars")
     return os.path.join(tempfile.gettempdir(), "GinkgoApp", "toast_avatars")
 
 

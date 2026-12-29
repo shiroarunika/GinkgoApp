@@ -9,6 +9,8 @@ import subprocess
 import sys
 import uuid
 
+from urllib.parse import urlsplit
+
 from build_vault_service import build
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,13 +18,26 @@ sys.path.insert(0, str(ROOT / "src"))
 from core.release_trust import publisher, verify_update
 
 
+def valid_timestamp_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(parts.hostname)
+        and not parts.username
+        and not parts.password
+        and not any(c.isspace() for c in url)
+    )
+
+
 def main():
     thumbprint = os.environ.get("GINKGO_SIGN_THUMBPRINT", "")
     timestamp = os.environ.get("GINKGO_TIMESTAMP_URL", "")
-    if not re.fullmatch("[A-Fa-f0-9]{40}", thumbprint) or not timestamp.startswith("https://"):
+    if not re.fullmatch("[A-Fa-f0-9]{40}", thumbprint) or not valid_timestamp_url(timestamp):
         raise SystemExit("Set GINKGO_SIGN_THUMBPRINT and GINKGO_TIMESTAMP_URL for an official build.")
     dist = ROOT / "dist_nuitka/main.dist"
     client = dist / "GinkgoApp.exe"
+    if not dist.is_dir() or not client.is_file():
+        raise SystemExit("Release build not found in dist_nuitka/main.dist. Run 03 Build Nuitka Release.bat first.")
     iscc = Path(os.environ.get("GINKGO_ISCC", str(Path(os.environ["ProgramFiles"]) / "Inno Setup 7/ISCC.exe")))
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
     tool = max(sdk.glob("*/x64/signtool.exe"), default=None)
@@ -35,10 +50,14 @@ def main():
         if path.suffix.lower() in {".key", ".pem", ".p12", ".pfx", ".pvk"} or path.name.lower() in {
                 "vault.dat", "secrets.dat", "ginkgovaultservice.exe"}:
             raise SystemExit("Unexpected private or stale build files in distribution.")
-    engine, = dist.rglob("_history_native*.pyd")
+    engines = list(dist.rglob("_history_native*.pyd"))
+    if len(engines) != 1:
+        raise SystemExit("Expected exactly one _history_native module in dist_nuitka/main.dist. Run 03 Build Nuitka Release.bat first.")
+    engine = engines[0]
     subprocess.run([sys.executable, "-B", "-c",
                     "import _history_native as h; raise SystemExit(h.BOUND_BUILD != 1)"],
                    cwd=engine.parent, check=True)
+    (dist / ".bound_build").write_text("bound\n", encoding="utf-8")
 
     def sign(path):
         subprocess.run([tool, "sign", "/sha1", thumbprint, "/fd", "SHA256", "/tr", timestamp,

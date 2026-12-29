@@ -4,8 +4,6 @@ from ctypes import wintypes
 import os
 import sys
 
-from data import userdata
-
 _hardened = False
 _hardening_status = {
     "active": False,
@@ -13,6 +11,78 @@ _hardening_status = {
     "mitigations": False,
     "dacl": False,
 }
+
+_UNSAFE_QT_ENV_VARS = (
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "QML_IMPORT_PATH",
+)
+
+
+def _log_ignored(action: str, exc: BaseException) -> None:
+    ud = sys.modules.get("data.userdata")
+    fn = getattr(ud, "log_ignored", None) if ud is not None else None
+    if callable(fn):
+        fn(action, exc)
+
+
+def _is_bound_build() -> bool:
+    ud = sys.modules.get("data.userdata")
+    if ud is not None and hasattr(ud, "BOUND_BUILD"):
+        return bool(ud.BOUND_BUILD)
+    if os.name != "nt" or not ("__compiled__" in globals() or getattr(sys, "frozen", False)):
+        return False
+    try:
+        from data import _history_native
+        return bool(getattr(_history_native, "BOUND_BUILD", False))
+    except Exception:
+        return False
+
+
+def _current_user_sid() -> str:
+    ud = sys.modules.get("data.userdata")
+    fn = getattr(ud, "_win_current_user_sid", None) if ud is not None else None
+    if callable(fn):
+        return str(fn() or "")
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        return ""
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return ""
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, 1, buf, needed.value, ctypes.byref(needed)):
+            return ""
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        sid_str = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)):
+            return ""
+        try:
+            return sid_str.value or ""
+        finally:
+            kernel32.LocalFree(sid_str)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _sanitize_runtime_env() -> None:
+    for name in _UNSAFE_QT_ENV_VARS:
+        os.environ.pop(name, None)
 
 # Process access rights (WinNT.h)
 _PROCESS_TERMINATE = 0x0001
@@ -49,7 +119,7 @@ def _apply_dll_search_hardening() -> bool:
             _LOAD_LIBRARY_SEARCH_APPLICATION_DIR | _LOAD_LIBRARY_SEARCH_SYSTEM32
         ))
     except Exception as exc:
-        userdata.log_ignored("process_hardening.dll_dirs", exc)
+        _log_ignored("process_hardening.dll_dirs", exc)
         return False
 
 
@@ -80,13 +150,13 @@ def _apply_mitigation_policies() -> bool:
             ok_any = True
         return ok_any
     except Exception as exc:
-        userdata.log_ignored("process_hardening.mitigations", exc)
+        _log_ignored("process_hardening.mitigations", exc)
         return False
 
 
 def _harden_process_dacl() -> bool:
     try:
-        user_sid = userdata._win_current_user_sid()
+        user_sid = _current_user_sid()
         if not user_sid:
             return False
 
@@ -147,7 +217,7 @@ def _harden_process_dacl() -> bool:
         finally:
             kernel32.LocalFree(sd)
     except Exception as exc:
-        userdata.log_ignored("process_hardening.dacl", exc)
+        _log_ignored("process_hardening.dacl", exc)
         return False
 
 
@@ -160,12 +230,13 @@ def harden_current_process(*, force: bool = False) -> dict:
     global _hardened
     if os.name != "nt":
         return dict(_hardening_status)
-    should_run = bool(force or userdata.BOUND_BUILD or os.environ.get("GINKGO_HARDEN_PROCESS") == "1")
+    should_run = bool(force or _is_bound_build() or os.environ.get("GINKGO_HARDEN_PROCESS") == "1")
     if not should_run:
         return dict(_hardening_status)
     if _hardened:
         return dict(_hardening_status)
 
+    _sanitize_runtime_env()
     dll_ok = _apply_dll_search_hardening()
     mit_ok = _apply_mitigation_policies()
     dacl_ok = _harden_process_dacl()
@@ -194,7 +265,7 @@ def apply_screen_capture_protection(hwnd: int, enabled: bool) -> bool:
         affinity = _WDA_EXCLUDEFROMCAPTURE if enabled else _WDA_NONE
         return bool(user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), affinity))
     except Exception as exc:
-        userdata.log_ignored("process_hardening.screen_capture", exc)
+        _log_ignored("process_hardening.screen_capture", exc)
         return False
 
 
@@ -208,7 +279,7 @@ def register_session_notifications(hwnd: int) -> bool:
         wtsapi32.WTSRegisterSessionNotification.restype = wintypes.BOOL
         return bool(wtsapi32.WTSRegisterSessionNotification(wintypes.HWND(hwnd), _NOTIFY_FOR_THIS_SESSION))
     except Exception as exc:
-        userdata.log_ignored("process_hardening.register_wts", exc)
+        _log_ignored("process_hardening.register_wts", exc)
         return False
 
 
@@ -221,4 +292,4 @@ def unregister_session_notifications(hwnd: int) -> None:
         wtsapi32.WTSUnRegisterSessionNotification.restype = wintypes.BOOL
         wtsapi32.WTSUnRegisterSessionNotification(wintypes.HWND(hwnd))
     except Exception as exc:
-        userdata.log_ignored("process_hardening.unregister_wts", exc)
+        _log_ignored("process_hardening.unregister_wts", exc)

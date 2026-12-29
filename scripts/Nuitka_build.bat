@@ -177,11 +177,21 @@ if not exist "%OUT_DIR%\config\config.conf"     echo [PERINGATAN] config\config.
 if not exist "%OUT_DIR%\about.json"             echo [PERINGATAN] about.json tidak ada di hasil build.
 if not exist "%OUT_DIR%\assets\icons\icon.ico"  echo [PERINGATAN] folder assets tidak ikut terbawa.
 
+if defined BOUND_FLAG (
+    > "%OUT_DIR%\.bound_build" echo bound
+) else (
+    if exist "%OUT_DIR%\.bound_build" del /f /q "%OUT_DIR%\.bound_build"
+)
+
 echo.
 echo ============================================================
 echo  Build Nuitka Selesai!
 echo  Hasil : %OUT_DIR%\%APP_NAME%.exe
-echo  Kirim/pindahkan SELURUH folder %OUT_DIR% ke PC lain.
+if defined BOUND_FLAG (
+    echo  Note  : Release ^(bound^) build requires the signed Release installer ^(Program Files + GinkgoVault^).
+) else (
+    echo  Kirim/pindahkan SELURUH folder %OUT_DIR% ke PC lain.
+)
 echo  Portable preferences use Roaming. Device data uses Local.
 if defined BOUND_FLAG (
     if not defined GINKGO_SIGN_THUMBPRINT goto :fail

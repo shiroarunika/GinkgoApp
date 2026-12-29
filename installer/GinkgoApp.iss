@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.00.2"
+  #define AppVersion "1.01.3"
 #endif
 #ifndef BuildTool
   #define BuildTool "nuitka"
@@ -31,6 +31,17 @@
   #define SourceDir "..\dist\GinkgoApp"
 #else
   #define SourceDir "..\dist_nuitka\main.dist"
+#endif
+
+; Prevent packaging a Release (BOUND_BUILD) binary into a Dev installer (or vice versa).
+#ifdef GinkgoBound
+  #if !FileExists(SourceDir + "\.bound_build")
+    #error "SourceDir is not a Release (bound) build. Run 03 Build Nuitka Release.bat first."
+  #endif
+#else
+  #if FileExists(SourceDir + "\.bound_build")
+    #error "SourceDir is a Release (bound) build and cannot be packaged as Dev. Run 01 Build Nuitka Dev.bat for Dev, or 06 Sign and Package Release.bat for Release."
+  #endif
 #endif
 
 [Setup]
@@ -92,7 +103,7 @@ Name: "rawviewer_app_addon"; Description: "Install as application and Add-ons"; 
 #ifdef GinkgoBound
 Source: "..\build\GinkgoVaultService.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: ".bound_build"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\about.json"; DestDir: "{app}"; Flags: ignoreversion
 ; Optional Raw Viewer binary installed for Add-on or Application + Add-ons modes.
 Source: "..\add-on\Raw Viewer.exe"; DestDir: "{app}\add-on"; Flags: ignoreversion; Tasks: rawviewer_addon or rawviewer_app_addon

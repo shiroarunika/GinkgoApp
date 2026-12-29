@@ -124,7 +124,9 @@ def _open_bound(blob):
             userdata.atomic_write_bytes(VAULT_FILE, session.envelope)
         return session
     except (OSError, InvalidToken) as exc:
-        raise VaultUnavailable("Cannot unlock the app-bound vault. Check GinkgoVault and the TPM.") from exc
+        detail = str(exc).strip()
+        msg = detail if detail else "Cannot unlock the app-bound vault. Check GinkgoVault and the TPM."
+        raise VaultUnavailable(msg) from exc
 
 
 def _load_or_create() -> Fernet | BoundVault:

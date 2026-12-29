@@ -28,7 +28,8 @@ if ($s.Status -ne 'Valid' -or !$s.SignerCertificate -or !$s.TimeStamperCertifica
 def require_update(actual, expected, product, description, candidate, current):
     if not expected or actual.lower() != expected.lower():
         raise ValueError("Publisher mismatch. Verify any change of signing key independently.")
-    if (product, description) != ("Ginkgo App", "Ginkgo App Setup"):
+    # Inno Setup pads fixed-length PE version strings with trailing spaces.
+    if ((product or "").rstrip(" \x00"), (description or "").rstrip(" \x00")) != ("Ginkgo App", "Ginkgo App Setup"):
         raise ValueError("Unexpected product or package type.")
     if candidate < current:
         raise ValueError("Older installer refused.")

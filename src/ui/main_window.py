@@ -677,6 +677,9 @@ class MainWindow(QMainWindow):
         self.activateWindow()
         self._apply_win11_rounded_corners()
         self.apply_screen_capture_protection()
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+            chat_app.restore_after_ram_wipe()
         if self.title_bar is not None:
             self.title_bar.sync_max_icon()
 
@@ -826,6 +829,9 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         self._install_win32_frame_styles()
         self._apply_win11_rounded_corners()
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+            chat_app.restore_after_ram_wipe()
         if self.title_bar is not None:
             self.title_bar.sync_max_icon()
 
@@ -887,6 +893,12 @@ class MainWindow(QMainWindow):
                     chat_app = getattr(self, "chat_app", None)
                     if chat_app is not None and hasattr(chat_app, "wipe_sensitive_ram"):
                         chat_app.wipe_sensitive_ram()
+                    return False, 0
+                if msg.message == 0x02B1 and msg.wParam == 0x8:
+                    if self.isVisible() and not self.isMinimized():
+                        chat_app = getattr(self, "chat_app", None)
+                        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+                            chat_app.restore_after_ram_wipe()
                     return False, 0
                 if msg.message == 0x0083 and msg.wParam:
                     if user32.IsZoomed(msg.hWnd):

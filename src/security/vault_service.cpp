@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <memory>
 #include <cstdio>
+#include <unordered_map>
 #include <tbs.h>
 
 namespace {
@@ -96,44 +97,92 @@ bool trustedClient(HANDLE pipe, Handle& client, ULONG* pidOut = nullptr) {
 }
 
 bool isClientDebugged(ULONG pid) {
-    if (!pid) return false;
+    if (!pid) return true;
     Handle proc(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid));
-    if (!proc.value) return false;
+    if (!proc.value) return true;
     BOOL debugged = FALSE;
-    return CheckRemoteDebuggerPresent(proc.value, &debugged) && debugged == TRUE;
+    if (!CheckRemoteDebuggerPresent(proc.value, &debugged)) return true;
+    return debugged == TRUE;
 }
 
-// Smooth token bucket: generous burst for normal chat/search/gallery, paced sustained bulk decrypts.
+bool clientHardeningActive(ULONG pid) {
+    if (!pid) return false;
+    using GetPolicyFn = BOOL(WINAPI*)(HANDLE, int, PVOID, SIZE_T);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto getPolicy = k32 ? reinterpret_cast<GetPolicyFn>(GetProcAddress(k32, "GetProcessMitigationPolicy")) : nullptr;
+    if (!getPolicy) return false;
+    Handle proc(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid));
+    if (!proc.value) return false;
+    DWORD extFlags = 0, imgFlags = 0;
+    constexpr int kExtPolicy = 6;   // ProcessExtensionPointDisablePolicy
+    constexpr int kImgPolicy = 10;  // ProcessImageLoadPolicy
+    if (!getPolicy(proc.value, kExtPolicy, &extFlags, sizeof extFlags)) return false;
+    if (!getPolicy(proc.value, kImgPolicy, &imgFlags, sizeof imgFlags)) return false;
+    return (extFlags & 0x1u) != 0 && (imgFlags & 0x7u) == 0x7u;
+}
+
+std::string currentImpersonatedSid() {
+    HANDLE rawToken = nullptr;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &rawToken)) return {};
+    Handle token(rawToken);
+    DWORD needed = 0;
+    GetTokenInformation(token.value, TokenUser, nullptr, 0, &needed);
+    if (!needed) return {};
+    std::vector<BYTE> buf(needed);
+    if (!GetTokenInformation(token.value, TokenUser, buf.data(), needed, &needed)) return {};
+    auto* user = reinterpret_cast<TOKEN_USER*>(buf.data());
+    LPSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidA(user->User.Sid, &sidStr) || !sidStr) return {};
+    std::string out(sidStr);
+    LocalFree(sidStr);
+    return out;
+}
+
+// Smooth thread-safe token bucket shared per user SID across all pipe connections.
 class DecryptLimiter {
+    std::mutex mtx_;
     double tokens_;
     double capacity_;
     double refill_per_ms_;
     ULONGLONG last_ms_;
 public:
-    explicit DecryptLimiter(double capacity = 8192.0, double per_second = 2048.0)
+    explicit DecryptLimiter(double capacity = 2048.0, double per_second = 512.0)
         : tokens_(capacity), capacity_(capacity), refill_per_ms_(per_second / 1000.0), last_ms_(GetTickCount64()) {}
 
     bool consume(double cost, HANDLE client, HANDLE stop) {
         if (cost <= 0.0) return true;
         if (cost > capacity_) cost = capacity_;
         for (;;) {
-            ULONGLONG now = GetTickCount64();
-            if (now > last_ms_) {
-                tokens_ = std::min(capacity_, tokens_ + double(now - last_ms_) * refill_per_ms_);
-                last_ms_ = now;
+            DWORD wait_ms = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ULONGLONG now = GetTickCount64();
+                if (now > last_ms_) {
+                    tokens_ = std::min(capacity_, tokens_ + double(now - last_ms_) * refill_per_ms_);
+                    last_ms_ = now;
+                }
+                if (tokens_ >= cost) {
+                    tokens_ -= cost;
+                    return true;
+                }
+                double deficit = cost - tokens_;
+                wait_ms = static_cast<DWORD>(std::min(250.0, std::max(5.0, deficit / refill_per_ms_)));
             }
-            if (tokens_ >= cost) {
-                tokens_ -= cost;
-                return true;
-            }
-            double deficit = cost - tokens_;
-            DWORD wait_ms = static_cast<DWORD>(std::min(250.0, std::max(5.0, deficit / refill_per_ms_)));
             if (client && WaitForSingleObject(client, 0) != WAIT_TIMEOUT) return false;
             if (stop && WaitForSingleObject(stop, wait_ms) != WAIT_TIMEOUT) return false;
             if (!stop) Sleep(wait_ms);
         }
     }
 };
+
+std::shared_ptr<DecryptLimiter> limiterForSid(const std::string& sid) {
+    static std::mutex mapMtx;
+    static std::unordered_map<std::string, std::shared_ptr<DecryptLimiter>> limiters;
+    std::lock_guard<std::mutex> lk(mapMtx);
+    auto& entry = limiters[sid];
+    if (!entry) entry = std::make_shared<DecryptLimiter>();
+    return entry;
+}
 
 std::string protect(HANDLE pipe, bool wrap, const std::string& value) {
     const char* label = pipe ? "GinkgoApp.vault.v1" : "GinkgoApp.service.v1";
@@ -236,6 +285,15 @@ std::string unlock(HANDLE pipe, const std::string& blob, Key32& key, bool (*dete
     return std::string("GVA1") + mode + protect(nullptr, true, mode + user);
 }
 
+unsigned countBatch(std::string_view input) {
+    std::string_view token;
+    unsigned count = 0;
+    while (!input.empty()) {
+        require(++count <= 128 && pop(input, token));
+    }
+    return count;
+}
+
 unsigned decryptBatch(const Key32& key, std::string_view input, std::string& out) {
     std::string_view token;
     unsigned count = 0;
@@ -274,14 +332,16 @@ void serve(HANDLE connection) {
         require(receive(connection, op, blob, 16384) && op == Open);
         // Inspect the process using the caller's access rights, then drop impersonation.
         ULONG clientPid = 0;
+        std::string userSid;
         require(ImpersonateNamedPipeClient(connection));
         bool authorized = trustedClient(connection, client, &clientPid);
+        if (authorized) userSid = currentImpersonatedSid();
         if (!RevertToSelf()) std::terminate();
-        require(authorized && !isClientDebugged(clientPid));
+        require(authorized && !userSid.empty() && !isClientDebugged(clientPid) && clientHardeningActive(clientPid));
         Key32 key;
         auto wrapped = unlock(connection, blob, key);
         require(sendFrame(connection, Open, wrapped.data(), wrapped.size()));
-        DecryptLimiter limiter;
+        auto limiter = limiterForSid(userSid);
         for (;;) {
             std::string data, out;
             Wipe wipeIn{data}, wipeOut{out};
@@ -289,15 +349,16 @@ void serve(HANDLE connection) {
             require(WaitForSingleObject(client.value, 0) == WAIT_TIMEOUT);
             if (op == Batch) {
                 require(!isClientDebugged(clientPid));
-                unsigned count = decryptBatch(key, data, out);
-                require(limiter.consume(double(count), client.value, stopEvent));
+                unsigned count = countBatch(data);
+                require(limiter->consume(double(count), client.value, stopEvent));
+                decryptBatch(key, data, out);
                 require(sendFrame(connection, Encrypted, out.data(), out.size()));
                 continue;
             }
             require(op == Encrypt || op == Decrypt);
             if (op == Decrypt) {
                 require(!isClientDebugged(clientPid));
-                require(limiter.consume(1.0, client.value, stopEvent));
+                require(limiter->consume(1.0, client.value, stopEvent));
             }
             bool ok = op == Encrypt
                 ? fernet_encrypt_evp(key, (BYTE*)data.data(), data.size(), out)

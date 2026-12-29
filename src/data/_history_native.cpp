@@ -865,9 +865,9 @@ public:
         encrypted_ = false;
     }
 
-    void set(const std::string& plain) {
+    bool set(const std::string& plain) {
         clear();
-        if (plain.empty()) return;
+        if (plain.empty()) return true;
         orig_len_ = plain.size();
         constexpr size_t kBlock = 16; // CRYPTPROTECTMEMORY_BLOCK_SIZE
         size_t padded = ((orig_len_ + kBlock - 1) / kBlock) * kBlock;
@@ -875,10 +875,10 @@ public:
         std::memcpy(buf_.data(), plain.data(), orig_len_);
         if (CryptProtectMemory(buf_.data(), static_cast<DWORD>(buf_.size()), CRYPTPROTECTMEMORY_SAME_PROCESS)) {
             encrypted_ = true;
-        } else {
-            buf_.resize(orig_len_);
-            encrypted_ = false;
+            return true;
         }
+        clear();
+        return false;
     }
 
     bool decrypt_to(std::string& out) const {
@@ -1143,7 +1143,7 @@ struct HistoryEngine {
         if (!blob || blen <= 0) return false;
         std::string plain;
         bool ok = fernet_decrypt_evp(key, blob, (size_t)blen, plain);
-        if (ok) out.json.set(plain);
+        if (ok) ok = out.json.set(plain);
         secure_zero(plain.data(), plain.size());
         return ok;
     }
@@ -2030,15 +2030,190 @@ struct HistoryEngine {
 };
 
 // =========================================================================
+// 4b. Protected Native RAM Store for Ephemeral (Incognito) Chats
+// =========================================================================
+
+struct EphemeralRow {
+    std::string msg_id;
+    ProtectedText json;
+
+    EphemeralRow() = default;
+    EphemeralRow(EphemeralRow&&) noexcept = default;
+    EphemeralRow& operator=(EphemeralRow&&) noexcept = default;
+    EphemeralRow(const EphemeralRow&) = delete;
+    EphemeralRow& operator=(const EphemeralRow&) = delete;
+    ~EphemeralRow() {
+        if (!msg_id.empty()) secure_zero(msg_id.data(), msg_id.size());
+    }
+};
+
+struct EphemeralStore {
+    std::mutex mtx;
+    std::unordered_map<std::string, std::vector<EphemeralRow>> chats;
+
+    bool append(const std::string& target_id, const std::string& msg_id, const std::string& plain_json,
+                bool& has_prev_out, std::string& prev_json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        has_prev_out = false;
+        prev_json_out.clear();
+        EphemeralRow row;
+        row.msg_id = msg_id;
+        if (!row.json.set(plain_json)) return false;
+        auto& vec = chats[target_id];
+        if (!vec.empty()) has_prev_out = vec.back().json.decrypt_to(prev_json_out);
+        vec.push_back(std::move(row));
+        return true;
+    }
+
+    void messages(const std::string& target_id, std::vector<std::string>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return;
+        out.reserve(it->second.size());
+        std::string plain;
+        for (const auto& r : it->second) {
+            if (r.json.decrypt_to(plain)) out.push_back(std::move(plain));
+            plain.clear();
+        }
+    }
+
+    int64_t count(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        return (it == chats.end()) ? 0 : (int64_t)it->second.size();
+    }
+
+    bool find(const std::string& target_id, const std::string& msg_id, bool newest_first, std::string& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end() || msg_id.empty()) return false;
+        const auto& vec = it->second;
+        if (newest_first) {
+            for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+                if (rit->msg_id == msg_id) return rit->json.decrypt_to(out);
+            }
+        } else {
+            for (const auto& r : vec) {
+                if (r.msg_id == msg_id) return r.json.decrypt_to(out);
+            }
+        }
+        return false;
+    }
+
+    bool find_any(const std::string& msg_id, std::string& tid_out, std::string& json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        tid_out.clear();
+        json_out.clear();
+        if (msg_id.empty()) return false;
+        for (const auto& kv : chats) {
+            for (auto rit = kv.second.rbegin(); rit != kv.second.rend(); ++rit) {
+                if (rit->msg_id == msg_id) {
+                    tid_out = kv.first;
+                    return rit->json.decrypt_to(json_out);
+                }
+            }
+        }
+        return false;
+    }
+
+    bool update(const std::string& target_id, const std::string& old_mid, const std::string& old_json,
+                const std::string& new_mid, const std::string& new_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return false;
+        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+            bool matched = !old_mid.empty() ? (rit->msg_id == old_mid)
+                                            : (!old_json.empty() && rit->json.equals_plain(old_json));
+            if (matched) {
+                if (!rit->json.set(new_json)) return false;
+                rit->msg_id = new_mid;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool remove(const std::string& target_id, const std::string& msg_id, const std::string& match_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return false;
+        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+            bool matched = !msg_id.empty() ? (rit->msg_id == msg_id)
+                                           : (!match_json.empty() && rit->json.equals_plain(match_json));
+            if (matched) {
+                it->second.erase(std::next(rit).base());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool remove_chat(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        return chats.erase(target_id) > 0;
+    }
+
+    bool rename_chat(const std::string& old_id, const std::string& new_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(old_id);
+        if (it == chats.end()) return false;
+        auto& dst = chats[new_id];
+        for (auto& r : it->second) dst.push_back(std::move(r));
+        chats.erase(it);
+        return true;
+    }
+
+    void search(const std::string& target_id, const std::string& query, bool fuzzy, std::vector<std::string>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end() || query.empty()) return;
+        CompiledQuery cq(query, fuzzy);
+        if (cq.q.empty()) return;
+        std::string plain, mtype;
+        std::vector<int> prev, curr;
+        for (const auto& r : it->second) {
+            if (!r.json.decrypt_to(plain)) continue;
+            std::string searchable = extract_searchable_from_json(plain, mtype);
+            if (cq.match(searchable, prev, curr)) out.push_back(plain);
+            secure_zero(plain.data(), plain.size());
+            plain.clear();
+        }
+    }
+
+    void stats(size_t& chat_cnt, size_t& msg_cnt, bool& all_protected) {
+        std::lock_guard<std::mutex> lk(mtx);
+        chat_cnt = chats.size();
+        msg_cnt = 0;
+        all_protected = false;
+        for (const auto& kv : chats) {
+            for (const auto& r : kv.second) {
+                msg_cnt++;
+                if (r.json.is_encrypted()) all_protected = true;
+            }
+        }
+    }
+};
+
+// =========================================================================
 // 5. Python C-API Bindings
 // =========================================================================
 
 constexpr const char* CAP_ENGINE = "ginkgo.data.HistoryEngine";
+constexpr const char* CAP_EPHEMERAL = "ginkgo.data.EphemeralStore";
 
 static void engine_dtor(PyObject* cap) {
     auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
     if (!eng) { PyErr_Clear(); return; }
     delete eng;
+}
+
+static void ephemeral_dtor(PyObject* cap) {
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) { PyErr_Clear(); return; }
+    delete store;
 }
 
 static PyObject* py_fernet_encrypt(PyObject*, PyObject* args) {
@@ -2803,6 +2978,191 @@ static PyObject* py_engine_close(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+static PyObject* py_ephemeral_new(PyObject*, PyObject*) {
+    auto store = std::make_unique<EphemeralStore>();
+    PyObject* cap = PyCapsule_New(store.get(), CAP_EPHEMERAL, ephemeral_dtor);
+    if (!cap) return nullptr;
+    store.release();
+    return cap;
+}
+
+static PyObject* py_ephemeral_append(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    bool has_prev = false, ok = false;
+    std::string prev_js, target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->append(target, mid, js, has_prev, prev_js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    if (!ok) {
+        secure_zero(prev_js.data(), prev_js.size());
+        PyErr_SetString(PyExc_OSError, "CryptProtectMemory failed for ephemeral message");
+        return nullptr;
+    }
+    if (!has_prev) Py_RETURN_NONE;
+    PyObject* d = json_parse_dict(prev_js);
+    secure_zero(prev_js.data(), prev_js.size());
+    if (!d) Py_RETURN_NONE;
+    return d;
+}
+
+static PyObject* py_ephemeral_messages(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::vector<std::string> rows;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    store->messages(target, rows);
+    Py_END_ALLOW_THREADS
+    return build_dict_list(rows);
+}
+
+static PyObject* py_ephemeral_count(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyLong_FromLongLong((long long)store->count(tid));
+}
+
+static PyObject* py_ephemeral_find(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *mid;
+    int newest_first = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &mid, &newest_first)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string js, target(tid), m(mid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->find(target, m, newest_first != 0, js);
+    Py_END_ALLOW_THREADS
+    if (!ok) Py_RETURN_NONE;
+    PyObject* d = json_parse_dict(js);
+    secure_zero(js.data(), js.size());
+    if (!d) Py_RETURN_NONE;
+    return d;
+}
+
+static PyObject* py_ephemeral_find_any(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* mid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &mid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string tid, js, m(mid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->find_any(m, tid, js);
+    Py_END_ALLOW_THREADS
+    if (!ok) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* d = json_parse_dict(js);
+    secure_zero(js.data(), js.size());
+    if (!d) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* res = Py_BuildValue("(sO)", tid.c_str(), d);
+    Py_DECREF(d);
+    return res;
+}
+
+static PyObject* py_ephemeral_update(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char *tid, *old_mid, *old_js = "";
+    Py_ssize_t old_js_len = 0;
+    if (!PyArg_ParseTuple(args, "Ossy#O", &cap, &tid, &old_mid, &old_js, &old_js_len, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid), omid(old_mid ? old_mid : ""), ojs(old_js ? old_js : "", (size_t)old_js_len);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->update(target, omid, ojs, mid, js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    secure_zero(ojs.data(), ojs.size());
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_remove(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->remove(target, mid, js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_delete(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyBool_FromLong(store->remove_chat(tid) ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_rename(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *old_id, *new_id;
+    if (!PyArg_ParseTuple(args, "Oss", &cap, &old_id, &new_id)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyBool_FromLong(store->rename_chat(old_id, new_id) ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_search(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *query;
+    int fuzzy = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &query, &fuzzy)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::vector<std::string> hits;
+    std::string target(tid), q(query);
+    Py_BEGIN_ALLOW_THREADS
+    store->search(target, q, fuzzy != 0, hits);
+    Py_END_ALLOW_THREADS
+    return build_dict_list(hits);
+}
+
+static PyObject* py_ephemeral_stats(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    size_t chats = 0, msgs = 0;
+    bool prot = false;
+    store->stats(chats, msgs, prot);
+    return Py_BuildValue("{s:K,s:K,s:O}",
+                         "chats", (unsigned long long)chats,
+                         "messages", (unsigned long long)msgs,
+                         "ram_protected", prot ? Py_True : Py_False);
+}
+
 static PyMethodDef kMethods[] = {
     {"vault_call", py_vault_call, METH_VARARGS, "Use the authenticated Windows vault service."},
     {"vault_status", py_vault_status, METH_NOARGS, "Return live bound vault IPC session state."},
@@ -2810,6 +3170,18 @@ static PyMethodDef kMethods[] = {
     {"fernet_decrypt", py_fernet_decrypt, METH_VARARGS, "OpenSSL EVP AES-128-CBC + HMAC-SHA256 Fernet decrypt."},
     {"json_loads", py_json_loads, METH_VARARGS, "Native C++17 RFC 8259 JSON parser to Python objects."},
     {"json_dumps", py_json_dumps, METH_VARARGS, "Native C++17 compact UTF-8 JSON serializer."},
+    {"ephemeral_new", py_ephemeral_new, METH_NOARGS, "Create a CryptProtectMemory-backed ephemeral RAM store."},
+    {"ephemeral_append", py_ephemeral_append, METH_VARARGS, "Append an encrypted ephemeral message."},
+    {"ephemeral_messages", py_ephemeral_messages, METH_VARARGS, "Return decrypted ephemeral messages for target_id."},
+    {"ephemeral_count", py_ephemeral_count, METH_VARARGS, "Return ephemeral message count for target_id."},
+    {"ephemeral_find", py_ephemeral_find, METH_VARARGS, "Find ephemeral message by msg_id."},
+    {"ephemeral_find_any", py_ephemeral_find_any, METH_VARARGS, "Find ephemeral message across all ephemeral chats."},
+    {"ephemeral_update", py_ephemeral_update, METH_VARARGS, "Update an encrypted ephemeral message."},
+    {"ephemeral_remove", py_ephemeral_remove, METH_VARARGS, "Remove an encrypted ephemeral message."},
+    {"ephemeral_delete", py_ephemeral_delete, METH_VARARGS, "Securely wipe all ephemeral messages for target_id."},
+    {"ephemeral_rename", py_ephemeral_rename, METH_VARARGS, "Rename an ephemeral target_id."},
+    {"ephemeral_search", py_ephemeral_search, METH_VARARGS, "Search encrypted ephemeral messages in native C++."},
+    {"ephemeral_stats", py_ephemeral_stats, METH_VARARGS, "Return ephemeral RAM store stats."},
     {"engine_open", py_engine_open, METH_VARARGS, "Open native SQLite + OpenSSL EVP history engine."},
     {"engine_set_active", py_engine_set_active, METH_VARARGS, "Set active peer (protected from RAM cache eviction)."},
     {"engine_get_recent", py_engine_get_recent, METH_VARARGS, "Load/return recent messages (default 15) as dicts from native cache/SQLite."},

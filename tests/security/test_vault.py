@@ -227,3 +227,85 @@ while time.monotonic() < end and not Path({str(stop_file)!r}).exists():
             finally:
                 stop_file.write_text("1", encoding="utf-8")
                 child.wait(timeout=5)
+
+    def test_hardening_runs_before_userdata_and_sanitizes_qt_env(self):
+        with tempfile.TemporaryDirectory() as profile:
+            env = dict(
+                os.environ,
+                PYTHONPATH=str(ROOT / "src"),
+                GINKGO_DATA_DIR=profile,
+                GINKGO_HARDEN_PROCESS="1",
+                QT_PLUGIN_PATH=r"C:\Temp\evil_plugins",
+                QT_QPA_PLATFORM_PLUGIN_PATH=r"C:\Temp\evil_qpa",
+            )
+            subprocess.run(
+                [sys.executable, "-B", "-c", """
+import os, sys
+from core import process_hardening
+assert "data.userdata" not in sys.modules
+st = process_hardening.harden_current_process()
+assert "data.userdata" not in sys.modules
+if os.name == "nt":
+    assert st["active"] is True
+    assert "QT_PLUGIN_PATH" not in os.environ
+    assert "QT_QPA_PLATFORM_PLUGIN_PATH" not in os.environ
+"""],
+                cwd=ROOT,
+                env=env,
+                check=True,
+                timeout=30,
+            )
+
+    def test_bound_vault_diagnostics(self):
+        sys.path.insert(0, str(ROOT / "src"))
+        from core import bound_vault
+        expected = bound_vault._expected_installed_exe()
+        msg_path = bound_vault.diagnose_unavailable(exe_path=r"G:\dev\dist_nuitka\main.dist\GinkgoApp.exe", service_state="missing")
+        self.assertIn("cannot run from", msg_path)
+        self.assertIn("01 Build Nuitka Dev.bat", msg_path)
+        msg_missing = bound_vault.diagnose_unavailable(exe_path=expected, service_state="missing")
+        self.assertIn("not installed", msg_missing)
+        msg_stopped = bound_vault.diagnose_unavailable(exe_path=expected, service_state="stopped")
+        self.assertIn("stopped", msg_stopped)
+        msg_denied = bound_vault.diagnose_unavailable(exe_path=expected, service_state="running")
+        self.assertIn("denied access", msg_denied)
+
+    def test_ephemeral_incognito_ram_protected_and_survives_cache_wipe(self):
+        self.run_isolated("""
+from ui.chat.history import HistoryManager
+mgr = HistoryManager()
+tid = "INCOGNITO-sess1"
+mgr.append(tid, {"msg_id": "i1", "type": "text", "content": "secret incognito 1", "epoch": 100.0})
+prev = mgr.append(tid, {"msg_id": "i2", "type": "text", "content": "secret incognito 2", "epoch": 101.0})
+assert prev is not None and prev["msg_id"] == "i1"
+st = mgr.cache_stats()
+assert st["ephemeral_chats"] == 1 and st["ephemeral_messages"] == 2
+assert st["ephemeral_ram_protected"] is True
+assert len(mgr.search_messages(tid, "incognito 2")) == 1
+m2 = mgr.find_message(tid, "i2")
+assert m2 is not None and m2["content"] == "secret incognito 2"
+mgr.update_message(tid, m2, {"status": "delivered"})
+assert mgr.find_message(tid, "i2")["status"] == "delivered"
+mgr.wipe_ram_cache(include_active=True)
+assert [m["content"] for m in mgr.cached_messages(tid)] == ["secret incognito 1", "secret incognito 2"]
+assert mgr.remove(tid, {"msg_id": "i1"}) is True
+assert mgr.cached_message_count(tid) == 1
+assert mgr.delete(tid) is True
+assert mgr.cached_message_count(tid) == 0
+mgr.stop()
+""")
+
+    def test_notification_context_default_off_and_avatar_in_data_dir(self):
+        self.run_isolated("""
+import configparser, os
+from pathlib import Path
+from config import reader
+from utils import notif_helper
+cfg = configparser.ConfigParser(interpolation=None)
+cfg.read(Path("config/config.conf"), encoding="utf-8")
+assert cfg.getboolean("notification", "show_context") is False
+assert reader.get_show_notification_context() is False
+av_dir = os.path.normcase(os.path.abspath(notif_helper._avatar_dir()))
+data_dir = os.path.normcase(os.path.abspath(userdata.DATA_DIR))
+assert os.path.commonpath([av_dir, data_dir]) == data_dir
+""")

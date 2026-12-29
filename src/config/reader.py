@@ -682,7 +682,7 @@ def _set_notification_option(key: str, value: str):
 
 def get_show_notification_context() -> bool:
     try:
-        return config.getboolean('notification', 'show_context', fallback=True)
+        return config.getboolean('notification', 'show_context', fallback=False)
     except Exception:
         return False
 
