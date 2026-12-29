@@ -134,6 +134,16 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
             return ""
         return net.get_peers().get(peer_id, {}).get("username", "")
 
+    def wipe_sensitive_ram(self) -> int:
+        history = getattr(self, "history", None)
+        if history is None or not hasattr(history, "wipe_ram_cache"):
+            return 0
+        try:
+            return int(history.wipe_ram_cache(include_active=True))
+        except Exception as exc:
+            _log_warning("wipe_sensitive_ram | Failed to wipe chat RAM cache", exc)
+            return 0
+
     def start_network(self):
         if self._network_started:
             return

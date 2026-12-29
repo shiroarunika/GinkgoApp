@@ -61,6 +61,12 @@ class HistoryManager:
         evicted, _ram = self._store.evict(ttl_sec=ttl, max_ram_bytes=cap)
         return int(evicted)
 
+    def wipe_ram_cache(self, include_active: bool = True) -> int:
+        self.flush()
+        with self._io_lock:
+            evicted, _ram = self._store.wipe_cache(include_active=include_active)
+            return int(evicted)
+
     def cache_stats(self) -> dict:
         return self._store.stats()
 

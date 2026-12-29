@@ -9,18 +9,27 @@ import time
 
 from data.handled_log import log_handled as _log_handled
 
-APP_DIR_NAME = "GinkgoApp"
+BOUND_BUILD = False
+if os.name == "nt" and ("__compiled__" in globals() or getattr(sys, "frozen", False)):
+    from data import _history_native
+    BOUND_BUILD = bool(getattr(_history_native, "BOUND_BUILD", False))
+APP_DIR_NAME = "GinkgoApp" if BOUND_BUILD or os.environ.get("GINKGO_DATA_DIR") else "GinkgoApp-Dev"
 
 
-def _compute_data_dir() -> str:
+def _profile_dirs():
     override = os.environ.get("GINKGO_DATA_DIR")
-    if override:
-        return os.path.abspath(override)
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    return os.path.join(base, APP_DIR_NAME)
+    if override and not BOUND_BUILD:
+        base = os.path.abspath(override)
+        return base, os.path.join(base, "roaming")
+    if os.name == "nt":
+        from data.profile_migration import known_folder
+        return tuple(str(known_folder(local) / APP_DIR_NAME) for local in (True, False))
+    base = os.path.join(os.path.expanduser("~"), APP_DIR_NAME)
+    return base, os.path.join(base, "roaming")
 
 
-DATA_DIR = _compute_data_dir()
+DATA_DIR, ROAMING_DIR = _profile_dirs()
+DEVICE_FILE = os.path.join(DATA_DIR, "device.conf")
 
 
 def _documents_dir() -> str:
@@ -54,7 +63,7 @@ def _documents_dir() -> str:
 
 def default_download_dir() -> str:
     fallback = os.path.join(DATA_DIR, "downloads")
-    if os.environ.get("GINKGO_DATA_DIR"):
+    if os.environ.get("GINKGO_DATA_DIR") and not BOUND_BUILD:
         return fallback
     target = os.path.join(_documents_dir(), APP_DIR_NAME)
     try:
@@ -86,27 +95,35 @@ def _usable_dir(path: str) -> bool:
         return False
 
 
+def _inside_roaming(path):
+    try:
+        root = os.path.normcase(os.path.realpath(ROAMING_DIR))
+        return os.path.commonpath([os.path.normcase(os.path.realpath(path)), root]) == root
+    except ValueError:
+        return False
+
+
 def _compute_download_dir() -> str:
     global _download_warning
     custom = _stored_download_dir()
     if custom:
-        if os.path.isabs(custom) and _usable_dir(custom):
+        if os.path.isabs(custom) and not _inside_roaming(custom) and _usable_dir(custom):
             return os.path.abspath(custom)
         _download_warning = (f"The folder for saved files ({custom}) is not available, so the default folder "
                              "is used. You can choose another one in Data Management.")
     return default_download_dir()
 
 
-CONFIG_FILE = os.path.join(DATA_DIR, "config.conf")
-THEME_FILE = os.path.join(DATA_DIR, "theme.json")
-THEMES_DIR = os.path.join(DATA_DIR, "themes")
+CONFIG_FILE = os.path.join(ROAMING_DIR, "config.conf")
+THEME_FILE = os.path.join(ROAMING_DIR, "theme.json")
+THEMES_DIR = os.path.join(ROAMING_DIR, "themes")
 SECRETS_FILE = os.path.join(DATA_DIR, "secrets.conf")
 PEERS_FILE = os.path.join(DATA_DIR, "peers.json")
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 MY_PROFILE_DIR = os.path.join(DATA_DIR, "profile")
 PEER_PHOTO_DIR = os.path.join(DATA_DIR, "peer_photos")
 DEFAULT_AVATAR_DIR = os.path.join(DATA_DIR, "default_avatars")
-DOWNLOAD_DIR = _compute_download_dir()
+
 CLIPBOARD_DIR = os.path.join(DATA_DIR, "clipboard")
 VOICE_DIR = os.path.join(DATA_DIR, "voicenotes")
 NOTIF_SOUND_DIR = os.path.join(DATA_DIR, "notification_sounds")
@@ -117,7 +134,7 @@ TRANSFERS_DIR = os.path.join(DATA_DIR, "transfers")
 MIGRATION_MARKER = os.path.join(DATA_DIR, ".legacy_migrated")
 FIXED_GROUPS_FILE = os.path.join(DATA_DIR, "fixed_groups.json")
 
-_ALL_DIRS = (DATA_DIR, THEMES_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DEFAULT_AVATAR_DIR, DOWNLOAD_DIR,
+_ALL_DIRS = (DATA_DIR, THEMES_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DEFAULT_AVATAR_DIR,
              CLIPBOARD_DIR, VOICE_DIR, NOTIF_SOUND_DIR, CALL_RINGTONE_DIR, LOG_DIR, TRANSFERS_DIR)
 
 
@@ -215,12 +232,11 @@ def restrict_dir_permissions(path: str) -> bool:
 
 
 def ensure_dirs():
-    for d in _ALL_DIRS:
+    for d in (*_ALL_DIRS, DOWNLOAD_DIR):
         os.makedirs(d, exist_ok=True)
     restrict_dir_permissions(DATA_DIR)
 
 
-ensure_dirs()
 
 MAX_LOG_BYTES = 1024 * 1024
 LOG_BACKUPS = 2
@@ -312,8 +328,7 @@ def add_notice(msg: str):
         _notices.append(msg)
 
 
-if _download_warning:
-    add_notice(_download_warning)
+
 
 
 def pop_notices() -> list:
@@ -364,6 +379,8 @@ def atomic_copy(src: str, dst: str):
 def set_download_dir(path: str) -> str:
     global DOWNLOAD_DIR
     path = os.path.abspath(path)
+    if _inside_roaming(path):
+        raise OSError("Choose a download folder outside GinkgoApp roaming settings.")
     os.makedirs(path, exist_ok=True)
     fd, probe = tempfile.mkstemp(dir=path, prefix=".ginkgo-write-test-")
     os.close(fd)
@@ -516,3 +533,24 @@ def migrate_legacy(resource_base: str, legacy_secrets_dirs=()):
         log_ignored("migrate_legacy", _exc)
     if moved:
         log("[INFO] Migrated from the old location: " + ", ".join(moved))
+
+
+def _initialize_profile():
+    from data.profile_migration import migrate, _check
+    from pathlib import Path
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    _check(Path(DATA_DIR))
+    if os.name == "nt" and (BOUND_BUILD or not os.environ.get("GINKGO_DATA_DIR")):
+        restrict_dir_permissions(DATA_DIR)
+        from data.profile_migration import verify_profile
+        migrate(ROAMING_DIR, DATA_DIR, atomic_write_text,
+                lambda root: verify_profile(root, bound=BOUND_BUILD))
+    os.makedirs(ROAMING_DIR, exist_ok=True)
+    return _compute_download_dir()
+
+
+DOWNLOAD_DIR = _initialize_profile()
+ensure_dirs()
+if _download_warning:
+    add_notice(_download_warning)

@@ -1,0 +1,66 @@
+// Test only. No service registration, machine keys, or production profile access.
+#define main vaultServiceEntry
+#include "../../src/security/vault_service.cpp"
+#undef main
+#include <iostream>
+
+int main() {
+    try {
+        auto name = std::wstring(LR"(\\.\pipe\Ginkgo.Unit.)") + std::to_wstring(GetCurrentProcessId());
+        Handle server(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 1000, nullptr));
+        require(server.value != INVALID_HANDLE_VALUE);
+        Handle user(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr));
+        require(user.value != INVALID_HANDLE_VALUE);
+        Handle process(nullptr);
+        require(!trustedClient(server.value, process));
+        require(sendFrame(user.value, Open, "test", 4));
+        std::string request;
+        uint32_t operation = 0;
+        require(receive(server.value, operation, request) && operation == Open);
+        auto noTpm = [] { return false; };
+        Key32 created, restored;
+        auto blob = unlock(server.value, "", created, noTpm);
+        require(blob.compare(0, 5, "GVA1S") == 0);
+        require(unlock(server.value, blob, restored, noTpm) == blob);
+        require(ct_equal32(created.b.data(), restored.b.data()));
+        auto legacy = protect(server.value, true, b64url_encode(created.b.data(), 32));
+        Key32 migrated;
+        auto converted = unlock(server.value, "DPAPI1:" + legacy, migrated, noTpm);
+        require(ct_equal32(created.b.data(), migrated.b.data()) && converted.substr(0,5) == "GVA1S");
+        blob[4] = 'T';
+        bool rejected = false;
+        try { unlock(server.value, blob, restored, noTpm); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected);
+        std::string batch, response;
+        for (int i = 0; i < 128; ++i) {
+            std::string token;
+            require(fernet_encrypt_evp(created, (const BYTE*)"chat", 4, token));
+            vaultipc::append(batch, token.data(), DWORD(token.size()));
+        }
+        require(decryptBatch(restored, batch, response) == 128);
+        std::string_view frame(response), part;
+        for (int i = 0; i < 128; ++i) require(vaultipc::pop(frame, part) && part == "chat");
+        require(frame.empty());
+        require(!isClientDebugged(GetCurrentProcessId()));
+        DecryptLimiter limiter(64.0, 2000.0);
+        require(limiter.consume(32.0, nullptr, nullptr));
+        require(limiter.consume(32.0, nullptr, nullptr));
+        require(limiter.consume(10.0, nullptr, nullptr));
+        std::cout << "OK: unsigned process rejected, DPAPI wrap, legacy migration, mode integrity, batch 128, rate limiter\n";
+        if (hasTpm2()) {
+            PlatformKey ephemeral;
+            ephemeral.create(nullptr);
+            std::string synthetic(32, 'x');
+            auto encrypted = ephemeral.transform(true, synthetic);
+            require(ephemeral.transform(false, encrypted) == synthetic);
+            std::cout << "OK: ephemeral TPM 2.0 round trip\n";
+        }
+        return 0;
+    } catch (...) {
+        std::cerr << "Native vault test failed. Win32 code " << GetLastError() << '\n';
+        return 1;
+    }
+}

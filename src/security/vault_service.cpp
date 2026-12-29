@@ -1,0 +1,368 @@
+// Installed next to the signed client in a protected Program Files directory.
+#define GINKGO_SERVICE
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include "vault_pipe.hpp"
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <ncrypt.h>
+#include <sddl.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <winsvc.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <vector>
+#include <thread>
+#include <atomic>
+#include <stdexcept>
+#include <memory>
+#include <cstdio>
+#include <tbs.h>
+
+namespace {
+#include "fernet.hpp"
+using namespace vaultipc;
+#ifndef GINKGO_CLIENT_HASH
+#define GINKGO_CLIENT_HASH ""
+#endif
+
+void require(bool ok) {
+    if (!ok) throw std::runtime_error("Vault operation refused");
+}
+struct Handle {
+    HANDLE value;
+    explicit Handle(HANDLE h) : value(h) {}
+    Handle(const Handle&) = delete;
+    ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+struct Wipe {
+    std::string& value;
+    ~Wipe() { secure_zero(value.data(), value.size()); }
+};
+
+bool trustedClient(HANDLE pipe, Handle& client, ULONG* pidOut = nullptr) {
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid)) return false;
+    if (pidOut) *pidOut = pid;
+    client.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!client.value) return false;
+    wchar_t image[32768], service[32768];
+    DWORD count = 32768;
+    if (!QueryFullProcessImageNameW(client.value, 0, image, &count) ||
+        !GetModuleFileNameW(nullptr, service, 32768)) return false;
+    std::wstring path(service);
+    path.resize(path.find_last_of(L'\\') + 1);
+    path += L"GinkgoApp.exe";
+    if (_wcsicmp(path.c_str(), image)) return false;
+    // The release build pins the exact Authenticode-signed image, including its version.
+    Handle file(CreateFileW(image, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) return false;
+    BYTE digest[32]{};
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) return false;
+    bool ok = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0;
+    BYTE buffer[65536];
+    while (ok) {
+        DWORD n = 0;
+        ok = ReadFile(file.value, buffer, sizeof buffer, &n, nullptr);
+        if (!ok || !n) break;
+        ok = BCryptHashData(hash, buffer, n, 0) == 0;
+    }
+    ok = ok && BCryptFinishHash(hash, digest, sizeof digest, 0) == 0;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    char hex[65]{};
+    for (int i = 0; i < 32; ++i) std::snprintf(hex + i*2, 3, "%02x", digest[i]);
+    if (!ok || strcmp(hex, GINKGO_CLIENT_HASH)) return false;
+    WINTRUST_FILE_INFO target{};
+    target.cbStruct = sizeof target;
+    target.pcwszFilePath = image;
+    target.hFile = file.value;
+    WINTRUST_DATA trust{};
+    trust.cbStruct = sizeof trust;
+    trust.dwUIChoice = WTD_UI_NONE;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.pFile = &target;
+    trust.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    return WinVerifyTrust(nullptr, &policy, &trust) == ERROR_SUCCESS;
+}
+
+bool isClientDebugged(ULONG pid) {
+    if (!pid) return false;
+    Handle proc(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid));
+    if (!proc.value) return false;
+    BOOL debugged = FALSE;
+    return CheckRemoteDebuggerPresent(proc.value, &debugged) && debugged == TRUE;
+}
+
+// Smooth token bucket: generous burst for normal chat/search/gallery, paced sustained bulk decrypts.
+class DecryptLimiter {
+    double tokens_;
+    double capacity_;
+    double refill_per_ms_;
+    ULONGLONG last_ms_;
+public:
+    explicit DecryptLimiter(double capacity = 8192.0, double per_second = 2048.0)
+        : tokens_(capacity), capacity_(capacity), refill_per_ms_(per_second / 1000.0), last_ms_(GetTickCount64()) {}
+
+    bool consume(double cost, HANDLE client, HANDLE stop) {
+        if (cost <= 0.0) return true;
+        if (cost > capacity_) cost = capacity_;
+        for (;;) {
+            ULONGLONG now = GetTickCount64();
+            if (now > last_ms_) {
+                tokens_ = std::min(capacity_, tokens_ + double(now - last_ms_) * refill_per_ms_);
+                last_ms_ = now;
+            }
+            if (tokens_ >= cost) {
+                tokens_ -= cost;
+                return true;
+            }
+            double deficit = cost - tokens_;
+            DWORD wait_ms = static_cast<DWORD>(std::min(250.0, std::max(5.0, deficit / refill_per_ms_)));
+            if (client && WaitForSingleObject(client, 0) != WAIT_TIMEOUT) return false;
+            if (stop && WaitForSingleObject(stop, wait_ms) != WAIT_TIMEOUT) return false;
+            if (!stop) Sleep(wait_ms);
+        }
+    }
+};
+
+std::string protect(HANDLE pipe, bool wrap, const std::string& value) {
+    const char* label = pipe ? "GinkgoApp.vault.v1" : "GinkgoApp.service.v1";
+    DATA_BLOB entropy{DWORD(strlen(label)), (BYTE*)label};
+    DATA_BLOB input{DWORD(value.size()), (BYTE*)value.data()}, result{};
+    if (pipe) require(ImpersonateNamedPipeClient(pipe));
+    BOOL ok = wrap ? CryptProtectData(&input, L"GinkgoApp", &entropy, nullptr, nullptr,
+                                      CRYPTPROTECT_UI_FORBIDDEN, &result)
+                   : CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
+                                        CRYPTPROTECT_UI_FORBIDDEN, &result);
+    if (pipe && !RevertToSelf()) std::terminate();
+    require(ok);
+    std::string bytes((char*)result.pbData, result.cbData);
+    secure_zero(result.pbData, result.cbData);
+    LocalFree(result.pbData);
+    return bytes;
+}
+
+struct PlatformKey {
+    NCRYPT_PROV_HANDLE provider = 0;
+    NCRYPT_KEY_HANDLE key = 0;
+    ~PlatformKey() {
+        if (key) NCryptFreeObject(key);
+        if (provider) NCryptFreeObject(provider);
+    }
+    PlatformKey() {
+        require(!NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0));
+    }
+    void create(const wchar_t* name) {
+        require(!NCryptCreatePersistedKey(provider, &key, NCRYPT_RSA_ALGORITHM, name, 0, 0));
+        DWORD length = 2048;
+        require(!NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE*)&length, sizeof length, 0));
+        require(!NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG));
+    }
+    std::string transform(bool wrap, const std::string& input) {
+        if (!key) {
+            static std::mutex provision;
+            std::lock_guard<std::mutex> lock(provision);
+            const wchar_t* name = L"GinkgoVault.Device.v1";
+            auto status = NCryptOpenKey(provider, &key, name, 0, NCRYPT_SILENT_FLAG);
+            if (wrap && status == NTE_BAD_KEYSET) create(name);
+            else require(!status);
+        }
+        DWORD policy = 0, returned = 0;
+        require(!NCryptGetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE*)&policy, sizeof policy, &returned, 0));
+        require(returned == sizeof policy && policy == 0);
+        BCRYPT_OAEP_PADDING_INFO padding{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+        std::string out(256, '\0');
+        DWORD size = 0;
+        auto operation = wrap ? NCryptEncrypt : NCryptDecrypt;
+        require(!operation(key, (BYTE*)input.data(), DWORD(input.size()), &padding,
+                           (BYTE*)out.data(), DWORD(out.size()), &size,
+                           NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG));
+        out.resize(size);
+        return out;
+    }
+};
+
+bool hasTpm2() {
+    using Query = UINT32(WINAPI*)(UINT32, PVOID);
+    HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    require(tbs != nullptr);
+    auto query = reinterpret_cast<Query>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo"));
+    UINT32 info[4]{};
+    UINT32 status = query ? query(sizeof info, info) : 1;
+    FreeLibrary(tbs);
+    if (status == UINT32(TBS_E_TPM_NOT_FOUND)) return false;
+    require(status == 0);
+    return info[1] == 2;
+}
+
+std::string unlock(HANDLE pipe, const std::string& blob, Key32& key, bool (*detectTpm)() = hasTpm2) {
+    const bool existing = blob.compare(0, 5, "GVA1T") == 0 || blob.compare(0, 5, "GVA1S") == 0;
+    bool tpm = existing ? blob[4] == 'T' : detectTpm();
+    std::string raw;
+    Wipe guard{raw};
+    if (existing) {
+        std::string inner = protect(nullptr, false, blob.substr(5));
+        require(inner.size() > 1 && inner[0] == blob[4]);
+        raw = protect(pipe, false, inner.substr(1));
+        if (tpm) raw = PlatformKey().transform(false, raw);
+    } else if (blob.empty()) {
+        raw.resize(32);
+        require(!BCryptGenRandom(nullptr, (BYTE*)raw.data(), 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+    } else {
+        require(blob.compare(0, 7, "DPAPI1:") == 0);
+        auto encoded = protect(pipe, false, blob.substr(7));
+        Wipe clear{encoded};
+        std::vector<uint8_t> bytes;
+        require(encoded.size() == 44 && b64url_decode((BYTE*)encoded.data(), encoded.size(), bytes));
+        raw.assign((char*)bytes.data(), bytes.size());
+        secure_zero(bytes.data(), bytes.size());
+    }
+    require(raw.size() == 32);
+    std::memcpy(key.b.data(), raw.data(), 32);
+    if (existing) return blob;
+    auto user = tpm ? protect(pipe, true, PlatformKey().transform(true, raw))
+                    : protect(pipe, true, raw);
+    char mode = tpm ? 'T' : 'S';
+    return std::string("GVA1") + mode + protect(nullptr, true, mode + user);
+}
+
+unsigned decryptBatch(const Key32& key, std::string_view input, std::string& out) {
+    std::string_view token;
+    unsigned count = 0;
+    while (!input.empty()) {
+        require(++count <= 128 && pop(input, token));
+        std::string plain;
+        Wipe clear{plain};
+        if (!fernet_decrypt_evp(key, (const BYTE*)token.data(), token.size(), plain)) plain.clear();
+        append(out, plain.data(), DWORD(plain.size()));
+    }
+    return count;
+}
+
+HANDLE stopEvent = nullptr;
+
+void serve(HANDLE connection) {
+    Handle pipe(connection), client(nullptr);
+    try {
+        // Bound unauthenticated handshake time, even if the sender stalls mid-frame.
+        std::array<uint8_t, sizeof(Header)> preview{};
+        auto deadline = GetTickCount64() + 5000;
+        for (;;) {
+            DWORD count = 0, available = 0;
+            require(PeekNamedPipe(connection, preview.data(), DWORD(preview.size()), &count, &available, nullptr));
+            if (count == sizeof(Header)) {
+                Header h{};
+                std::memcpy(&h, preview.data(), sizeof h);
+                require(h.op == Open && h.size <= 16384);
+                if (available >= sizeof h + h.size) break;
+            }
+            require(GetTickCount64() < deadline);
+            Sleep(10);
+        }
+        uint32_t op;
+        std::string blob;
+        require(receive(connection, op, blob, 16384) && op == Open);
+        // Inspect the process using the caller's access rights, then drop impersonation.
+        ULONG clientPid = 0;
+        require(ImpersonateNamedPipeClient(connection));
+        bool authorized = trustedClient(connection, client, &clientPid);
+        if (!RevertToSelf()) std::terminate();
+        require(authorized && !isClientDebugged(clientPid));
+        Key32 key;
+        auto wrapped = unlock(connection, blob, key);
+        require(sendFrame(connection, Open, wrapped.data(), wrapped.size()));
+        DecryptLimiter limiter;
+        for (;;) {
+            std::string data, out;
+            Wipe wipeIn{data}, wipeOut{out};
+            if (!receive(connection, op, data)) break;
+            require(WaitForSingleObject(client.value, 0) == WAIT_TIMEOUT);
+            if (op == Batch) {
+                require(!isClientDebugged(clientPid));
+                unsigned count = decryptBatch(key, data, out);
+                require(limiter.consume(double(count), client.value, stopEvent));
+                require(sendFrame(connection, Encrypted, out.data(), out.size()));
+                continue;
+            }
+            require(op == Encrypt || op == Decrypt);
+            if (op == Decrypt) {
+                require(!isClientDebugged(clientPid));
+                require(limiter.consume(1.0, client.value, stopEvent));
+            }
+            bool ok = op == Encrypt
+                ? fernet_encrypt_evp(key, (BYTE*)data.data(), data.size(), out)
+                : fernet_decrypt_evp(key, (BYTE*)data.data(), data.size(), out);
+            require(sendFrame(connection, ok ? Encrypted : Invalid, out.data(), ok ? out.size() : 0));
+        }
+    } catch (...) {
+        // Deny malformed or unauthorized requests without logging sensitive input.
+    }
+    DisconnectNamedPipe(connection);
+}
+
+SERVICE_STATUS_HANDLE registration;
+SERVICE_STATUS status{};
+void report(DWORD state, DWORD error = 0) {
+    status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    status.dwCurrentState = state;
+    status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0;
+    status.dwWin32ExitCode = error;
+    SetServiceStatus(registration, &status);
+}
+void WINAPI control(DWORD code) {
+    if (code == SERVICE_CONTROL_STOP) SetEvent(stopEvent);
+}
+void WINAPI run(DWORD, wchar_t**) {
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    registration = RegisterServiceCtrlHandlerW(serviceName, control);
+    if (!registration) return;
+    report(SERVICE_START_PENDING);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!stopEvent || strlen(GINKGO_CLIENT_HASH) != 64 || !g_ssl.ensure_loaded() ||
+        !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x12008b;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        report(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
+        return;
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof attributes, descriptor, FALSE};
+    bool first = true;
+    DWORD error = 0;
+    while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+        HANDLE pipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_DUPLEX | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+            PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 16, 65536, 65536, 1000, &attributes);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (!first && GetLastError() == ERROR_PIPE_BUSY) { Sleep(100); continue; }
+            error = GetLastError();
+            break;
+        }
+        if (first) { report(SERVICE_RUNNING); first = false; }
+        bool connected = false;
+        while (!(connected = (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED))) {
+            if (GetLastError() != ERROR_PIPE_LISTENING) break;
+            if (WaitForSingleObject(stopEvent, 50) != WAIT_TIMEOUT) break;
+        }
+        DWORD mode = PIPE_WAIT;
+        if (!connected || !SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) ||
+            WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT) CloseHandle(pipe);
+        else std::thread(serve, pipe).detach();
+    }
+    LocalFree(descriptor);
+    report(SERVICE_STOPPED, error);
+}
+}
+
+int main() {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t*>(vaultipc::serviceName), run}, {nullptr, nullptr}};
+    return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+}

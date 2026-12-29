@@ -1,27 +1,74 @@
+# Python & virtual environments
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
-.pytest_cache/
-
 .venv/
 venv/
 env/
 
+# Native C/C++ build artifacts
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+GinkgoVaultService.exe
+vault_test.exe
+
+# Packaging & build outputs
 build/
-docs/
 build_nuitka/
-dist_installer/
 dist/
 dist_nuitka/
-installer/
+dist_installer/
+installer/*
+!installer/GinkgoApp.iss
 *.spec
 
+# Certificates, signing & local secrets
+*.pfx
+*.p12
+*.pvk
+*.key
+*.pem
+.env
+.env.*
+signing.local.json
+GinkgoPrivate/
+/Building/
+
+# GinkgoApp runtime data, backups & logs
+vault.dat
+secrets.dat
+secrets.conf
+secrets.conf.bak
+history.db
+history.db-wal
+history.db-shm
+history.db-journal
+*.ginkgobak
+*.log
+*.tmp
+*.bak
+
+# Test, coverage & linter caches
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# OS & editor files
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
 
+# Local project utilities & private docs/add-ons
+docs/
 Backup.bat
 map-project.bat
 count_loc.py

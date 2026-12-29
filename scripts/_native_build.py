@@ -45,7 +45,7 @@ def prepare_compiler(work: Path) -> Path:
     return compiler
 
 
-def build_cpp_extension(rel_source: str, *, win_libs: tuple[str, ...] = (), smoke_code: str = "") -> Path:
+def build_cpp_extension(rel_source: str, *, defines: tuple[str, ...] = (), win_libs: tuple[str, ...] = (), smoke_code: str = "") -> Path:
     if sys.platform != "win32":
         raise SystemExit("This build script targets Windows.")
     source = Path(__file__).resolve().parents[1] / rel_source
@@ -61,7 +61,7 @@ def build_cpp_extension(rel_source: str, *, win_libs: tuple[str, ...] = (), smok
         if compiler.name.lower() == "cl.exe":
             command = [
                 str(compiler), "/nologo", "/LD", "/O2", "/EHsc", "/std:c++17",
-                f"/I{include}", str(source), str(library),
+                *(f"/D{d}" for d in defines), f"/I{include}", str(source), str(library),
                 *(f"{lib}.lib" for lib in win_libs),
                 "/link", f"/OUT:{compiled}",
             ]
@@ -70,7 +70,7 @@ def build_cpp_extension(rel_source: str, *, win_libs: tuple[str, ...] = (), smok
                 str(compiler), "-shared", "-O3", "-std=c++17",
                 "-Wall", "-Wextra", "-Wno-unused-parameter",
                 "-static-libgcc", "-static-libstdc++",
-                "-I", include, str(source), str(library),
+                *(f"-D{d}" for d in defines), "-I", include, str(source), str(library),
                 *(f"-l{lib}" for lib in win_libs),
                 "-Wl,-Bstatic", "-lstdc++", "-lgcc", "-lgcc_eh", "-lwinpthread", "-Wl,-Bdynamic",
                 "-o", str(compiled),

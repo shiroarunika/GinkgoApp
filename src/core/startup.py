@@ -2,6 +2,7 @@ import os
 import sys
 
 from data.handled_log import log_handled as _log_handled
+from data.userdata import APP_DIR_NAME as _NAME
 
 try:
     import winreg
@@ -10,7 +11,6 @@ except ImportError:
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-_NAME = "GinkgoApp"
 
 
 def supported() -> bool:

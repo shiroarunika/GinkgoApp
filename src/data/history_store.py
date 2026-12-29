@@ -10,8 +10,29 @@ from data import userdata as userdata
 DB_FILENAME = "history.db"
 DB_SIDECARS = (DB_FILENAME, f"{DB_FILENAME}-wal", f"{DB_FILENAME}-shm", f"{DB_FILENAME}-journal")
 INITIAL_CACHE_LIMIT = 15
-CACHE_TTL_SECONDS = 20 * 60
-MAX_CACHE_RAM_BYTES = 200 * 1024 * 1024
+CACHE_TTL_SECONDS = 5 * 60
+MAX_CACHE_RAM_BYTES = 32 * 1024 * 1024
+
+
+def _local_media(msg):
+    """Resolve managed attachments from pre-migration history without rewriting chat text."""
+    if not isinstance(msg, dict):
+        return msg
+    if msg.get("type") in {"image", "file", "voice", "voicenote", "folder"}:
+        keys = ("content", "path", "filepath")
+    else:
+        keys = ("path", "filepath")
+    for key in keys:
+        value = msg.get(key)
+        if not isinstance(value, str) or not os.path.isabs(value):
+            continue
+        try:
+            rel = os.path.relpath(value, userdata.ROAMING_DIR)
+        except ValueError:
+            continue
+        if os.path.normcase(rel.split(os.sep)[0]) in {"clipboard", "voicenotes", "downloads"}:
+            msg[key] = os.path.join(userdata.DATA_DIR, rel)
+    return msg
 
 
 class HistoryStore:
@@ -34,9 +55,9 @@ class HistoryStore:
             if self._eng is not None:
                 return self._eng
             os.makedirs(self.base_dir, exist_ok=True)
-            key32 = vault.raw_fernet_key()
+            credential = vault.history_credentials()
             self._eng = _history_native.engine_open(
-                self.db_path, key32, self._initial_limit, self._ttl_seconds, self._max_ram_bytes,
+                self.db_path, credential, self._initial_limit, self._ttl_seconds, self._max_ram_bytes,
             )
             if self._active_peer:
                 _history_native.engine_set_active(self._eng, self._active_peer)
@@ -88,13 +109,13 @@ class HistoryStore:
             self._migrate_legacy_for_target(target_id)
             eng = self._ensure_engine()
             total, rows = _history_native.engine_get_recent(eng, target_id, int(limit or self._initial_limit))
-            return int(total), [m for (_seq, m) in rows]
+            return int(total), [_local_media(m) for (_seq, m) in rows]
 
     def cached_messages(self, target_id: str) -> list[dict]:
         with self._lock:
             if self._eng is None:
                 return []
-            return _history_native.engine_cached_messages(self._eng, target_id)
+            return [_local_media(m) for m in _history_native.engine_cached_messages(self._eng, target_id)]
 
     def cached_count(self, target_id: str) -> int:
         with self._lock:
@@ -112,13 +133,14 @@ class HistoryStore:
         with self._lock:
             if self._eng is None or not msg_id:
                 return None, None
-            return _history_native.engine_find_cached_message(self._eng, str(msg_id))
+            peer, msg = _history_native.engine_find_cached_message(self._eng, str(msg_id))
+            return peer, _local_media(msg)
 
     def find_message(self, target_id: str, msg_id: str, newest_first: bool = False) -> dict | None:
         with self._lock:
             self._migrate_legacy_for_target(target_id)
             eng = self._ensure_engine()
-            return _history_native.engine_find_message(eng, target_id, str(msg_id), bool(newest_first))
+            return _local_media(_history_native.engine_find_message(eng, target_id, str(msg_id), bool(newest_first)))
 
     def stage_append(self, target_id: str, msg: dict) -> tuple[int, dict | None]:
         with self._lock:
@@ -141,7 +163,7 @@ class HistoryStore:
         with self._lock:
             eng = self._ensure_engine()
             total, rows = _history_native.engine_load_older(eng, target_id, int(limit))
-            return int(total), [m for (_seq, m) in rows]
+            return int(total), [_local_media(m) for (_seq, m) in rows]
 
     def load_until_msgid(self, target_id: str, msg_id: str, context_before: int = 5):
         with self._lock:
@@ -150,7 +172,7 @@ class HistoryStore:
             found, target_seq, total, rows = _history_native.engine_load_until_msgid(
                 eng, target_id, str(msg_id), int(context_before),
             )
-            return bool(found), int(target_seq), int(total), [m for (_seq, m) in rows]
+            return bool(found), int(target_seq), int(total), [_local_media(m) for (_seq, m) in rows]
 
     def load_window_msgid(self, target_id: str, msg_id: str, before: int = 15, after: int = 15):
         with self._lock:
@@ -159,20 +181,21 @@ class HistoryStore:
             found, target_seq, total, is_jump_window, rows = _history_native.engine_load_window_msgid(
                 eng, target_id, str(msg_id), int(before), int(after),
             )
-            return bool(found), int(target_seq), int(total), bool(is_jump_window), [m for (_seq, m) in rows]
+            return bool(found), int(target_seq), int(total), bool(is_jump_window), [_local_media(m) for (_seq, m) in rows]
 
     def search_disk(self, target_id: str, query: str, fuzzy: bool = False) -> list[tuple[int, str, dict]]:
         with self._lock:
             self._migrate_legacy_for_target(target_id)
             eng = self._ensure_engine()
-            return _history_native.engine_search_disk(eng, target_id, query, bool(fuzzy))
+            hits = _history_native.engine_search_disk(eng, target_id, query, bool(fuzzy))
+            return [(seq, mid, _local_media(msg)) for seq, mid, msg in hits]
 
     def gallery_disk(self, target_id: str) -> list[dict]:
         with self._lock:
             self._migrate_legacy_for_target(target_id)
             eng = self._ensure_engine()
             rows = _history_native.engine_gallery_disk(eng, target_id)
-            return [m for (_seq, m) in rows]
+            return [_local_media(m) for (_seq, m) in rows]
 
     def apply_ops(self, target_id: str, native_ops: list) -> None:
         if not native_ops:
@@ -188,10 +211,16 @@ class HistoryStore:
                 return 0, 0
             return _history_native.engine_evict(self._eng, int(ttl_sec), int(max_ram_bytes))
 
+    def wipe_cache(self, include_active: bool = True) -> tuple[int, int]:
+        with self._lock:
+            if self._eng is None:
+                return 0, 0
+            return _history_native.engine_wipe_cache(self._eng, bool(include_active))
+
     def stats(self) -> dict:
         with self._lock:
             if self._eng is None:
-                return {"peers": 0, "ram_bytes": 0, "active_peer": ""}
+                return {"peers": 0, "ram_bytes": 0, "active_peer": "", "ram_protected": False}
             return dict(_history_native.engine_stats(self._eng))
 
     def purge_cached(self, cutoff: float) -> tuple[set[str], dict[str, list[int]], list[dict]]:
@@ -204,7 +233,7 @@ class HistoryStore:
         with self._lock:
             eng = self._ensure_engine()
             cnt, dropped = _history_native.engine_purge_older(eng, float(cutoff), list(exclude_targets))
-            return int(cnt), dropped
+            return int(cnt), [_local_media(m) for m in dropped]
 
     def purge_groups(self, keep_stems: set[str]) -> int:
         with self._lock:
@@ -216,7 +245,7 @@ class HistoryStore:
             self._migrate_legacy_for_target(target_id)
             eng = self._ensure_engine()
             deleted, dropped = _history_native.engine_delete_chat(eng, target_id)
-            return bool(deleted), dropped
+            return bool(deleted), [_local_media(m) for m in dropped]
 
     def rename_target(self, old_id: str, new_id: str) -> bool:
         if not old_id or not new_id or old_id == new_id:
@@ -259,6 +288,6 @@ class HistoryStore:
             eng = self._ensure_engine()
             chats = _history_native.engine_export_all(eng)
             return [
-                (stem, _history_native.json_dumps({"messages": msgs}))
+                (stem, _history_native.json_dumps({"messages": [_local_media(m) for m in msgs]}))
                 for stem, msgs in chats
             ]

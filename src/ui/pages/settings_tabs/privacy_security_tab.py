@@ -53,7 +53,7 @@ class PrivacySecurityTabMixin:
 
         (self.sw_roaming, self.sw_signed, self.sw_warn_key_change, self.sw_auto_accept,
          self.sw_udp_broadcast, self.sw_allow_broadcast_search, self.sw_forward_secrecy,
-         self.sw_open_unc_confirm) = _switch_group(
+         self.sw_open_unc_confirm, self.sw_block_capture) = _switch_group(
             root,
             [
                 "Allow peer IP roaming",
@@ -64,6 +64,7 @@ class PrivacySecurityTabMixin:
                 "Allow search my peer from broadcast",
                 "Forward Secrecy",
                 "Open UNC confirmation",
+                "Block screenshots & screen capture",
             ],
             spacing=2,
             vpad=6,
@@ -76,6 +77,7 @@ class PrivacySecurityTabMixin:
         self.sw_allow_broadcast_search.toggled.connect(self._set_allow_broadcast_search)
         self.sw_forward_secrecy.toggled.connect(self._set_forward_secrecy)
         self.sw_open_unc_confirm.toggled.connect(self._set_open_unc_confirmation)
+        self.sw_block_capture.toggled.connect(self._set_block_screen_capture)
         root.addWidget(_hint_label(
             "When UDP broadcast is off, Ginkgo stops sending broadcast announcements and relies on direct unicast / invite tokens. "
             "Forward Secrecy is always used when both peers support it; turning this on strictly blocks peers without Forward Secrecy unless allowed per peer."
@@ -103,6 +105,7 @@ class PrivacySecurityTabMixin:
             (self.sw_allow_broadcast_search, configreader.get_allow_broadcast_discovery()),
             (self.sw_forward_secrecy, configreader.get_forward_secrecy_enabled()),
             (self.sw_open_unc_confirm, configreader.get_open_unc_confirmation()),
+            (self.sw_block_capture, configreader.get_block_screen_capture()),
         ])
 
     def _toggle_typing_indicator(self, enabled: bool):
@@ -185,3 +188,14 @@ class PrivacySecurityTabMixin:
         except Exception as e:
             self._refresh_switches()
             QMessageBox.critical(self, "Error", f"Failed to save the Open UNC confirmation setting:\n{e}")
+
+    def _set_block_screen_capture(self, enabled: bool):
+        try:
+            self._run_config_setter("security", "block_screen_capture",
+                                    lambda: configreader.set_block_screen_capture(enabled))
+            win = self.window()
+            if win is not None and hasattr(win, "apply_screen_capture_protection"):
+                win.apply_screen_capture_protection(enabled)
+        except Exception as e:
+            self._refresh_switches()
+            QMessageBox.critical(self, "Error", f"Failed to save the screen capture protection setting:\n{e}")

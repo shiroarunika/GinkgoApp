@@ -13,11 +13,21 @@ rem ============================================================
 set "APP_NAME=GinkgoApp"
 set "CONSOLE_MODE=--windows-console-mode=disable"
 set "FRESH=0"
+set "BOUND_FLAG="
+set "ISOLATION_FLAG="
 for %%A in (%*) do (
     if /i "%%~A"=="console" set "CONSOLE_MODE=--windows-console-mode=force"
+    if /i "%%~A"=="release" (
+        set "BOUND_FLAG=--release"
+        set "ISOLATION_FLAG=--python-flag=isolated"
+    )
     if /i "%%~A"=="clean"   set "FRESH=1"
 )
 
+if defined BOUND_FLAG (
+    if not defined GINKGO_SIGN_THUMBPRINT goto :fail
+    if not defined GINKGO_TIMESTAMP_URL goto :fail
+)
 echo.
 echo [1/5] Memeriksa file yang dibutuhkan...
 if not exist src\main.py          ( echo [ERROR] src\main.py tidak ada.          & goto :fail )
@@ -105,7 +115,7 @@ echo [4c] Mengompilasi ekstensi C++ networking ^(_net_native^)...
 echo [4d] Mengompilasi ekstensi C++ pencarian chat ^(_search_native^)...
 "%VENV_PY%" scripts\build_search_native.py --bootstrap || goto :fail
 echo [4e] Mengompilasi ekstensi C++ histori SQLite + OpenSSL EVP ^(_history_native^)...
-"%VENV_PY%" scripts\build_history_native.py --bootstrap || goto :fail
+"%VENV_PY%" scripts\build_history_native.py --bootstrap %BOUND_FLAG% || goto :fail
 echo [4f] Membersihkan output dist_nuitka\main.dist sebelumnya...
 if exist dist_nuitka\main.dist rmdir /s /q dist_nuitka\main.dist
 
@@ -119,6 +129,7 @@ echo [4g] Menjalankan Nuitka dengan %NUMBER_OF_PROCESSORS% CPU thread ^(LTO OFF^
 echo [INFO] Fase awal ^(analisis Python -^> C^) memang 1 core; fase compile C berikutnya pakai semua core.
 "%VENV_PY%" -m nuitka ^
     --standalone ^
+    %ISOLATION_FLAG% ^
     --jobs=%NUMBER_OF_PROCESSORS% ^
     --lto=no ^
     --assume-yes-for-downloads ^
@@ -149,6 +160,8 @@ echo [INFO] Fase awal ^(analisis Python -^> C^) memang 1 core; fase compile C be
     --include-module=win32net ^
     --include-module=win32netcon ^
     --include-module=win32api ^
+    --include-module=win32com.shell.shell ^
+    --include-module=win32com.shell.shellcon ^
     --include-module=pywintypes ^
     src\main.py || goto :fail
 
@@ -169,7 +182,12 @@ echo ============================================================
 echo  Build Nuitka Selesai!
 echo  Hasil : %OUT_DIR%\%APP_NAME%.exe
 echo  Kirim/pindahkan SELURUH folder %OUT_DIR% ke PC lain.
-echo  Data pengguna tetap aman tersimpan di AppData\GinkgoApp.
+echo  Portable preferences use Roaming. Device data uses Local.
+if defined BOUND_FLAG (
+    if not defined GINKGO_SIGN_THUMBPRINT goto :fail
+    if not defined GINKGO_TIMESTAMP_URL goto :fail
+    "%VENV_PY%" -B scripts\sign_release.py || goto :fail
+)
 echo ============================================================
 pause
 exit /b 0

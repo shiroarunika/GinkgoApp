@@ -6,6 +6,7 @@ import time
 from data.handled_log import log_handled as _log_handled
 
 from data import userdata as userdata
+from core.bound_vault import BoundVault, TAGS
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -19,8 +20,6 @@ SECRETS_FILE = os.path.join(userdata.DATA_DIR, "secrets.dat")
 _TOKEN_PREFIX = b"gAAAA"
 _DPAPI_TAG = b"DPAPI1:"
 _PLAIN_TAG = b"PLAIN1:"
-_ENTROPY = b"GinkgoApp.vault.v1"
-_CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 
 class VaultError(Exception):
@@ -35,42 +34,11 @@ VAULT_READ_BASE_DELAY = 0.25
 
 
 def _dpapi(data: bytes, protect: bool) -> bytes:
-    import ctypes
-    from ctypes import wintypes
-
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-
-    def blob_of(raw: bytes):
-        buf = ctypes.create_string_buffer(raw, len(raw))
-        return DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
-
-    blob_in, _keep_in = blob_of(data)
-    blob_ent, _keep_ent = blob_of(_ENTROPY)
-    blob_out = DATA_BLOB()
+    from core.windows_dpapi import dpapi
     try:
-        if protect:
-            ok = crypt32.CryptProtectData(ctypes.byref(blob_in), "GinkgoApp", ctypes.byref(blob_ent),
-                                          None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
-        else:
-            ok = crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent),
-                                            None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
-    finally:
-        if len(_keep_in):
-            ctypes.memset(_keep_in, 0, len(_keep_in))
-    if not ok:
-        raise VaultError(f"Windows DPAPI failed (error {ctypes.get_last_error()}).")
-    try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-    finally:
-        if blob_out.pbData and blob_out.cbData:
-            ctypes.memset(blob_out.pbData, 0, blob_out.cbData)
-        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+        return dpapi(data, protect)
+    except OSError as exc:
+        raise VaultError(str(exc)) from exc
 
 
 def _protect(key: bytes) -> bytes:
@@ -140,7 +108,26 @@ _legacy_fernet = None
 _created_new = False
 
 
-def _load_or_create() -> Fernet:
+def _open_bound(blob):
+    try:
+        session = BoundVault(blob)
+        if session.envelope != blob:
+            # Confirm the new envelope can be reopened before replacing the old file.
+            probe = os.urandom(32)
+            token = session.encrypt(probe)
+            session = BoundVault(session.envelope)
+            if session.decrypt(token) != probe:
+                raise VaultUnavailable("Vault key verification failed.")
+            if os.path.isfile(SECRETS_FILE):
+                with open(SECRETS_FILE, "rb") as handle:
+                    session.decrypt(handle.read())
+            userdata.atomic_write_bytes(VAULT_FILE, session.envelope)
+        return session
+    except (OSError, InvalidToken) as exc:
+        raise VaultUnavailable("Cannot unlock the app-bound vault. Check GinkgoVault and the TPM.") from exc
+
+
+def _load_or_create() -> Fernet | BoundVault:
     global _created_new, _raw_key_32
     if _vault_exists():
         try:
@@ -148,19 +135,23 @@ def _load_or_create() -> Fernet:
         except FileNotFoundError:
             blob = None
         if blob is not None:
+            if not blob:
+                raise VaultUnavailable("Empty vault.dat. Restore its original contents.")
+            if blob.startswith(TAGS) or userdata.BOUND_BUILD:
+                return _open_bound(blob)
             try:
                 raw_b64 = _unprotect_with_retry(blob)
                 f = Fernet(raw_b64)
                 _raw_key_32 = base64.urlsafe_b64decode(raw_b64)
                 return f
             except Exception as e:
-                moved = userdata.quarantine_corrupt(VAULT_FILE, f"{type(e).__name__}: {e}")
-                userdata.add_notice(
-                    "The local data key (vault.dat) could not be opened"
-                    + (f" (saved as {os.path.basename(moved)})" if moved else "")
-                    + ". This happens after Windows is reinstalled or the file is copied from another "
-                      "account or PC. A new key was created: your identity and peer list start fresh, and "
-                      "old chat history cannot be opened (the files are not deleted).")
+                raise VaultUnavailable("Could not unlock vault.dat. The existing key was preserved.") from e
+    if os.path.exists(SECRETS_FILE) or os.path.exists(os.path.join(userdata.HISTORY_DIR, "history.db")):
+        raise VaultUnavailable("Existing profile has no vault.dat. Restore its original key.")
+    if userdata.BOUND_BUILD:
+        session = _open_bound(b"")
+        _created_new = True
+        return session
     key = Fernet.generate_key()
     blob = _protect(key)
     userdata.atomic_write_bytes(VAULT_FILE, blob)
@@ -174,7 +165,7 @@ def _load_or_create() -> Fernet:
     return Fernet(key)
 
 
-def _get() -> Fernet:
+def _get() -> Fernet | BoundVault:
     global _fernet
     if _fernet is None:
         with _lock:
@@ -194,6 +185,16 @@ def set_legacy_key(key: str):
         _legacy_fernet = Fernet(key.encode("utf-8")) if key else None
     except Exception:
         _legacy_fernet = None
+
+
+def ensure_available():
+    _get()
+
+
+def history_credentials() -> bytes:
+    if isinstance(_get(), BoundVault):
+        return b""
+    return raw_fernet_key()
 
 
 def raw_fernet_key() -> bytes:
@@ -273,9 +274,23 @@ def protection_status() -> str:
         return "missing"
     except OSError:
         return "unreadable"
+    if head.startswith(TAGS):
+        return "bound_tpm" if head.startswith(TAGS[0]) else "bound"
     if head.startswith(_DPAPI_TAG):
         return "dpapi"
     if head.startswith(_PLAIN_TAG):
         return "plain"
     return "unknown"
+
+
+def service_health() -> str:
+    """Return live bound-vault service state ('connected', 'disconnected', 'idle', or 'local')."""
+    if not userdata.BOUND_BUILD and not isinstance(_fernet, BoundVault):
+        return "local"
+    try:
+        from data import _history_native
+        fn = getattr(_history_native, "vault_status", None)
+        return str(fn()) if callable(fn) else "idle"
+    except Exception:
+        return "disconnected"
 

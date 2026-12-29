@@ -7,7 +7,7 @@ import threading
 import time
 
 from core.paths import resource_path
-from data import userdata
+from data import userdata, profile_settings
 
 def load_custom_font(filename):
     font_path = resource_path(f'assets/fonts/{filename}')
@@ -54,10 +54,10 @@ font_semibold_italic   = f"{FONT_NAME} SemiBold"
 font_thin              = f"{FONT_NAME} Thin"
 font_thin_italic       = f"{FONT_NAME} Thin"
 
-_appdata = os.environ.get('APPDATA')
+_appdata = os.path.dirname(userdata.ROAMING_DIR) if userdata.BOUND_BUILD else None
 userdata.migrate_legacy(
     resource_base=resource_path(''),
-    legacy_secrets_dirs=[os.path.join(_appdata, 'FwPyTools')] if _appdata and not os.environ.get('GINKGO_DATA_DIR') else [],
+    legacy_secrets_dirs=[os.path.join(_appdata, 'FwPyTools')] if _appdata else [],
 )
 userdata.remove_stale_tmp()
 
@@ -105,7 +105,7 @@ def _parse_text(text: str) -> ConfigParser:
 
 def _wipe_legacy_secrets():
     paths = [_legacy_secrets_file, _legacy_secrets_backup]
-    if _appdata and not os.environ.get('GINKGO_DATA_DIR'):
+    if _appdata:
         old_fw = os.path.join(_appdata, 'FwPyTools', 'secrets.conf')
         paths.extend([old_fw, old_fw + '.bak'])
     for path in paths:
@@ -136,6 +136,8 @@ def _read_secrets_file():
             return data
         except FileNotFoundError:
             return None
+        except vault.VaultUnavailable:
+            raise
         except OSError as e:
             last = e
         if time.monotonic() >= deadline:
@@ -155,15 +157,10 @@ def _load_secrets() -> ConfigParser:
         data = _read_secrets_file()
         if data is not None:
             parser = _parse_text(data.decode('utf-8'))
-    except SecretsUnavailableError:
+    except (SecretsUnavailableError, vault.VaultUnavailable):
         raise
     except Exception as e:
-        moved = userdata.quarantine_corrupt(_secrets_file, type(e).__name__)
-        userdata.add_notice(
-            "secrets.dat could not be opened"
-            + (f" (saved as {os.path.basename(moved)})" if moved else "")
-            + ", so a NEW identity was created. Other peers will see you as a new peer.")
-        data = None
+        raise SecretsUnavailableError("Cannot read secrets.dat. The existing identity was preserved.") from e
     if data is not None:
         pass
     elif os.path.exists(_legacy_secrets_file) or os.path.exists(_legacy_secrets_backup):
@@ -186,8 +183,7 @@ def _load_secrets() -> ConfigParser:
             _wipe_legacy_secrets()
             userdata.log("[INFO] Old secrets.conf was migrated to secrets.dat (encrypted).")
         else:
-            userdata.add_notice("The old secrets.conf could not be read, so a NEW identity was created. "
-                                "Other peers will see you as a new peer.")
+            raise SecretsUnavailableError("Cannot read legacy secrets. Restore the original identity file.")
     if parser is None:
         parser = _new_parser()
     return parser
@@ -235,29 +231,18 @@ if not os.path.exists(_default_config_file):
 _config_lock = threading.Lock()
 
 
-def _seed_config_from_default():
-    userdata.atomic_copy(_default_config_file, file)
+def _save_settings(parser):
+    portable, local = profile_settings.split(parser)
+    userdata.atomic_write_text(userdata.DEVICE_FILE, local)
+    userdata.atomic_write_text(file, portable)
 
 
 def _load_config() -> ConfigParser:
-    if not os.path.exists(file):
-        try:
-            _seed_config_from_default()
-        except OSError as e:
-            userdata.log(f"[WARN] Failed to copy the default config: {type(e).__name__}: {e}")
-            return _parse_ini(_default_config_file)
-    try:
-        return _parse_ini(file)
-    except Exception as e:
-        moved = userdata.quarantine_corrupt(file, f'{type(e).__name__}: {e}')
-        userdata.add_notice(
-            "config.conf is corrupted, so the settings were reset to the defaults"
-            + (f" (the old file was saved as {os.path.basename(moved)})" if moved else "") + ".")
-        try:
-            _seed_config_from_default()
-        except OSError as _exc:
-            userdata.log_ignored("_load_config", _exc)
-        return _parse_ini(_default_config_file)
+    defaults = _read_text_best_effort(_default_config_file)
+    parser = profile_settings.read(file, userdata.DEVICE_FILE, defaults)
+    if not os.path.exists(file) or not os.path.exists(userdata.DEVICE_FILE):
+        _save_settings(parser)
+    return parser
 
 
 config = _load_config()
@@ -265,7 +250,7 @@ config = _load_config()
 
 def save_config():
     with _config_lock:
-        userdata.atomic_write_text(file, _ini_to_text(config))
+        _save_settings(config)
 
 
 def update_network_ports(disc, msg, file_port):
@@ -1009,6 +994,20 @@ def set_open_unc_confirmation(enabled: bool):
     if not config.has_section('security'):
         config.add_section('security')
     config.set('security', 'open_unc_confirmation', 'true' if enabled else 'false')
+    save_config()
+
+
+def get_block_screen_capture() -> bool:
+    try:
+        return config.getboolean('security', 'block_screen_capture', fallback=False)
+    except Exception:
+        return False
+
+
+def set_block_screen_capture(enabled: bool):
+    if not config.has_section('security'):
+        config.add_section('security')
+    config.set('security', 'block_screen_capture', 'true' if enabled else 'false')
     save_config()
 
 

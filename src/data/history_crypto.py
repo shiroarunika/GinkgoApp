@@ -40,6 +40,8 @@ def load_history_decrypted(filepath: str) -> dict:
         if _valid_history(data):
             data.setdefault("messages", [])
             return data
+    except OSError:
+        raise
     except Exception as _exc:
         userdata.log_ignored("load_history_decrypted", _exc)
 

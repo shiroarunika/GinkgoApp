@@ -8,6 +8,18 @@ if _SRC_DIR not in sys.path:
 
 from data.handled_log import log_handled as _log_handled
 
+if len(sys.argv) > 1 and sys.argv[1] == "--verify-update":
+    from core.release_trust import verify_update
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    _app = QApplication(sys.argv)
+    try:
+        _publisher = verify_update(sys.argv[2])
+    except Exception as exc:
+        QMessageBox.critical(None, "Update not verified", str(exc))
+        sys.exit(1)
+    QMessageBox.information(None, "Verified update", f"Publisher certificate SHA-256:\n{_publisher}")
+    sys.exit(0)
+
 if len(sys.argv) > 1 and sys.argv[1] == "--copy-explorer-link":
     from core import explorer_menu
     sys.exit(explorer_menu.run_cli(sys.argv[2:]))
@@ -19,6 +31,26 @@ if len(sys.argv) > 1 and sys.argv[1] == "--clear-firewall":
 if len(sys.argv) > 1 and sys.argv[1] == "--net-profile-action":
     from core import network_profiles
     sys.exit(network_profiles.run_elevated_cli(sys.argv[2:]))
+
+try:
+    from data import userdata as _profile
+    from core import process_hardening as _process_hardening
+    _process_hardening.harden_current_process()
+    from core import single_instance
+    if not single_instance.acquire():
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        _app = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.information(None, "Ginkgo App", "Ginkgo App is already running. Check the system tray.")
+        sys.exit(0)
+    if _profile.BOUND_BUILD:
+        from core import vault as _vault
+        _vault.ensure_available()
+except Exception as exc:
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    _app = QApplication.instance() or QApplication(sys.argv)
+    QMessageBox.critical(None, "GinkgoApp - Profile unavailable",
+                         f"Profile startup stopped. No new identity was created.\n{exc}")
+    sys.exit(1)
 
 try:
     from core import crashlog as crashlog
@@ -59,7 +91,6 @@ except Exception:
 
 try:
     from config import reader as configreader
-    from core import single_instance as single_instance
     from data import userdata as userdata
     from appearance import theme, qfont, load_app_fonts, resource_path
 except Exception as _exc:
@@ -232,12 +263,6 @@ def main() -> int:
         os.environ.pop("QT_SCALE_FACTOR", None)
 
     app = QApplication(sys.argv)
-
-    if not single_instance.acquire():
-        userdata.log("Another instance is already running; this one exits.", "INFO")
-        QMessageBox.information(None, "Ginkgo App",
-                                "Ginkgo App is already running. Look for it in the taskbar or the system tray.")
-        return 0
 
     if crashlog is not None:
         crashlog.mark_session_start()
