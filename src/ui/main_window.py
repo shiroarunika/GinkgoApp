@@ -651,6 +651,9 @@ class MainWindow(QMainWindow):
         if net is not None:
             net.set_presence_paused(True)
         self.hide()
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None and hasattr(chat_app, "wipe_sensitive_ram"):
+            chat_app.wipe_sensitive_ram()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
             self._tray.showMessage(
@@ -673,6 +676,10 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
         self._apply_win11_rounded_corners()
+        self.apply_screen_capture_protection()
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+            chat_app.restore_after_ram_wipe()
         if self.title_bar is not None:
             self.title_bar.sync_max_icon()
 
@@ -716,6 +723,13 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        if getattr(self, "_wts_registered_hwnd", 0):
+            try:
+                from core import process_hardening
+                process_hardening.unregister_session_notifications(self._wts_registered_hwnd)
+            except Exception as exc:
+                _log_warning("_shutdown | Failed to unregister WTS notifications", exc)
+            self._wts_registered_hwnd = 0
         app = QApplication.instance()
         if app is not None:
             try:
@@ -815,6 +829,9 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         self._install_win32_frame_styles()
         self._apply_win11_rounded_corners()
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+            chat_app.restore_after_ram_wipe()
         if self.title_bar is not None:
             self.title_bar.sync_max_icon()
 
@@ -846,14 +863,43 @@ class MainWindow(QMainWindow):
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 )
             self._win32_frame_installed = True
+            self.apply_screen_capture_protection()
+            if not getattr(self, "_wts_registered_hwnd", 0):
+                from core import process_hardening
+                if process_hardening.register_session_notifications(hwnd):
+                    self._wts_registered_hwnd = hwnd
         except Exception as exc:
             _log_warning("_install_win32_frame_styles | Failed to apply window frame styles", exc)
+
+    def apply_screen_capture_protection(self, enabled=None):
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            from core import process_hardening
+            flag = configreader.get_block_screen_capture() if enabled is None else bool(enabled)
+            process_hardening.apply_screen_capture_protection(hwnd, flag)
+        except Exception as exc:
+            _log_warning("apply_screen_capture_protection | Failed to update display affinity", exc)
 
     def nativeEvent(self, eventType, message):
         if sys.platform == "win32" and not getattr(self, "_setup_mode", False):
             try:
                 user32, _ = _get_win32_apis()
                 msg = _WIN32_MSG.from_address(int(message))
+                if msg.message == 0x02B1 and msg.wParam == 0x7:
+                    chat_app = getattr(self, "chat_app", None)
+                    if chat_app is not None and hasattr(chat_app, "wipe_sensitive_ram"):
+                        chat_app.wipe_sensitive_ram()
+                    return False, 0
+                if msg.message == 0x02B1 and msg.wParam == 0x8:
+                    if self.isVisible() and not self.isMinimized():
+                        chat_app = getattr(self, "chat_app", None)
+                        if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
+                            chat_app.restore_after_ram_wipe()
+                    return False, 0
                 if msg.message == 0x0083 and msg.wParam:
                     if user32.IsZoomed(msg.hWnd):
                         border_pad = user32.GetSystemMetrics(92)

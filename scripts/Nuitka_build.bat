@@ -3,55 +3,62 @@ setlocal EnableExtensions
 cd /d "%~dp0\.."
 
 rem ============================================================
-rem  Build Ginkgo App (Nuitka, mode standalone / folder)
-rem    Nuitka_build.bat            -> build biasa (tanpa jendela konsol)
-rem    Nuitka_build.bat console    -> build dengan konsol (untuk melihat error saat uji)
-rem    Nuitka_build.bat clean      -> hapus .venv, build_nuitka, dist_nuitka lalu build ulang
-rem    (bisa digabung: Nuitka_build.bat clean console)
+rem  Build Ginkgo App (Nuitka, standalone / folder mode)
+rem    Nuitka_build.bat            -> standard build (no console window)
+rem    Nuitka_build.bat console    -> console build (to view errors while testing)
+rem    Nuitka_build.bat clean      -> remove .venv, build_nuitka, dist_nuitka and rebuild
+rem    (can be combined: Nuitka_build.bat clean console)
 rem ============================================================
 
 set "APP_NAME=GinkgoApp"
 set "CONSOLE_MODE=--windows-console-mode=disable"
 set "FRESH=0"
+set "BOUND_FLAG="
+set "ISOLATION_FLAG="
 for %%A in (%*) do (
     if /i "%%~A"=="console" set "CONSOLE_MODE=--windows-console-mode=force"
+    if /i "%%~A"=="release" (
+        for %%K in ("%CD%\..\GinkgoPrivate\release\release.pem") do set "GINKGO_RELEASE_KEY=%%~fK"
+        set "BOUND_FLAG=--release"
+        set "ISOLATION_FLAG=--python-flag=isolated"
+    )
     if /i "%%~A"=="clean"   set "FRESH=1"
 )
 
 echo.
-echo [1/5] Memeriksa file yang dibutuhkan...
-if not exist src\main.py          ( echo [ERROR] src\main.py tidak ada.          & goto :fail )
-if not exist requirements.txt     ( echo [ERROR] requirements.txt tidak ada.     & goto :fail )
-if not exist config\config.conf   ( echo [ERROR] config\config.conf tidak ada.   & goto :fail )
-if not exist assets\icons\icon.ico ( echo [ERROR] assets\icons\icon.ico tidak ada. & goto :fail )
+echo [1/5] Checking required files...
+if not exist src\main.py          ( echo [ERROR] src\main.py not found.          & goto :fail )
+if not exist requirements.txt     ( echo [ERROR] requirements.txt not found.     & goto :fail )
+if not exist config\config.conf   ( echo [ERROR] config\config.conf not found.   & goto :fail )
+if not exist assets\icons\icon.ico ( echo [ERROR] assets\icons\icon.ico not found. & goto :fail )
 
-rem Ikon opsional: kalau tidak ada, aplikasi memakai cadangan (emoji / teks) -> hanya peringatan.
+rem Optional icons: if missing, the app uses fallbacks (emoji / text) -> info only.
 for %%F in (exit_setting group_icon theme settings chat send refresh phone close_phone screen disable_screen) do (
-    if not exist "assets\icons\%%F.png" echo [INFO] assets\icons\%%F.png tidak ada ^(dipakai ikon cadangan^).
+    if not exist "assets\icons\%%F.png" echo [INFO] assets\icons\%%F.png not found ^(using fallback icon^).
 )
 
 if not exist assets\fonts (
-    echo [PERINGATAN] Folder "assets\fonts" tidak ada: aplikasi akan memakai font sistem.
+    echo [WARN] Folder "assets\fonts" not found: the app will use system fonts.
 )
 
 if "%FRESH%"=="1" (
-    echo [INFO] Mode clean: menghapus .venv, build_nuitka, dist_nuitka...
-    if exist .venv        ( echo [INFO]   menghapus .venv...        & rmdir /s /q .venv )
-    if exist build_nuitka ( echo [INFO]   menghapus build_nuitka... & rmdir /s /q build_nuitka )
-    if exist dist_nuitka  ( echo [INFO]   menghapus dist_nuitka...  & rmdir /s /q dist_nuitka )
+    echo [INFO] Clean mode: removing .venv, build_nuitka, dist_nuitka...
+    if exist .venv        ( echo [INFO]   removing .venv...        & rmdir /s /q .venv )
+    if exist build_nuitka ( echo [INFO]   removing build_nuitka... & rmdir /s /q build_nuitka )
+    if exist dist_nuitka  ( echo [INFO]   removing dist_nuitka...  & rmdir /s /q dist_nuitka )
     if exist .venv (
-        echo [ERROR] Gagal menghapus .venv sepenuhnya. Pastikan tidak ada GinkgoApp/python.exe yang masih berjalan.
+        echo [ERROR] Failed to fully remove .venv. Make sure no GinkgoApp/python.exe process is still running.
         goto :fail
     )
 )
 
 echo.
-echo [2/5] Menyiapkan virtual environment...
+echo [2/5] Preparing virtual environment...
 set "VENV_PY=%CD%\.venv\Scripts\python.exe"
 if exist "%VENV_PY%" (
-    echo [INFO] Menggunakan .venv yang sudah ada: "%VENV_PY%"
+    echo [INFO] Using existing .venv: "%VENV_PY%"
     "%VENV_PY%" --version || (
-        echo [PERINGATAN] .venv rusak/tidak bisa dijalankan, membuat ulang .venv...
+        echo [WARN] .venv is broken or cannot run, recreating .venv...
         rmdir /s /q .venv
     )
 )
@@ -60,65 +67,69 @@ if exist "%VENV_PY%" goto :venv_ready
 
 call :find_base_python
 if not defined BASE_PY (
-    echo [ERROR] Python 3 tidak ditemukan ^(atau hanya alias Microsoft Store^).
-    echo [ERROR] Install Python 3.10+ dari python.org atau pastikan ada di PATH.
+    echo [ERROR] Python 3 not found ^(or only the Microsoft Store alias is present^).
+    echo [ERROR] Install Python 3.10+ from python.org or ensure it is on PATH.
     goto :fail
 )
-echo [INFO] Menggunakan base Python: "%BASE_PY%"
+echo [INFO] Using base Python: "%BASE_PY%"
 "%BASE_PY%" --version
-echo [INFO] Membuat .venv baru ^(proses venv + ensurepip biasanya 10-60 detik, mohon tunggu^)...
+echo [INFO] Creating a new .venv ^(venv + ensurepip usually takes 10-60 seconds, please wait^)...
 "%BASE_PY%" -m venv .venv || (
-    echo [ERROR] Gagal membuat virtual environment di .venv.
+    echo [ERROR] Failed to create virtual environment in .venv.
     goto :fail
 )
 if not exist "%VENV_PY%" (
-    echo [ERROR] .venv selesai tanpa menghasilkan "%VENV_PY%".
+    echo [ERROR] .venv finished without creating "%VENV_PY%".
     goto :fail
 )
-echo [INFO] Virtual environment berhasil dibuat.
+echo [INFO] Virtual environment created successfully.
 
 :venv_ready
 
-rem Tambahkan .venv\Scripts ke awal PATH (tanpa activate.bat yang rentan error di path ber-# / spasi).
+rem Prepend .venv\Scripts to PATH (avoiding activate.bat, which can fail on paths with # / spaces).
 set "VIRTUAL_ENV=%CD%\.venv"
 set "PATH=%CD%\.venv\Scripts;%PATH%"
-echo [INFO] Python aktif:
+echo [INFO] Active Python:
 "%VENV_PY%" -c "import sys; print('       ', sys.executable, '-', sys.version.split()[0])" || goto :fail
 
 echo.
-echo [3/5] Memasang dependensi ^& Nuitka...
-echo [3a] Memeriksa pip...
+echo [3/5] Installing dependencies ^& Nuitka...
+echo [3a] Checking pip...
 "%VENV_PY%" -m pip install --disable-pip-version-check --upgrade pip || goto :fail
-echo [3b] Memasang paket dari requirements.txt...
+echo [3b] Installing packages from requirements.txt...
 "%VENV_PY%" -m pip install --disable-pip-version-check -r requirements.txt || goto :fail
-echo [3c] Memasang nuitka, zstandard, ordered-set...
+echo [3c] Installing nuitka, zstandard, ordered-set...
 "%VENV_PY%" -m pip install --disable-pip-version-check nuitka zstandard ordered-set || goto :fail
+if defined BOUND_FLAG (
+    "%VENV_PY%" -B scripts\release_keys.py check || goto :fail
+)
 
 echo.
-echo [4/5] Mengompilasi %APP_NAME% dengan Nuitka...
-echo [4a] Mengompilasi ekstensi C audio panggilan ^(_call_audio_native^)...
+echo [4/5] Compiling %APP_NAME% with Nuitka...
+echo [4a] Compiling call audio C extension ^(_call_audio_native^)...
 "%VENV_PY%" scripts\build_call_audio.py --bootstrap || goto :fail
-echo [4b] Mengompilasi ekstensi C++ screen sharing ^(_screen_share_native^)...
+echo [4b] Compiling screen sharing C++ extension ^(_screen_share_native^)...
 "%VENV_PY%" scripts\build_screen_share.py --bootstrap || goto :fail
-echo [4c] Mengompilasi ekstensi C++ networking ^(_net_native^)...
+echo [4c] Compiling networking C++ extension ^(_net_native^)...
 "%VENV_PY%" scripts\build_net_native.py --bootstrap || goto :fail
-echo [4d] Mengompilasi ekstensi C++ pencarian chat ^(_search_native^)...
+echo [4d] Compiling chat search C++ extension ^(_search_native^)...
 "%VENV_PY%" scripts\build_search_native.py --bootstrap || goto :fail
-echo [4e] Mengompilasi ekstensi C++ histori SQLite + OpenSSL EVP ^(_history_native^)...
-"%VENV_PY%" scripts\build_history_native.py --bootstrap || goto :fail
-echo [4f] Membersihkan output dist_nuitka\main.dist sebelumnya...
+echo [4e] Compiling SQLite + OpenSSL EVP history C++ extension ^(_history_native^)...
+"%VENV_PY%" scripts\build_history_native.py --bootstrap %BOUND_FLAG% || goto :fail
+echo [4f] Cleaning previous dist_nuitka\main.dist output...
 if exist dist_nuitka\main.dist rmdir /s /q dist_nuitka\main.dist
 
-rem --standalone         : setara dengan --onedir di PyInstaller (menghasilkan folder .dist)
-rem --jobs               : pakai seluruh logical CPU core untuk compile C paralel
-rem --lto=no             : matikan LTO agar tahap linking tidak bottleneck di 1-2 core
-rem --enable-plugin=pyside6 : plugin resmi Nuitka untuk membungkus DLL & style Qt6 secara utuh
-rem --assume-yes-for-downloads : otomatis mengunduh MinGW64 C compiler & ccache jika belum terpasang
+rem --standalone               : equivalent to --onedir in PyInstaller (produces a .dist folder)
+rem --jobs                     : use all logical CPU cores for parallel C compilation
+rem --lto=no                   : disable LTO so linking does not bottleneck on 1-2 cores
+rem --enable-plugin=pyside6    : official Nuitka plugin to bundle Qt6 DLLs & styles completely
+rem --assume-yes-for-downloads : automatically download MinGW64 C compiler & ccache if not installed
 set "PYTHONPATH=%CD%\src"
-echo [4g] Menjalankan Nuitka dengan %NUMBER_OF_PROCESSORS% CPU thread ^(LTO OFF^)...
-echo [INFO] Fase awal ^(analisis Python -^> C^) memang 1 core; fase compile C berikutnya pakai semua core.
+echo [4g] Running Nuitka with %NUMBER_OF_PROCESSORS% CPU threads ^(LTO OFF^)...
+echo [INFO] The initial phase ^(Python -^> C analysis^) is single-core; the C compilation phase uses all cores.
 "%VENV_PY%" -m nuitka ^
     --standalone ^
+    %ISOLATION_FLAG% ^
     --jobs=%NUMBER_OF_PROCESSORS% ^
     --lto=no ^
     --assume-yes-for-downloads ^
@@ -149,34 +160,49 @@ echo [INFO] Fase awal ^(analisis Python -^> C^) memang 1 core; fase compile C be
     --include-module=win32net ^
     --include-module=win32netcon ^
     --include-module=win32api ^
+    --include-module=win32com.shell.shell ^
+    --include-module=win32com.shell.shellcon ^
     --include-module=pywintypes ^
     src\main.py || goto :fail
 
 echo.
-echo [5/5] Memeriksa hasil build Nuitka...
+echo [5/5] Verifying Nuitka build output...
 set "OUT_DIR=dist_nuitka\main.dist"
-if not exist "%OUT_DIR%\%APP_NAME%.exe" ( echo [ERROR] %APP_NAME%.exe tidak terbentuk di %OUT_DIR%. & goto :fail )
+if not exist "%OUT_DIR%\%APP_NAME%.exe" ( echo [ERROR] %APP_NAME%.exe was not created in %OUT_DIR%. & goto :fail )
 if not exist "%OUT_DIR%\sqlite3.dll" (
     "%VENV_PY%" -c "import os, shutil, sys; src = os.path.join(sys.base_prefix, 'DLLs', 'sqlite3.dll'); shutil.copy2(src, r'%OUT_DIR%\sqlite3.dll') if os.path.isfile(src) else None"
 )
-if not exist "%OUT_DIR%\sqlite3.dll" ( echo [ERROR] sqlite3.dll tidak ada di %OUT_DIR% ^(dibutuhkan oleh _history_native^). & goto :fail )
-if not exist "%OUT_DIR%\config\config.conf"     echo [PERINGATAN] config\config.conf tidak ada di hasil build.
-if not exist "%OUT_DIR%\about.json"             echo [PERINGATAN] about.json tidak ada di hasil build.
-if not exist "%OUT_DIR%\assets\icons\icon.ico"  echo [PERINGATAN] folder assets tidak ikut terbawa.
+if not exist "%OUT_DIR%\sqlite3.dll" ( echo [ERROR] sqlite3.dll is missing in %OUT_DIR% ^(required by _history_native^). & goto :fail )
+if not exist "%OUT_DIR%\config\config.conf"     echo [WARN] config\config.conf is missing from the build output.
+if not exist "%OUT_DIR%\about.json"             echo [WARN] about.json is missing from the build output.
+if not exist "%OUT_DIR%\assets\icons\icon.ico"  echo [WARN] assets folder was not included in the build output.
+
+if defined BOUND_FLAG (
+    > "%OUT_DIR%\.bound_build" echo bound
+) else (
+    if exist "%OUT_DIR%\.bound_build" del /f /q "%OUT_DIR%\.bound_build"
+)
 
 echo.
 echo ============================================================
-echo  Build Nuitka Selesai!
-echo  Hasil : %OUT_DIR%\%APP_NAME%.exe
-echo  Kirim/pindahkan SELURUH folder %OUT_DIR% ke PC lain.
-echo  Data pengguna tetap aman tersimpan di AppData\GinkgoApp.
+echo  Nuitka Build Complete!
+echo  Output: %OUT_DIR%\%APP_NAME%.exe
+if defined BOUND_FLAG (
+    echo  Note  : Release ^(bound^) build requires the signed Release installer ^(Program Files + GinkgoVault^).
+) else (
+    echo  Copy/move the ENTIRE %OUT_DIR% folder to another PC.
+)
+echo  Portable preferences use Roaming. Device data uses Local.
+if defined BOUND_FLAG (
+    "%VENV_PY%" -B scripts\sign_release.py || goto :fail
+)
 echo ============================================================
 pause
 exit /b 0
 
 :find_base_python
 set "BASE_PY="
-rem 1. Coba py launcher dulu
+rem 1. Try the py launcher first
 where py >nul 2>nul
 if not errorlevel 1 (
     for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
@@ -188,7 +214,7 @@ if not errorlevel 1 (
 )
 if defined BASE_PY exit /b 0
 
-rem 2. Cari python.exe di PATH sambil mengabaikan alias Microsoft Store (WindowsApps)
+rem 2. Search for python.exe on PATH while ignoring the Microsoft Store alias (WindowsApps)
 for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
     echo "%%~P" | findstr /i "WindowsApps" >nul
     if errorlevel 1 (
@@ -200,7 +226,7 @@ for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
 )
 if defined BASE_PY exit /b 0
 
-rem 3. Fallback ke lokasi instalasi standar python.org per-user / system
+rem 3. Fallback to standard python.org per-user / system install locations
 for %%V in (Python310 Python311 Python312 Python313) do (
     if not defined BASE_PY if exist "%LOCALAPPDATA%\Programs\Python\%%V\python.exe" set "BASE_PY=%LOCALAPPDATA%\Programs\Python\%%V\python.exe"
     if not defined BASE_PY if exist "C:\%%V\python.exe" set "BASE_PY=C:\%%V\python.exe"
@@ -209,6 +235,6 @@ exit /b 0
 
 :fail
 echo.
-echo Build Nuitka GAGAL. Lihat pesan error di atas.
+echo Nuitka build FAILED. See the error message above.
 pause
 exit /b 1

@@ -23,5 +23,4 @@ def acquire() -> bool:
         return True
     if lock.error() == QLockFile.LockError.LockFailedError:
         return False
-    userdata.log(f"[WARN] The single-instance lock could not be created ({lock.error()}); continuing without it.")
-    return True
+    raise OSError(f"Could not acquire the profile lock ({lock.error()}).")

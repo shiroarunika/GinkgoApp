@@ -334,7 +334,8 @@ class DataUI(QWidget):
         return {
             "saved_dir": saved_dir,
             "saved": storage_info.dir_size(saved_dir, skip=[data_dir]),
-            "app": storage_info.dir_size(data_dir, skip=[thumbnails.THUMB_DIR, saved_dir]),
+            "app": (storage_info.dir_size(data_dir, skip=[thumbnails.THUMB_DIR, saved_dir, userdata.ROAMING_DIR])
+                    + storage_info.dir_size(userdata.ROAMING_DIR)),
             "cache": thumbnails.disk_cache_stats(),
             "disk": storage_info.disk_usage_of(saved_dir),
             "disk_label": saved_drive,

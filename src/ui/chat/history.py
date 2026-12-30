@@ -36,7 +36,7 @@ class HistoryManager:
         )
         self._pending_ops = {}
         self._unreadable = {}
-        self._ephemeral = {}
+        self._ephemeral = _history_native.ephemeral_new()
         self._lock = threading.RLock()
         self.on_error = on_error
         self.last_error = ""
@@ -61,8 +61,19 @@ class HistoryManager:
         evicted, _ram = self._store.evict(ttl_sec=ttl, max_ram_bytes=cap)
         return int(evicted)
 
+    def wipe_ram_cache(self, include_active: bool = True) -> int:
+        self.flush()
+        with self._io_lock:
+            evicted, _ram = self._store.wipe_cache(include_active=include_active)
+            return int(evicted)
+
     def cache_stats(self) -> dict:
-        return self._store.stats()
+        stats = self._store.stats()
+        eph = _history_native.ephemeral_stats(self._ephemeral)
+        stats["ephemeral_chats"] = int(eph.get("chats", 0))
+        stats["ephemeral_messages"] = int(eph.get("messages", 0))
+        stats["ephemeral_ram_protected"] = bool(eph.get("ram_protected", False))
+        return stats
 
     def _read_disk_locked(self, target_id: str) -> bool:
         try:
@@ -166,13 +177,7 @@ class HistoryManager:
         if not target_id or not (query or "").strip():
             return []
         if self.is_ephemeral(target_id):
-            q = query.strip().lower()
-            out = []
-            for m in self.cached_messages(target_id):
-                text = str(m.get("content") or m.get("file_name") or "").lower()
-                if q in text:
-                    out.append(m)
-            return out
+            return _history_native.ephemeral_search(self._ephemeral, target_id, query.strip(), bool(fuzzy))
         with self._cond:
             is_dirty = target_id in self._dirty
         if is_dirty:
@@ -320,25 +325,25 @@ class HistoryManager:
             self._schedule(target_id)
 
     def cached_messages(self, target_id: str) -> list:
+        if self.is_ephemeral(target_id):
+            return _history_native.ephemeral_messages(self._ephemeral, target_id)
         with self._lock:
-            if self.is_ephemeral(target_id):
-                return [dict(m) for m in self._ephemeral.get(target_id, ())]
             if target_id in self._unreadable:
                 return list(self._unreadable[target_id])
         return self._store.cached_messages(target_id)
 
     def cached_message_count(self, target_id: str) -> int:
+        if self.is_ephemeral(target_id):
+            return int(_history_native.ephemeral_count(self._ephemeral, target_id))
         with self._lock:
-            if self.is_ephemeral(target_id):
-                return len(self._ephemeral.get(target_id, ()))
             if target_id in self._unreadable:
                 return len(self._unreadable[target_id])
         return self._store.cached_count(target_id)
 
     def total_message_count(self, target_id: str) -> int:
+        if self.is_ephemeral(target_id):
+            return int(_history_native.ephemeral_count(self._ephemeral, target_id))
         with self._lock:
-            if self.is_ephemeral(target_id):
-                return len(self._ephemeral.get(target_id, ()))
             if target_id in self._unreadable:
                 return len(self._unreadable[target_id])
         return self._store.total_count(target_id)
@@ -351,11 +356,7 @@ class HistoryManager:
         if not target_id or not msg_id:
             return None
         if self.is_ephemeral(target_id):
-            with self._lock:
-                lst = self._ephemeral.get(target_id, ())
-                seq_iter = reversed(lst) if newest_first else lst
-                found = next((m for m in seq_iter if m.get("msg_id") == msg_id), None)
-                return dict(found) if found is not None else None
+            return _history_native.ephemeral_find(self._ephemeral, target_id, str(msg_id), bool(newest_first))
         self._ensure_loaded(target_id)
         with self._lock:
             if target_id in self._unreadable:
@@ -365,20 +366,14 @@ class HistoryManager:
 
     def find_cached_message(self, msg_id: str) -> tuple[str | None, dict | None]:
         if msg_id:
-            with self._lock:
-                for tid, lst in self._ephemeral.items():
-                    for m in reversed(lst):
-                        if m.get("msg_id") == msg_id:
-                            return tid, dict(m)
+            tid, found = _history_native.ephemeral_find_any(self._ephemeral, str(msg_id))
+            if found is not None:
+                return tid, found
         return self._store.find_cached_message(msg_id)
 
     def append(self, target_id: str, msg_data: dict) -> dict | None:
         if self.is_ephemeral(target_id):
-            with self._lock:
-                lst = self._ephemeral.setdefault(target_id, [])
-                prev = dict(lst[-1]) if lst else None
-                lst.append(dict(msg_data))
-                return prev
+            return _history_native.ephemeral_append(self._ephemeral, target_id, msg_data)
         self._ensure_loaded(target_id)
         with self._lock:
             if target_id in self._unreadable:
@@ -394,23 +389,14 @@ class HistoryManager:
     def update_message(self, target_id: str, msg: dict, changes: dict, *,
                        remove: tuple[str, ...] = (), persist: bool = True) -> None:
         if self.is_ephemeral(target_id):
-            with self._lock:
-                if not isinstance(msg, dict):
-                    return
-                mid = msg.get("msg_id")
-                lst = self._ephemeral.get(target_id) or []
-                stored = None
-                if mid:
-                    stored = next((m for m in reversed(lst) if m.get("msg_id") == mid), None)
-                else:
-                    stored = next((m for m in reversed(lst) if m == msg), None)
-                msg.update(changes)
-                for key in remove:
-                    msg.pop(key, None)
-                if stored is not None and stored is not msg:
-                    stored.update(changes)
-                    for key in remove:
-                        stored.pop(key, None)
+            if not isinstance(msg, dict):
+                return
+            old_mid = str(msg.get("msg_id") or "")
+            old_json = b"" if old_mid else _history_native.json_dumps(msg)
+            msg.update(changes)
+            for key in remove:
+                msg.pop(key, None)
+            _history_native.ephemeral_update(self._ephemeral, target_id, old_mid, old_json, msg)
             return
         with self._lock:
             old_mid = str(msg.get("msg_id") or "") if isinstance(msg, dict) else ""
@@ -427,21 +413,9 @@ class HistoryManager:
 
     def remove(self, target_id: str, msg_data: dict) -> bool:
         if self.is_ephemeral(target_id):
-            with self._lock:
-                lst = self._ephemeral.get(target_id)
-                if not lst:
-                    return False
-                mid = msg_data.get("msg_id") if isinstance(msg_data, dict) else None
-                if mid:
-                    for i in range(len(lst) - 1, -1, -1):
-                        if lst[i].get("msg_id") == mid:
-                            lst.pop(i)
-                            return True
-                try:
-                    lst.remove(msg_data)
-                    return True
-                except ValueError:
-                    return False
+            if not isinstance(msg_data, dict):
+                return False
+            return bool(_history_native.ephemeral_remove(self._ephemeral, target_id, msg_data))
         self._ensure_loaded(target_id)
         with self._lock:
             if target_id in self._unreadable:
@@ -532,9 +506,7 @@ class HistoryManager:
 
     def delete(self, target_id: str) -> bool:
         if self.is_ephemeral(target_id):
-            with self._lock:
-                existed = self._ephemeral.pop(target_id, None) is not None
-            return existed
+            return bool(_history_native.ephemeral_delete(self._ephemeral, target_id))
         dropped = []
         with self._io_lock:
             with self._cond:
@@ -558,12 +530,7 @@ class HistoryManager:
         if not old_id or not new_id or old_id == new_id:
             return False
         if self.is_ephemeral(old_id) or self.is_ephemeral(new_id):
-            with self._lock:
-                msgs = self._ephemeral.pop(old_id, None)
-                if msgs is None:
-                    return False
-                self._ephemeral.setdefault(new_id, []).extend(msgs)
-                return True
+            return bool(_history_native.ephemeral_rename(self._ephemeral, old_id, new_id))
         self.flush()
         with self._io_lock:
             with self._lock:

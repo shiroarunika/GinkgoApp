@@ -18,7 +18,6 @@ except ImportError:
 PACKAGE_NAME = "GinkgoApp.ExplorerMenu"
 VERB_CLSID = "B5C4F3A2-8D1E-4F6A-9C27-3E5A7D9B1F40"
 DLL_NAME = "GinkgoExplorerCmd.dll"
-MSIX_NAME = "GinkgoExplorerMenu.msix"
 PUBLISHER = "CN=GinkgoApp"
 PACKAGE_REVISION = 2
 MIN_BUILD = 22000
@@ -29,14 +28,8 @@ _IS_BUILD = bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 _CREATE_NO_WINDOW = 0x08000000
 
 DEV_MODE_NOTE = (
-    "The classic right-click entry is on. To also show it in the main Windows 11 menu, install Ginkgo App as "
-    "administrator with the Explorer menu option ticked, or turn on Developer Mode (Settings > System > "
-    "For developers), then switch this option off and on again."
-)
-TRUST_NOTE = (
-    "The classic right-click entry is on, but Windows did not accept the signed package for the main menu. "
-    "The signing certificate is probably not trusted on this PC: reinstall Ginkgo App as administrator with the "
-    "Explorer menu option ticked."
+    "The classic entry is on. For the main Windows 11 menu, enable Developer Mode "
+    "and switch this option off and on again."
 )
 RESTART_NOTE = (
     "The main Windows 11 menu entry was registered. If it does not show up yet, restart File Explorer "
@@ -258,12 +251,6 @@ def _delete_registry():
         _log_handled("[EXPLORER_MENU_WIN11] _delete_registry | Could not remove registry key")
 
 
-def _msix_path():
-    exe = _exe_path()
-    path = ntpath.join(ntpath.dirname(exe), MSIX_NAME) if exe else None
-    return path if path and os.path.isfile(path) else None
-
-
 def _stamp(exe: str) -> str:
     return f"{exe}|{PACKAGE_REVISION}"
 
@@ -272,9 +259,7 @@ def register():
     if not supported():
         return False, ""
     exe = _exe_path()
-    msix = _msix_path()
-    dev_mode = developer_mode()
-    if not msix and not dev_mode:
+    if not developer_mode():
         return False, DEV_MODE_NOTE
     stamp = _stamp(exe)
     _set_value("Attempted", stamp)
@@ -283,14 +268,6 @@ def register():
     location = _ps_quote(ntpath.dirname(exe))
     remove = "$ErrorActionPreference = 'Stop'; " + _remove_script() + "; "
 
-    output = ""
-    if msix:
-        code, output = _run_powershell(remove + f"Add-AppxPackage -Path {_ps_quote(msix)} -ExternalLocation {location}")
-        if code == 0:
-            _set_value("Registered", stamp)
-            return True, RESTART_NOTE
-        if not dev_mode:
-            return False, TRUST_NOTE + "\n\n" + _tail(output, code)
     manifest = _write_package_files(ntpath.basename(exe))
     code, output = _run_powershell(remove + f"Add-AppxPackage -Register {_ps_quote(manifest)} -ExternalLocation {location}")
     if code != 0:

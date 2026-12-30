@@ -5,6 +5,7 @@ title Ginkgo App - Cleaner
 echo Folder yang akan DIHAPUS PERMANEN:
 echo   %APPDATA%\FwPyTools
 echo   %APPDATA%\GinkgoApp
+echo   %LOCALAPPDATA%\GinkgoApp
 echo.
 echo Isi GinkgoApp: config, kunci enkripsi (vault), riwayat chat, daftar peer, foto profil.
 echo Setelah dihapus, semua itu hilang dan tidak bisa dipulihkan.
@@ -12,9 +13,9 @@ echo File yang diterima (Documents\GinkgoApp) TIDAK dihapus.
 echo.
 
 rem Tutup aplikasi dulu supaya file tidak terkunci
-tasklist /FI "IMAGENAME eq GinkgoNet.exe" 2>nul | find /I "GinkgoNet.exe" >nul
+tasklist /FI "IMAGENAME eq GinkgoApp.exe" 2>nul | find /I "GinkgoApp.exe" >nul
 if not errorlevel 1 (
-    echo GinkgoNet.exe sedang berjalan. Tutup aplikasinya dulu, lalu jalankan ulang file ini.
+    echo GinkgoApp.exe sedang berjalan. Tutup aplikasinya dulu, lalu jalankan ulang file ini.
     echo.
     pause
     exit /b 1
@@ -30,6 +31,7 @@ echo.
 
 call :wipe "%APPDATA%\FwPyTools"
 call :wipe "%APPDATA%\GinkgoApp"
+if defined LOCALAPPDATA call :wipe "%LOCALAPPDATA%\GinkgoApp"
 
 echo.
 echo Selesai.

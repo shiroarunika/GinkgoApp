@@ -1,30 +1,91 @@
+# Python & virtual environments
 __pycache__/
 *.py[cod]
-*$py.class
 *.egg-info/
-.pytest_cache/
-
 .venv/
-venv/
-env/
 
+# Native C/C++ build artifacts
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+*.pyd
+*.dll
+
+# Packaging & build outputs
+*.build/
+*.dist/
+*.onefile-build/
 build/
-docs/
 build_nuitka/
-dist_installer/
 dist/
 dist_nuitka/
-installer/
+dist_installer/
+installer/*
+!installer/GinkgoApp.iss
 *.spec
+.bound_build
+nuitka-crash-report.xml
+GinkgoApp_Setup_*.sha256.json
 
-.DS_Store
+# Signing keys, release signatures & local build helpers
+GinkgoPrivate/
+GinkgoOffline/
+*.pem
+*.key
+*.pub
+*.auth
+*.sig
+release.manifest
+.env
+.env.*
+/Building/
+signing.local.json
+credentials.json
+secrets.json
+secrets.yaml
+secrets.yml
+*.passphrase
+
+# Public signing artifacts belong in releases. Keep src/core/release_public.py in Git.
+
+
+# GinkgoApp runtime data, backups & logs
+vault.dat
+secrets.dat
+secrets.conf
+secrets.conf.bak
+history.db
+history.db-*
+*.ginkgobak
+*.log
+*.tmp
+*.bak
+
+# Test caches
+.pytest_cache/
+.coverage
+.coverage.*
+.tox/
+.nox/
+coverage.xml
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# OS & editor files
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
 
+# Local project utilities & private docs
+docs/
 Backup.bat
 map-project.bat
 count_loc.py
 agent.md
 color_pallete.txt
-Raw Viewer.exe

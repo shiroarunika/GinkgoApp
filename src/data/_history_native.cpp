@@ -22,7 +22,9 @@
 #endif
 
 #include <Python.h>
+#include "../security/vault_client.hpp"
 #include <windows.h>
+#include <wincrypt.h>
 
 #include <algorithm>
 #include <array>
@@ -45,271 +47,8 @@
 namespace {
 
 // =========================================================================
-// Memory Hygiene & Time Helpers
-// =========================================================================
+#include "../security/fernet.hpp"
 
-inline void secure_zero(void* ptr, size_t len) noexcept {
-    if (ptr && len) SecureZeroMemory(ptr, len);
-}
-
-struct Key32 {
-    std::array<uint8_t, 32> b{};
-    Key32() = default;
-    explicit Key32(const uint8_t* src) { std::memcpy(b.data(), src, 32); }
-    Key32(const Key32&) = delete;
-    Key32& operator=(const Key32&) = delete;
-    ~Key32() { secure_zero(b.data(), b.size()); }
-    const uint8_t* sign_key() const noexcept { return b.data(); }       // 16B HMAC-SHA256 key
-    const uint8_t* enc_key() const noexcept { return b.data() + 16; }   // 16B AES-128-CBC key
-};
-
-inline bool ct_equal32(const uint8_t a[32], const uint8_t b[32]) noexcept {
-    uint8_t diff = 0;
-    for (int i = 0; i < 32; ++i) diff |= (uint8_t)(a[i] ^ b[i]);
-    return diff == 0;
-}
-
-inline int64_t steady_now_ms() noexcept {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-static std::wstring get_python_dlls_dir() {
-    wchar_t buf[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0]) - 1));
-    if (n == 0) return {};
-    std::wstring exe(buf, n);
-    size_t pos = exe.find_last_of(L"\\/");
-    if (pos == std::wstring::npos) return {};
-    return exe.substr(0, pos) + L"\\DLLs\\";
-}
-
-static HMODULE load_python_or_system_dll(const wchar_t* const* names, size_t count) {
-    // 1. Already loaded in process?
-    for (size_t i = 0; i < count; ++i) {
-        if (HMODULE h = GetModuleHandleW(names[i])) return h;
-    }
-    // 2. Python DLLs directory next to python.exe / Nuitka exe directory
-    std::wstring dlls = get_python_dlls_dir();
-    wchar_t exe_dir_buf[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(nullptr, exe_dir_buf, (DWORD)(sizeof(exe_dir_buf) / sizeof(exe_dir_buf[0]) - 1));
-    std::wstring exe_dir;
-    if (n > 0) {
-        std::wstring tmp(exe_dir_buf, n);
-        size_t pos = tmp.find_last_of(L"\\/");
-        if (pos != std::wstring::npos) exe_dir = tmp.substr(0, pos + 1);
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!exe_dir.empty()) {
-            if (HMODULE h = LoadLibraryW((exe_dir + names[i]).c_str())) return h;
-        }
-        if (!dlls.empty()) {
-            if (HMODULE h = LoadLibraryW((dlls + names[i]).c_str())) return h;
-        }
-        if (HMODULE h = LoadLibraryW(names[i])) return h;
-    }
-    return nullptr;
-}
-
-// =========================================================================
-// 1. Dynamic OpenSSL EVP Loader (Fernet AES-128-CBC + HMAC-SHA256)
-// =========================================================================
-
-struct EVP_CIPHER;
-struct EVP_CIPHER_CTX;
-struct EVP_MD;
-
-struct OpenSslApi {
-    HMODULE dll = nullptr;
-    const EVP_CIPHER* (*EVP_aes_128_cbc)() = nullptr;
-    const EVP_MD* (*EVP_sha256)() = nullptr;
-    EVP_CIPHER_CTX* (*EVP_CIPHER_CTX_new)() = nullptr;
-    void (*EVP_CIPHER_CTX_free)(EVP_CIPHER_CTX*) = nullptr;
-    int (*EVP_EncryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const uint8_t*, const uint8_t*) = nullptr;
-    int (*EVP_EncryptUpdate)(EVP_CIPHER_CTX*, uint8_t*, int*, const uint8_t*, int) = nullptr;
-    int (*EVP_EncryptFinal_ex)(EVP_CIPHER_CTX*, uint8_t*, int*) = nullptr;
-    int (*EVP_DecryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const uint8_t*, const uint8_t*) = nullptr;
-    int (*EVP_DecryptUpdate)(EVP_CIPHER_CTX*, uint8_t*, int*, const uint8_t*, int) = nullptr;
-    int (*EVP_DecryptFinal_ex)(EVP_CIPHER_CTX*, uint8_t*, int*) = nullptr;
-    uint8_t* (*HMAC)(const EVP_MD*, const void*, int, const uint8_t*, size_t, uint8_t*, unsigned int*) = nullptr;
-    int (*RAND_bytes)(uint8_t*, int) = nullptr;
-
-    std::once_flag once;
-    bool ok = false;
-
-    bool ensure_loaded() {
-        std::call_once(once, [this]() {
-            static const wchar_t* kNames[] = {
-                L"libcrypto-3-x64.dll", L"libcrypto-3.dll",
-                L"libcrypto-1_1-x64.dll", L"libcrypto-1_1.dll",
-            };
-            dll = load_python_or_system_dll(kNames, sizeof(kNames) / sizeof(kNames[0]));
-            if (!dll) return;
-            auto sym = [this](const char* name) -> void* {
-                return reinterpret_cast<void*>(GetProcAddress(dll, name));
-            };
-            EVP_aes_128_cbc = reinterpret_cast<decltype(EVP_aes_128_cbc)>(sym("EVP_aes_128_cbc"));
-            EVP_sha256 = reinterpret_cast<decltype(EVP_sha256)>(sym("EVP_sha256"));
-            EVP_CIPHER_CTX_new = reinterpret_cast<decltype(EVP_CIPHER_CTX_new)>(sym("EVP_CIPHER_CTX_new"));
-            EVP_CIPHER_CTX_free = reinterpret_cast<decltype(EVP_CIPHER_CTX_free)>(sym("EVP_CIPHER_CTX_free"));
-            EVP_EncryptInit_ex = reinterpret_cast<decltype(EVP_EncryptInit_ex)>(sym("EVP_EncryptInit_ex"));
-            EVP_EncryptUpdate = reinterpret_cast<decltype(EVP_EncryptUpdate)>(sym("EVP_EncryptUpdate"));
-            EVP_EncryptFinal_ex = reinterpret_cast<decltype(EVP_EncryptFinal_ex)>(sym("EVP_EncryptFinal_ex"));
-            EVP_DecryptInit_ex = reinterpret_cast<decltype(EVP_DecryptInit_ex)>(sym("EVP_DecryptInit_ex"));
-            EVP_DecryptUpdate = reinterpret_cast<decltype(EVP_DecryptUpdate)>(sym("EVP_DecryptUpdate"));
-            EVP_DecryptFinal_ex = reinterpret_cast<decltype(EVP_DecryptFinal_ex)>(sym("EVP_DecryptFinal_ex"));
-            HMAC = reinterpret_cast<decltype(HMAC)>(sym("HMAC"));
-            RAND_bytes = reinterpret_cast<decltype(RAND_bytes)>(sym("RAND_bytes"));
-            ok = EVP_aes_128_cbc && EVP_sha256 && EVP_CIPHER_CTX_new && EVP_CIPHER_CTX_free &&
-                 EVP_EncryptInit_ex && EVP_EncryptUpdate && EVP_EncryptFinal_ex &&
-                 EVP_DecryptInit_ex && EVP_DecryptUpdate && EVP_DecryptFinal_ex &&
-                 HMAC && RAND_bytes;
-        });
-        return ok;
-    }
-};
-
-static OpenSslApi g_ssl;
-
-struct EvpCtxGuard {
-    EVP_CIPHER_CTX* ctx = nullptr;
-    EvpCtxGuard() : ctx(g_ssl.EVP_CIPHER_CTX_new ? g_ssl.EVP_CIPHER_CTX_new() : nullptr) {}
-    EvpCtxGuard(const EvpCtxGuard&) = delete;
-    EvpCtxGuard& operator=(const EvpCtxGuard&) = delete;
-    ~EvpCtxGuard() { if (ctx && g_ssl.EVP_CIPHER_CTX_free) g_ssl.EVP_CIPHER_CTX_free(ctx); }
-};
-
-// URL-safe Base64 (RFC 4648 §5, with '=' padding — exact Fernet format)
-static std::string b64url_encode(const uint8_t* data, size_t len) {
-    static constexpr char kTab[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    out.resize(((len + 2) / 3) * 4);
-    size_t i = 0, o = 0;
-    while (i + 3 <= len) {
-        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
-        out[o++] = kTab[(v >> 18) & 63];
-        out[o++] = kTab[(v >> 12) & 63];
-        out[o++] = kTab[(v >> 6) & 63];
-        out[o++] = kTab[v & 63];
-        i += 3;
-    }
-    if (i < len) {
-        uint32_t v = (uint32_t)data[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
-        out[o++] = kTab[(v >> 18) & 63];
-        out[o++] = kTab[(v >> 12) & 63];
-        out[o++] = (i + 1 < len) ? kTab[(v >> 6) & 63] : '=';
-        out[o++] = '=';
-    }
-    return out;
-}
-
-static bool b64url_decode(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
-    // Trim leading/trailing whitespace
-    while (len > 0 && (data[0] == ' ' || data[0] == '\n' || data[0] == '\r' || data[0] == '\t')) { data++; len--; }
-    while (len > 0 && (data[len - 1] == ' ' || data[len - 1] == '\n' || data[len - 1] == '\r' || data[len - 1] == '\t')) { len--; }
-    if (len == 0 || (len % 4) != 0) return false;
-    static const auto dec_val = [](uint8_t c) noexcept -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '-' || c == '+') return 62;
-        if (c == '_' || c == '/') return 63;
-        return -1;
-    };
-    size_t pad = 0;
-    if (data[len - 1] == '=') pad++;
-    if (data[len - 2] == '=') pad++;
-    out.resize((len / 4) * 3 - pad);
-    size_t o = 0;
-    for (size_t i = 0; i < len; i += 4) {
-        int a = dec_val(data[i]);
-        int b = dec_val(data[i + 1]);
-        if (a < 0 || b < 0) return false;
-        bool p2 = (data[i + 2] == '=');
-        bool p3 = (data[i + 3] == '=');
-        int c = p2 ? 0 : dec_val(data[i + 2]);
-        int d = p3 ? 0 : dec_val(data[i + 3]);
-        if (c < 0 || d < 0) return false;
-        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
-        out[o++] = (uint8_t)((v >> 16) & 0xFF);
-        if (!p2 && o < out.size()) out[o++] = (uint8_t)((v >> 8) & 0xFF);
-        if (!p3 && o < out.size()) out[o++] = (uint8_t)(v & 0xFF);
-    }
-    return true;
-}
-
-static bool fernet_encrypt_evp(const Key32& key, const uint8_t* pt, size_t pt_len, std::string& token_out) {
-    if (!g_ssl.ensure_loaded()) return false;
-    uint8_t iv[16];
-    if (g_ssl.RAND_bytes(iv, 16) != 1) return false;
-
-    uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
-    // Raw binary token: 1B version(0x80) + 8B ts + 16B iv + ct (aligned to 16B, +1..16) + 32B HMAC
-    std::vector<uint8_t> raw;
-    raw.resize(1 + 8 + 16 + pt_len + 16 + 32);
-    raw[0] = 0x80u;
-    for (int i = 0; i < 8; ++i) raw[1 + i] = (uint8_t)((ts >> ((7 - i) * 8)) & 0xFFu);
-    std::memcpy(raw.data() + 9, iv, 16);
-
-    EvpCtxGuard guard;
-    if (!guard.ctx) return false;
-    if (g_ssl.EVP_EncryptInit_ex(guard.ctx, g_ssl.EVP_aes_128_cbc(), nullptr, key.enc_key(), iv) != 1) return false;
-    int len1 = 0, len2 = 0;
-    if (pt_len > 0) {
-        if (g_ssl.EVP_EncryptUpdate(guard.ctx, raw.data() + 25, &len1, pt, (int)pt_len) != 1) return false;
-    }
-    if (g_ssl.EVP_EncryptFinal_ex(guard.ctx, raw.data() + 25 + len1, &len2) != 1) return false;
-    size_t ct_len = (size_t)(len1 + len2);
-    size_t body_len = 25 + ct_len;
-
-    unsigned int mac_len = 0;
-    if (!g_ssl.HMAC(g_ssl.EVP_sha256(), key.sign_key(), 16, raw.data(), body_len, raw.data() + body_len, &mac_len) || mac_len != 32) {
-        return false;
-    }
-    token_out = b64url_encode(raw.data(), body_len + 32);
-    return true;
-}
-
-static bool fernet_decrypt_evp(const Key32& key, const uint8_t* token, size_t token_len, std::string& pt_out) {
-    if (!g_ssl.ensure_loaded()) return false;
-    std::vector<uint8_t> raw;
-    if (!b64url_decode(token, token_len, raw)) return false;
-    // Minimum Fernet binary size: 1B ver + 8B ts + 16B iv + 16B min ct + 32B hmac = 73 bytes
-    if (raw.size() < 73 || raw[0] != 0x80u) return false;
-    size_t body_len = raw.size() - 32;
-    size_t ct_len = body_len - 25;
-    if (ct_len == 0 || (ct_len % 16) != 0) return false;
-
-    uint8_t expected_mac[32];
-    unsigned int mac_len = 0;
-    if (!g_ssl.HMAC(g_ssl.EVP_sha256(), key.sign_key(), 16, raw.data(), body_len, expected_mac, &mac_len) || mac_len != 32) {
-        return false;
-    }
-    bool mac_ok = ct_equal32(expected_mac, raw.data() + body_len);
-    secure_zero(expected_mac, sizeof(expected_mac));
-    if (!mac_ok) return false;
-
-    EvpCtxGuard guard;
-    if (!guard.ctx) return false;
-    if (g_ssl.EVP_DecryptInit_ex(guard.ctx, g_ssl.EVP_aes_128_cbc(), nullptr, key.enc_key(), raw.data() + 9) != 1) {
-        return false;
-    }
-    pt_out.resize(ct_len + 16);
-    int len1 = 0, len2 = 0;
-    if (g_ssl.EVP_DecryptUpdate(guard.ctx, reinterpret_cast<uint8_t*>(pt_out.data()), &len1, raw.data() + 25, (int)ct_len) != 1) {
-        pt_out.clear();
-        return false;
-    }
-    if (g_ssl.EVP_DecryptFinal_ex(guard.ctx, reinterpret_cast<uint8_t*>(pt_out.data()) + len1, &len2) != 1) {
-        pt_out.clear();
-        return false;
-    }
-    pt_out.resize((size_t)(len1 + len2));
-    return true;
-}
-
-// =========================================================================
 // 2. Dynamic SQLite3 C API Loader (uses Python's bundled sqlite3.dll)
 // =========================================================================
 
@@ -1085,18 +824,114 @@ static bool extract_msg_dict_meta(PyObject* msg_dict, std::string& msg_id, doubl
 }
 
 // =========================================================================
-// 4. Encrypted SQLite + Native RAM Cache Engine (15 initial, 20m TTL, 200MB LRU)
+// 4. Encrypted SQLite + Protected Native RAM Cache Engine (15 initial, 5m TTL, 32MB LRU)
 // =========================================================================
+
+// Holds cached chat JSON encrypted in RAM via Windows CryptProtectMemory
+// (CRYPTPROTECTMEMORY_SAME_PROCESS) with RAII SecureZeroMemory on destruction.
+class ProtectedText {
+    std::string buf_;
+    size_t orig_len_ = 0;
+    bool encrypted_ = false;
+public:
+    ProtectedText() = default;
+    explicit ProtectedText(const std::string& plain) { set(plain); }
+    ProtectedText(ProtectedText&& other) noexcept
+        : buf_(std::move(other.buf_)), orig_len_(other.orig_len_), encrypted_(other.encrypted_) {
+        other.orig_len_ = 0;
+        other.encrypted_ = false;
+    }
+    ProtectedText& operator=(ProtectedText&& other) noexcept {
+        if (this != &other) {
+            clear();
+            buf_ = std::move(other.buf_);
+            orig_len_ = other.orig_len_;
+            encrypted_ = other.encrypted_;
+            other.orig_len_ = 0;
+            other.encrypted_ = false;
+        }
+        return *this;
+    }
+    ProtectedText(const ProtectedText&) = delete;
+    ProtectedText& operator=(const ProtectedText&) = delete;
+    ~ProtectedText() { clear(); }
+
+    void clear() noexcept {
+        if (!buf_.empty()) {
+            secure_zero(buf_.data(), buf_.size());
+            buf_.clear();
+        }
+        orig_len_ = 0;
+        encrypted_ = false;
+    }
+
+    bool set(const std::string& plain) {
+        clear();
+        if (plain.empty()) return true;
+        orig_len_ = plain.size();
+        constexpr size_t kBlock = 16; // CRYPTPROTECTMEMORY_BLOCK_SIZE
+        size_t padded = ((orig_len_ + kBlock - 1) / kBlock) * kBlock;
+        buf_.assign(padded, '\0');
+        std::memcpy(buf_.data(), plain.data(), orig_len_);
+        if (CryptProtectMemory(buf_.data(), static_cast<DWORD>(buf_.size()), CRYPTPROTECTMEMORY_SAME_PROCESS)) {
+            encrypted_ = true;
+            return true;
+        }
+        clear();
+        return false;
+    }
+
+    bool decrypt_to(std::string& out) const {
+        out.clear();
+        if (orig_len_ == 0 || buf_.empty()) return true;
+        if (!encrypted_) {
+            out.assign(buf_.data(), orig_len_);
+            return true;
+        }
+        std::string tmp = buf_;
+        if (!CryptUnprotectMemory(tmp.data(), static_cast<DWORD>(tmp.size()), CRYPTPROTECTMEMORY_SAME_PROCESS)) {
+            secure_zero(tmp.data(), tmp.size());
+            return false;
+        }
+        out.assign(tmp.data(), orig_len_);
+        secure_zero(tmp.data(), tmp.size());
+        return true;
+    }
+
+    bool equals_plain(const std::string& plain) const {
+        if (plain.size() != orig_len_) return false;
+        if (orig_len_ == 0) return true;
+        std::string dec;
+        bool ok = decrypt_to(dec) && dec == plain;
+        secure_zero(dec.data(), dec.size());
+        return ok;
+    }
+
+    size_t mem_bytes() const noexcept { return buf_.capacity(); }
+    bool is_encrypted() const noexcept { return encrypted_; }
+};
 
 struct CachedRow {
     int64_t seq = 0;
     std::string msg_id;
     std::string msg_type;
     double epoch = 0.0;
-    std::string json;
+    ProtectedText json;
+
+    CachedRow() = default;
+    CachedRow(int64_t s, std::string mid, std::string mtype, double ep, const std::string& plain_json)
+        : seq(s), msg_id(std::move(mid)), msg_type(std::move(mtype)), epoch(ep), json(plain_json) {}
+    CachedRow(CachedRow&&) noexcept = default;
+    CachedRow& operator=(CachedRow&&) noexcept = default;
+    CachedRow(const CachedRow&) = delete;
+    CachedRow& operator=(const CachedRow&) = delete;
+    ~CachedRow() {
+        if (!msg_id.empty()) secure_zero(msg_id.data(), msg_id.size());
+        if (!msg_type.empty()) secure_zero(msg_type.data(), msg_type.size());
+    }
 
     size_t mem_bytes() const noexcept {
-        return sizeof(*this) + msg_id.capacity() + msg_type.capacity() + json.capacity() + 32;
+        return sizeof(*this) + msg_id.capacity() + msg_type.capacity() + json.mem_bytes() + 32;
     }
 };
 
@@ -1136,17 +971,18 @@ struct HistoryEngine {
     std::mutex mtx;
 
     int initial_limit = 15;
-    int64_t ttl_ms = 20ll * 60ll * 1000ll;                 // 20 minutes
-    size_t max_ram_bytes = 200ull * 1024ull * 1024ull;     // 200 MB
+    int64_t ttl_ms = 5ll * 60ll * 1000ll;                  // 5 minutes
+    size_t max_ram_bytes = 32ull * 1024ull * 1024ull;      // 32 MB
 
     std::string active_peer;
     std::unordered_map<std::string, PeerCache> cache;
     size_t total_ram_bytes = 0;
 
     bool open(const std::string& path, const uint8_t* raw_key32) {
-        if (!g_sql.ensure_loaded() || !g_ssl.ensure_loaded()) return false;
+        if (!g_sql.ensure_loaded() || (raw_key32 && !g_ssl.ensure_loaded())) return false;
         db_path = path;
-        std::memcpy(key.b.data(), raw_key32, 32);
+        key.remote = !raw_key32;
+        if (raw_key32) std::memcpy(key.b.data(), raw_key32, 32);
         int flags = kSQLITE_OPEN_READWRITE | kSQLITE_OPEN_CREATE | kSQLITE_OPEN_FULLMUTEX;
         if (g_sql.open_v2(db_path.c_str(), &db, flags, nullptr) != kSQLITE_OK || !db) {
             if (db) { g_sql.close_v2(db); db = nullptr; }
@@ -1227,6 +1063,29 @@ struct HistoryEngine {
         return evicted;
     }
 
+    int wipe_cache_locked(bool include_active = true) {
+        int evicted = 0;
+        for (auto it = cache.begin(); it != cache.end(); ) {
+            if ((include_active || it->first != active_peer) && it->second.dirty_ops <= 0) {
+                total_ram_bytes -= std::min(total_ram_bytes, it->second.est_bytes);
+                it = cache.erase(it);
+                evicted++;
+            } else {
+                ++it;
+            }
+        }
+        return evicted;
+    }
+
+    bool any_ram_protected_locked() const noexcept {
+        for (const auto& kv : cache) {
+            for (const auto& r : kv.second.rows) {
+                if (r.json.is_encrypted()) return true;
+            }
+        }
+        return false;
+    }
+
     int64_t query_max_seq_locked(const std::string& target_id) {
         StmtGuard st;
         if (g_sql.prepare_v2(db, "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE target_id = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
@@ -1282,7 +1141,11 @@ struct HistoryEngine {
         const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(stmt, 4));
         int blen = g_sql.column_bytes(stmt, 4);
         if (!blob || blen <= 0) return false;
-        return fernet_decrypt_evp(key, blob, (size_t)blen, out.json);
+        std::string plain;
+        bool ok = fernet_decrypt_evp(key, blob, (size_t)blen, plain);
+        if (ok) ok = out.json.set(plain);
+        secure_zero(plain.data(), plain.size());
+        return ok;
     }
 
     void get_recent(const std::string& target_id, int limit, int64_t& total_out,
@@ -1296,8 +1159,10 @@ struct HistoryEngine {
         }
         total_out = pc.total_count;
         rows_out.reserve(pc.rows.size());
+        std::string plain;
         for (const auto& r : pc.rows) {
-            rows_out.emplace_back(r.seq, r.json);
+            if (r.json.decrypt_to(plain)) rows_out.emplace_back(r.seq, std::move(plain));
+            plain.clear();
         }
     }
 
@@ -1308,7 +1173,11 @@ struct HistoryEngine {
         if (it == cache.end()) return;
         it->second.last_access_ms = steady_now_ms();
         rows_out.reserve(it->second.rows.size());
-        for (const auto& r : it->second.rows) rows_out.push_back(r.json);
+        std::string plain;
+        for (const auto& r : it->second.rows) {
+            if (r.json.decrypt_to(plain)) rows_out.push_back(std::move(plain));
+            plain.clear();
+        }
     }
 
     int64_t get_cached_count(const std::string& target_id) {
@@ -1332,8 +1201,7 @@ struct HistoryEngine {
             for (const auto& r : kv.second.rows) {
                 if (r.msg_id == msg_id) {
                     tid_out = kv.first;
-                    json_out = r.json;
-                    return true;
+                    return r.json.decrypt_to(json_out);
                 }
             }
         }
@@ -1348,11 +1216,11 @@ struct HistoryEngine {
             const auto& rows = it->second.rows;
             if (newest_first) {
                 for (auto rit = rows.rbegin(); rit != rows.rend(); ++rit) {
-                    if (rit->msg_id == msg_id) { json_out = rit->json; return true; }
+                    if (rit->msg_id == msg_id) return rit->json.decrypt_to(json_out);
                 }
             } else {
                 for (const auto& r : rows) {
-                    if (r.msg_id == msg_id) { json_out = r.json; return true; }
+                    if (r.msg_id == msg_id) return r.json.decrypt_to(json_out);
                 }
             }
         }
@@ -1383,11 +1251,10 @@ struct HistoryEngine {
         if (!db) return -1;
         PeerCache& pc = ensure_loaded_locked(target_id);
         if (!pc.rows.empty()) {
-            has_prev_out = true;
-            prev_json_out = pc.rows.back().json;
+            has_prev_out = pc.rows.back().json.decrypt_to(prev_json_out);
         }
         int64_t seq = pc.next_seq++;
-        CachedRow row{seq, msg_id, msg_type, epoch, json};
+        CachedRow row(seq, msg_id, msg_type, epoch, json);
         size_t b = row.mem_bytes();
         pc.rows.push_back(std::move(row));
         pc.est_bytes += b;
@@ -1407,13 +1274,13 @@ struct HistoryEngine {
         if (it != cache.end()) {
             PeerCache& pc = it->second;
             for (auto rit = pc.rows.rbegin(); rit != pc.rows.rend(); ++rit) {
-                bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!old_json.empty() && rit->json == old_json);
+                bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!old_json.empty() && rit->json.equals_plain(old_json));
                 if (matched) {
                     size_t old_b = rit->mem_bytes();
                     rit->msg_id = new_msg_id;
                     rit->msg_type = new_msg_type;
                     rit->epoch = new_epoch;
-                    rit->json = new_json;
+                    rit->json.set(new_json);
                     size_t new_b = rit->mem_bytes();
                     total_ram_bytes = total_ram_bytes - std::min(total_ram_bytes, old_b) + new_b;
                     pc.est_bytes = pc.est_bytes - std::min(pc.est_bytes, old_b) + new_b;
@@ -1445,7 +1312,7 @@ struct HistoryEngine {
         if (!db) return -1;
         PeerCache& pc = ensure_loaded_locked(target_id);
         for (auto rit = pc.rows.rbegin(); rit != pc.rows.rend(); ++rit) {
-            bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!match_json.empty() && rit->json == match_json);
+            bool matched = !msg_id.empty() ? (rit->msg_id == msg_id) : (!match_json.empty() && rit->json.equals_plain(match_json));
             if (matched) {
                 int64_t seq = rit->seq;
                 size_t old_b = rit->mem_bytes();
@@ -1532,8 +1399,9 @@ struct HistoryEngine {
             g_sql.bind_int64(st_before.stmt, 3, std::max(1, before + 1));
             while (g_sql.step(st_before.stmt) == kSQLITE_ROW) {
                 CachedRow row;
-                if (decode_row(st_before.stmt, row)) {
-                    win.emplace_front(row.seq, std::move(row.json));
+                std::string plain;
+                if (decode_row(st_before.stmt, row) && row.json.decrypt_to(plain)) {
+                    win.emplace_front(row.seq, std::move(plain));
                 }
             }
         }
@@ -1550,8 +1418,9 @@ struct HistoryEngine {
                 g_sql.bind_int64(st_after.stmt, 3, after);
                 while (g_sql.step(st_after.stmt) == kSQLITE_ROW) {
                     CachedRow row;
-                    if (decode_row(st_after.stmt, row)) {
-                        win.emplace_back(row.seq, std::move(row.json));
+                    std::string plain;
+                    if (decode_row(st_after.stmt, row) && row.json.decrypt_to(plain)) {
+                        win.emplace_back(row.seq, std::move(plain));
                     }
                 }
             }
@@ -1613,7 +1482,10 @@ struct HistoryEngine {
             }
         }
         added_out.reserve(fetched.size());
-        for (const auto& r : fetched) added_out.emplace_back(r.seq, r.json);
+        for (const auto& r : fetched) {
+            std::string plain;
+            if (r.json.decrypt_to(plain)) added_out.emplace_back(r.seq, std::move(plain));
+        }
         // Prepend fetched (ascending) before existing pc.rows
         for (auto rit = fetched.rbegin(); rit != fetched.rend(); ++rit) {
             pc.rows.push_front(std::move(*rit));
@@ -1697,7 +1569,10 @@ struct HistoryEngine {
             }
         }
         added_out.reserve(fetched.size());
-        for (const auto& r : fetched) added_out.emplace_back(r.seq, r.json);
+        for (const auto& r : fetched) {
+            std::string plain;
+            if (r.json.decrypt_to(plain)) added_out.emplace_back(r.seq, std::move(plain));
+        }
         for (auto rit = fetched.rbegin(); rit != fetched.rend(); ++rit) {
             pc.rows.push_front(std::move(*rit));
         }
@@ -1705,6 +1580,50 @@ struct HistoryEngine {
         total_ram_bytes += added_bytes;
         evict_locked();
         return true;
+    }
+
+    // Batch IPC for full scans, keeping the original streaming path for local keys.
+    template<class Consumer>
+    void scan(sqlite3_stmt* stmt, int payload, Consumer consume) {
+        using Meta = std::pair<int64_t, std::string>;
+        std::vector<Meta> metadata;
+        std::string request, response, plain;
+        auto flush = [&]() {
+            if (metadata.empty()) return true;
+            if (!vaultipc::session.request(vaultipc::Batch, request.data(), request.size(), response))
+                return false;
+            std::string_view remaining(response), row;
+            for (const auto& info : metadata) {
+                if (!vaultipc::pop(remaining, row)) { vaultipc::failed = true; break; }
+                if (!row.empty()) {
+                    plain.assign(row);
+                    consume(info.first, info.second, plain);
+                    secure_zero(plain.data(), plain.size());
+                }
+            }
+            secure_zero(response.data(), response.size());
+            request.clear();
+            metadata.clear();
+            return !vaultipc::failed;
+        };
+        while (g_sql.step(stmt) == kSQLITE_ROW) {
+            const auto* data = static_cast<const uint8_t*>(g_sql.column_blob(stmt, payload));
+            int length = g_sql.column_bytes(stmt, payload);
+            if (!data || length <= 0) continue;
+            auto seq = payload ? g_sql.column_int64(stmt, 0) : 0;
+            auto col = payload ? g_sql.column_text(stmt, 1) : nullptr;
+            std::string value = col ? reinterpret_cast<const char*>(col) : "";
+            if (!key.remote) {
+                if (fernet_decrypt_evp(key, data, length, plain)) consume(seq, value, plain);
+                secure_zero(plain.data(), plain.size());
+                continue;
+            }
+            if (request.size() + length > (1u << 20) && !flush()) return;
+            vaultipc::append(request, data, length);
+            metadata.emplace_back(seq, std::move(value));
+            if (metadata.size() == 128 && !flush()) return;
+        }
+        flush();
     }
 
     // Native disk search: streams directly from SQLite in C++ (newest-first), zero RAM cache bloat!
@@ -1725,21 +1644,12 @@ struct HistoryEngine {
         }
         g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
 
-        std::string plain, mtype;
+        std::string mtype;
         std::vector<int> prev, curr;
-        while (g_sql.step(st.stmt) == kSQLITE_ROW) {
-            int64_t seq = g_sql.column_int64(st.stmt, 0);
-            const auto* mid = g_sql.column_text(st.stmt, 1);
-            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(st.stmt, 2));
-            int blen = g_sql.column_bytes(st.stmt, 2);
-            if (!blob || blen <= 0) continue;
-            if (!fernet_decrypt_evp(key, blob, (size_t)blen, plain)) continue;
+        scan(st.stmt, 2, [&](int64_t seq, const std::string& mid, const std::string& plain) {
             std::string searchable = extract_searchable_from_json(plain, mtype);
-            if (cq.match(searchable, prev, curr)) {
-                results_out.emplace_back(seq, mid ? reinterpret_cast<const char*>(mid) : "", plain);
-            }
-        }
-        secure_zero(plain.data(), plain.size());
+            if (cq.match(searchable, prev, curr)) results_out.emplace_back(seq, mid, plain);
+        });
     }
 
     // Native gallery from disk: uses msg_type index to skip text rows!
@@ -1759,21 +1669,14 @@ struct HistoryEngine {
         }
         g_sql.bind_text(st.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
 
-        std::string plain, mtype;
-        while (g_sql.step(st.stmt) == kSQLITE_ROW) {
-            int64_t seq = g_sql.column_int64(st.stmt, 0);
-            const auto* mt_col = g_sql.column_text(st.stmt, 1);
-            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(st.stmt, 2));
-            int blen = g_sql.column_bytes(st.stmt, 2);
-            if (!blob || blen <= 0) continue;
-            if (!fernet_decrypt_evp(key, blob, (size_t)blen, plain)) continue;
-            if (!mt_col || !*mt_col) {
+        std::string mtype;
+        scan(st.stmt, 2, [&](int64_t seq, const std::string& type, const std::string& plain) {
+            if (type.empty()) {
                 extract_searchable_from_json(plain, mtype);
-                if (mtype != "image" && mtype != "file" && mtype != "folder") continue;
+                if (mtype != "image" && mtype != "file" && mtype != "folder") return;
             }
             out.emplace_back(seq, plain);
-        }
-        secure_zero(plain.data(), plain.size());
+        });
     }
 
     struct WriteOp {
@@ -1887,7 +1790,7 @@ struct HistoryEngine {
                         if (r.seq == op.seq) { exists = true; break; }
                     }
                     if (!exists) {
-                        CachedRow row{op.seq, op.msg_id, op.msg_type, op.epoch, op.json};
+                        CachedRow row(op.seq, op.msg_id, op.msg_type, op.epoch, op.json);
                         size_t b = row.mem_bytes();
                         pc.rows.push_back(std::move(row));
                         pc.est_bytes += b;
@@ -1902,7 +1805,7 @@ struct HistoryEngine {
                             r.msg_id = op.msg_id;
                             r.msg_type = op.msg_type;
                             r.epoch = op.epoch;
-                            r.json = op.json;
+                            r.json.set(op.json);
                             size_t new_b = r.mem_bytes();
                             total_ram_bytes = total_ram_bytes - std::min(total_ram_bytes, old_b) + new_b;
                             pc.est_bytes = pc.est_bytes - std::min(pc.est_bytes, old_b) + new_b;
@@ -1960,6 +1863,7 @@ struct HistoryEngine {
                 }
             }
         }
+        if (vaultipc::failed) return false;
         StmtGuard del;
         if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ?", -1, &del.stmt, nullptr) != kSQLITE_OK) return false;
         g_sql.bind_text(del.stmt, 1, target_id.c_str(), (int)target_id.size(), kSQLITE_TRANSIENT);
@@ -1982,7 +1886,8 @@ struct HistoryEngine {
                 if (rit->epoch > 0.0 && rit->epoch < cutoff) {
                     size_t b = rit->mem_bytes();
                     del_seqs.push_back(rit->seq);
-                    dropped_out.push_back(std::move(rit->json));
+                    std::string plain;
+                    if (rit->json.decrypt_to(plain)) dropped_out.push_back(std::move(plain));
                     rit = pc.rows.erase(rit);
                     total_ram_bytes -= std::min(total_ram_bytes, b);
                     pc.est_bytes -= std::min(pc.est_bytes, b);
@@ -2026,7 +1931,7 @@ struct HistoryEngine {
                 dropped_out.push_back(plain);
             }
         }
-        if (del_ids.empty()) return 0;
+        if (vaultipc::failed || del_ids.empty()) return 0;
         g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
         StmtGuard del;
         if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE id = ?", -1, &del.stmt, nullptr) == kSQLITE_OK) {
@@ -2114,16 +2019,180 @@ struct HistoryEngine {
             StmtGuard rows;
             if (g_sql.prepare_v2(db, "SELECT payload FROM messages WHERE target_id = ? ORDER BY seq ASC", -1, &rows.stmt, nullptr) == kSQLITE_OK) {
                 g_sql.bind_text(rows.stmt, 1, ts.first.c_str(), (int)ts.first.size(), kSQLITE_TRANSIENT);
-                std::string plain;
-                while (g_sql.step(rows.stmt) == kSQLITE_ROW) {
-                    const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(rows.stmt, 0));
-                    int blen = g_sql.column_bytes(rows.stmt, 0);
-                    if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
-                        jsons.push_back(plain);
-                    }
-                }
+                scan(rows.stmt, 0, [&](int64_t, const std::string&, const std::string& plain) {
+                    jsons.push_back(plain);
+                });
+                if (vaultipc::failed) return;
             }
             out.emplace_back(ts.second, std::move(jsons));
+        }
+    }
+};
+
+// =========================================================================
+// 4b. Protected Native RAM Store for Ephemeral (Incognito) Chats
+// =========================================================================
+
+struct EphemeralRow {
+    std::string msg_id;
+    ProtectedText json;
+
+    EphemeralRow() = default;
+    EphemeralRow(EphemeralRow&&) noexcept = default;
+    EphemeralRow& operator=(EphemeralRow&&) noexcept = default;
+    EphemeralRow(const EphemeralRow&) = delete;
+    EphemeralRow& operator=(const EphemeralRow&) = delete;
+    ~EphemeralRow() {
+        if (!msg_id.empty()) secure_zero(msg_id.data(), msg_id.size());
+    }
+};
+
+struct EphemeralStore {
+    std::mutex mtx;
+    std::unordered_map<std::string, std::vector<EphemeralRow>> chats;
+
+    bool append(const std::string& target_id, const std::string& msg_id, const std::string& plain_json,
+                bool& has_prev_out, std::string& prev_json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        has_prev_out = false;
+        prev_json_out.clear();
+        EphemeralRow row;
+        row.msg_id = msg_id;
+        if (!row.json.set(plain_json)) return false;
+        auto& vec = chats[target_id];
+        if (!vec.empty()) has_prev_out = vec.back().json.decrypt_to(prev_json_out);
+        vec.push_back(std::move(row));
+        return true;
+    }
+
+    void messages(const std::string& target_id, std::vector<std::string>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return;
+        out.reserve(it->second.size());
+        std::string plain;
+        for (const auto& r : it->second) {
+            if (r.json.decrypt_to(plain)) out.push_back(std::move(plain));
+            plain.clear();
+        }
+    }
+
+    int64_t count(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        return (it == chats.end()) ? 0 : (int64_t)it->second.size();
+    }
+
+    bool find(const std::string& target_id, const std::string& msg_id, bool newest_first, std::string& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end() || msg_id.empty()) return false;
+        const auto& vec = it->second;
+        if (newest_first) {
+            for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+                if (rit->msg_id == msg_id) return rit->json.decrypt_to(out);
+            }
+        } else {
+            for (const auto& r : vec) {
+                if (r.msg_id == msg_id) return r.json.decrypt_to(out);
+            }
+        }
+        return false;
+    }
+
+    bool find_any(const std::string& msg_id, std::string& tid_out, std::string& json_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        tid_out.clear();
+        json_out.clear();
+        if (msg_id.empty()) return false;
+        for (const auto& kv : chats) {
+            for (auto rit = kv.second.rbegin(); rit != kv.second.rend(); ++rit) {
+                if (rit->msg_id == msg_id) {
+                    tid_out = kv.first;
+                    return rit->json.decrypt_to(json_out);
+                }
+            }
+        }
+        return false;
+    }
+
+    bool update(const std::string& target_id, const std::string& old_mid, const std::string& old_json,
+                const std::string& new_mid, const std::string& new_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return false;
+        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+            bool matched = !old_mid.empty() ? (rit->msg_id == old_mid)
+                                            : (!old_json.empty() && rit->json.equals_plain(old_json));
+            if (matched) {
+                if (!rit->json.set(new_json)) return false;
+                rit->msg_id = new_mid;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool remove(const std::string& target_id, const std::string& msg_id, const std::string& match_json) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(target_id);
+        if (it == chats.end()) return false;
+        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+            bool matched = !msg_id.empty() ? (rit->msg_id == msg_id)
+                                           : (!match_json.empty() && rit->json.equals_plain(match_json));
+            if (matched) {
+                it->second.erase(std::next(rit).base());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool remove_chat(const std::string& target_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        return chats.erase(target_id) > 0;
+    }
+
+    bool rename_chat(const std::string& old_id, const std::string& new_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = chats.find(old_id);
+        if (it == chats.end()) return false;
+        auto& dst = chats[new_id];
+        for (auto& r : it->second) dst.push_back(std::move(r));
+        chats.erase(it);
+        return true;
+    }
+
+    void search(const std::string& target_id, const std::string& query, bool fuzzy, std::vector<std::string>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        out.clear();
+        auto it = chats.find(target_id);
+        if (it == chats.end() || query.empty()) return;
+        CompiledQuery cq(query, fuzzy);
+        if (cq.q.empty()) return;
+        std::string plain, mtype;
+        std::vector<int> prev, curr;
+        for (const auto& r : it->second) {
+            if (!r.json.decrypt_to(plain)) continue;
+            std::string searchable = extract_searchable_from_json(plain, mtype);
+            if (cq.match(searchable, prev, curr)) out.push_back(plain);
+            secure_zero(plain.data(), plain.size());
+            plain.clear();
+        }
+    }
+
+    void stats(size_t& chat_cnt, size_t& msg_cnt, bool& all_protected) {
+        std::lock_guard<std::mutex> lk(mtx);
+        chat_cnt = chats.size();
+        msg_cnt = 0;
+        all_protected = false;
+        for (const auto& kv : chats) {
+            for (const auto& r : kv.second) {
+                msg_cnt++;
+                if (r.json.is_encrypted()) all_protected = true;
+            }
         }
     }
 };
@@ -2133,11 +2202,18 @@ struct HistoryEngine {
 // =========================================================================
 
 constexpr const char* CAP_ENGINE = "ginkgo.data.HistoryEngine";
+constexpr const char* CAP_EPHEMERAL = "ginkgo.data.EphemeralStore";
 
 static void engine_dtor(PyObject* cap) {
     auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
     if (!eng) { PyErr_Clear(); return; }
     delete eng;
+}
+
+static void ephemeral_dtor(PyObject* cap) {
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) { PyErr_Clear(); return; }
+    delete store;
 }
 
 static PyObject* py_fernet_encrypt(PyObject*, PyObject* args) {
@@ -2172,16 +2248,53 @@ static PyObject* py_fernet_decrypt(PyObject*, PyObject* args) {
     return out;
 }
 
+static PyObject* py_vault_call(PyObject*, PyObject* args) {
+    const char* input;
+    Py_ssize_t size;
+    unsigned op;
+    if (!PyArg_ParseTuple(args, "Iy#", &op, &input, &size)) return nullptr;
+    if (op < vaultipc::Open || op > vaultipc::Decrypt) {
+        PyErr_SetString(PyExc_ValueError, "Invalid vault operation");
+        return nullptr;
+    }
+    std::string out;
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    if (op == vaultipc::Open) ok = vaultipc::session.open(std::string(input, size), out);
+    else ok = vaultipc::session.request(op, input, size, out);
+    Py_END_ALLOW_THREADS
+    if (vaultipc::failed || (!ok && op != vaultipc::Decrypt)) {
+        vaultipc::failed = false;
+        PyErr_SetString(PyExc_OSError, "The signed Ginkgo vault service is unavailable or denied access.");
+        return nullptr;
+    }
+    if (!ok) Py_RETURN_NONE;
+    PyObject* result = PyBytes_FromStringAndSize(out.data(), out.size());
+    secure_zero(out.data(), out.size());
+    return result;
+}
+
+static PyObject* py_vault_status(PyObject*, PyObject*) {
+    return PyUnicode_FromString(vaultipc::session.status_name());
+}
+
+static bool vault_failed() {
+    if (!vaultipc::failed) return false;
+    vaultipc::failed = false;
+    PyErr_SetString(PyExc_OSError, "Vault service connection failed. Retry after reconnecting.");
+    return true;
+}
+
 static PyObject* py_engine_open(PyObject*, PyObject* args) {
     const char *db_path, *k;
     Py_ssize_t klen;
     int initial_limit = 15;
-    long long ttl_sec = 1200;
-    unsigned long long max_ram = 200ull * 1024ull * 1024ull;
+    long long ttl_sec = 300;
+    unsigned long long max_ram = 32ull * 1024ull * 1024ull;
     if (!PyArg_ParseTuple(args, "sy#|iLK", &db_path, &k, &klen, &initial_limit, &ttl_sec, &max_ram)) {
         return nullptr;
     }
-    if (klen != 32) { PyErr_SetString(PyExc_ValueError, "key must be 32 bytes"); return nullptr; }
+    if (klen != 32 && klen != 0) { PyErr_SetString(PyExc_ValueError, "Invalid vault handle"); return nullptr; }
     auto eng = std::make_unique<HistoryEngine>();
     eng->initial_limit = std::max(1, initial_limit);
     eng->ttl_ms = std::max<int64_t>(1000, (int64_t)ttl_sec * 1000ll);
@@ -2189,8 +2302,9 @@ static PyObject* py_engine_open(PyObject*, PyObject* args) {
     bool ok = false;
     std::string path_s(db_path);
     Py_BEGIN_ALLOW_THREADS
-    ok = eng->open(path_s, reinterpret_cast<const uint8_t*>(k));
+    ok = eng->open(path_s, klen ? reinterpret_cast<const uint8_t*>(k) : nullptr);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     if (!ok) {
         PyErr_SetString(PyExc_OSError, "Could not open SQLite history database via native sqlite3/OpenSSL EVP");
         return nullptr;
@@ -2215,32 +2329,52 @@ static PyObject* py_engine_set_active(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-static PyObject* build_dict_list(const std::vector<std::string>& jsons) {
+static PyObject* build_dict_list(std::vector<std::string>& jsons) {
     PyObject* lst = PyList_New(0);
-    if (!lst) return nullptr;
-    for (const auto& js : jsons) {
+    if (!lst) {
+        for (auto& js : jsons) secure_zero(js.data(), js.size());
+        return nullptr;
+    }
+    for (auto& js : jsons) {
         PyObject* d = json_parse_dict(js);
+        secure_zero(js.data(), js.size());
         if (d) {
             int rc = PyList_Append(lst, d);
             Py_DECREF(d);
-            if (rc < 0) { Py_DECREF(lst); return nullptr; }
+            if (rc < 0) {
+                for (auto& rem : jsons) secure_zero(rem.data(), rem.size());
+                Py_DECREF(lst);
+                return nullptr;
+            }
         }
     }
     return lst;
 }
 
-static PyObject* build_seq_dict_list(const std::vector<std::pair<int64_t, std::string>>& rows) {
+static PyObject* build_seq_dict_list(std::vector<std::pair<int64_t, std::string>>& rows) {
     PyObject* lst = PyList_New(0);
-    if (!lst) return nullptr;
-    for (const auto& r : rows) {
+    if (!lst) {
+        for (auto& r : rows) secure_zero(r.second.data(), r.second.size());
+        return nullptr;
+    }
+    for (auto& r : rows) {
         PyObject* d = json_parse_dict(r.second);
+        secure_zero(r.second.data(), r.second.size());
         if (!d) continue;
         PyObject* tup = Py_BuildValue("(LO)", (long long)r.first, d);
         Py_DECREF(d);
-        if (!tup) { Py_DECREF(lst); return nullptr; }
+        if (!tup) {
+            for (auto& rem : rows) secure_zero(rem.second.data(), rem.second.size());
+            Py_DECREF(lst);
+            return nullptr;
+        }
         int rc = PyList_Append(lst, tup);
         Py_DECREF(tup);
-        if (rc < 0) { Py_DECREF(lst); return nullptr; }
+        if (rc < 0) {
+            for (auto& rem : rows) secure_zero(rem.second.data(), rem.second.size());
+            Py_DECREF(lst);
+            return nullptr;
+        }
     }
     return lst;
 }
@@ -2280,6 +2414,7 @@ static PyObject* py_engine_get_recent(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->get_recent(target, limit, total, rows);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_seq_dict_list(rows);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(LO)", (long long)total, lst);
@@ -2298,6 +2433,7 @@ static PyObject* py_engine_cached_messages(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->get_cached_only(target, rows);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return build_dict_list(rows);
 }
 
@@ -2322,6 +2458,7 @@ static PyObject* py_engine_total_count(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     cnt = eng->get_total_count(target);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return PyLong_FromLongLong((long long)cnt);
 }
 
@@ -2337,8 +2474,10 @@ static PyObject* py_engine_find_cached_message(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     ok = eng->find_cached_message(m, tid_out, js_out);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     if (!ok) return Py_BuildValue("(OO)", Py_None, Py_None);
     PyObject* d = json_parse_dict(js_out);
+    secure_zero(js_out.data(), js_out.size());
     if (!d) return Py_BuildValue("(OO)", Py_None, Py_None);
     PyObject* res = Py_BuildValue("(sO)", tid_out.c_str(), d);
     Py_DECREF(d);
@@ -2358,8 +2497,10 @@ static PyObject* py_engine_find_message(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     ok = eng->find_message(target, m, newest_first != 0, js_out);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     if (!ok) Py_RETURN_NONE;
     PyObject* d = json_parse_dict(js_out);
+    secure_zero(js_out.data(), js_out.size());
     if (!d) Py_RETURN_NONE;
     return d;
 }
@@ -2381,7 +2522,13 @@ static PyObject* py_engine_stage_append(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     seq = eng->stage_append(target, mid, epoch, mtype, js, has_prev, prev_js);
     Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    if (vault_failed()) {
+        secure_zero(prev_js.data(), prev_js.size());
+        return nullptr;
+    }
     PyObject* prev_obj = (has_prev ? json_parse_dict(prev_js) : nullptr);
+    secure_zero(prev_js.data(), prev_js.size());
     if (!prev_obj) { Py_INCREF(Py_None); prev_obj = Py_None; }
     PyObject* res = Py_BuildValue("(LO)", (long long)seq, prev_obj);
     Py_DECREF(prev_obj);
@@ -2405,6 +2552,7 @@ static PyObject* py_engine_stage_update(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     seq = eng->stage_update(target, omid, ojs, mid, epoch, mtype, js);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return PyLong_FromLongLong((long long)seq);
 }
 
@@ -2423,6 +2571,7 @@ static PyObject* py_engine_stage_remove(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     seq = eng->stage_remove(target, mid, js);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return PyLong_FromLongLong((long long)seq);
 }
 
@@ -2439,6 +2588,7 @@ static PyObject* py_engine_load_older(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->load_older(target, limit, total, added);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_seq_dict_list(added);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(LO)", (long long)total, lst);
@@ -2460,6 +2610,7 @@ static PyObject* py_engine_load_until_msgid(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     found = eng->load_until_msgid(target, msgid, ctx, target_seq, total, added);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_seq_dict_list(added);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(OLLO)", found ? Py_True : Py_False, (long long)target_seq, (long long)total, lst);
@@ -2482,6 +2633,7 @@ static PyObject* py_engine_load_window_msgid(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     found = eng->load_window_msgid(target, msgid, before, after, target_seq, total, is_jump_window, rows);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_seq_dict_list(rows);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(OLLO O)", found ? Py_True : Py_False,
@@ -2503,17 +2655,27 @@ static PyObject* py_engine_search_disk(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->search_disk(target, q, fuzzy != 0, hits);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = PyList_New(0);
     if (!lst) return nullptr;
-    for (const auto& h : hits) {
+    for (auto& h : hits) {
         PyObject* d = json_parse_dict(std::get<2>(h));
+        secure_zero(std::get<2>(h).data(), std::get<2>(h).size());
         if (!d) continue;
         PyObject* tup = Py_BuildValue("(LsO)", (long long)std::get<0>(h), std::get<1>(h).c_str(), d);
         Py_DECREF(d);
-        if (!tup) { Py_DECREF(lst); return nullptr; }
+        if (!tup) {
+            for (auto& rem : hits) secure_zero(std::get<2>(rem).data(), std::get<2>(rem).size());
+            Py_DECREF(lst);
+            return nullptr;
+        }
         int rc = PyList_Append(lst, tup);
         Py_DECREF(tup);
-        if (rc < 0) { Py_DECREF(lst); return nullptr; }
+        if (rc < 0) {
+            for (auto& rem : hits) secure_zero(std::get<2>(rem).data(), std::get<2>(rem).size());
+            Py_DECREF(lst);
+            return nullptr;
+        }
     }
     return lst;
 }
@@ -2529,6 +2691,7 @@ static PyObject* py_engine_gallery_disk(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->gallery_disk(target, rows);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return build_seq_dict_list(rows);
 }
 
@@ -2597,6 +2760,7 @@ static PyObject* py_engine_apply_ops(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     ok = eng->apply_ops(target, stem_s, ops);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     if (!ok) {
         PyErr_SetString(PyExc_OSError, "SQLite native apply_ops failed");
         return nullptr;
@@ -2615,6 +2779,7 @@ static PyObject* py_engine_max_seq(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     ms = eng->max_seq(target);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return PyLong_FromLongLong((long long)ms);
 }
 
@@ -2635,16 +2800,34 @@ static PyObject* py_engine_evict(PyObject*, PyObject* args) {
     return Py_BuildValue("(iK)", evicted, (unsigned long long)ram);
 }
 
+static PyObject* py_engine_wipe_cache(PyObject*, PyObject* args) {
+    PyObject* cap;
+    int include_active = 1;
+    if (!PyArg_ParseTuple(args, "O|p", &cap, &include_active)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int evicted = 0;
+    size_t ram = 0;
+    {
+        std::lock_guard<std::mutex> lk(eng->mtx);
+        evicted = eng->wipe_cache_locked(include_active != 0);
+        ram = eng->total_ram_bytes;
+    }
+    return Py_BuildValue("(iK)", evicted, (unsigned long long)ram);
+}
+
 static PyObject* py_engine_stats(PyObject*, PyObject* args) {
     PyObject* cap;
     if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
     auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
     if (!eng) return nullptr;
     std::lock_guard<std::mutex> lk(eng->mtx);
-    return Py_BuildValue("{s:K,s:K,s:s}",
+    bool protected_ram = eng->any_ram_protected_locked();
+    return Py_BuildValue("{s:K,s:K,s:s,s:O}",
                          "peers", (unsigned long long)eng->cache.size(),
                          "ram_bytes", (unsigned long long)eng->total_ram_bytes,
-                         "active_peer", eng->active_peer.c_str());
+                         "active_peer", eng->active_peer.c_str(),
+                         "ram_protected", protected_ram ? Py_True : Py_False);
 }
 
 static PyObject* py_engine_delete_chat(PyObject*, PyObject* args) {
@@ -2659,6 +2842,7 @@ static PyObject* py_engine_delete_chat(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     deleted = eng->delete_chat(target, dropped);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_dict_list(dropped);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(OO)", deleted ? Py_True : Py_False, lst);
@@ -2678,6 +2862,7 @@ static PyObject* py_engine_purge_cached(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->purge_cached_ram(cutoff, affected, del_seqs, dropped);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* aff_set = PySet_New(nullptr);
     PyObject* ops_dict = PyDict_New();
     PyObject* drop_lst = build_dict_list(dropped);
@@ -2729,6 +2914,7 @@ static PyObject* py_engine_purge_older(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     cnt = eng->purge_older_than(cutoff, excl, dropped);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = build_dict_list(dropped);
     if (!lst) return nullptr;
     PyObject* res = Py_BuildValue("(iO)", cnt, lst);
@@ -2753,6 +2939,7 @@ static PyObject* py_engine_purge_groups(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     removed = eng->purge_groups(keep);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     return PyLong_FromLong(removed);
 }
 
@@ -2765,6 +2952,7 @@ static PyObject* py_engine_export_all(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->export_all(chats);
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     PyObject* lst = PyList_New((Py_ssize_t)chats.size());
     if (!lst) return nullptr;
     for (size_t i = 0; i < chats.size(); ++i) {
@@ -2786,14 +2974,214 @@ static PyObject* py_engine_close(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     eng->close();
     Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
     Py_RETURN_NONE;
 }
 
+static PyObject* py_ephemeral_new(PyObject*, PyObject*) {
+    auto store = std::make_unique<EphemeralStore>();
+    PyObject* cap = PyCapsule_New(store.get(), CAP_EPHEMERAL, ephemeral_dtor);
+    if (!cap) return nullptr;
+    store.release();
+    return cap;
+}
+
+static PyObject* py_ephemeral_append(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    bool has_prev = false, ok = false;
+    std::string prev_js, target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->append(target, mid, js, has_prev, prev_js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    if (!ok) {
+        secure_zero(prev_js.data(), prev_js.size());
+        PyErr_SetString(PyExc_OSError, "CryptProtectMemory failed for ephemeral message");
+        return nullptr;
+    }
+    if (!has_prev) Py_RETURN_NONE;
+    PyObject* d = json_parse_dict(prev_js);
+    secure_zero(prev_js.data(), prev_js.size());
+    if (!d) Py_RETURN_NONE;
+    return d;
+}
+
+static PyObject* py_ephemeral_messages(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::vector<std::string> rows;
+    std::string target(tid);
+    Py_BEGIN_ALLOW_THREADS
+    store->messages(target, rows);
+    Py_END_ALLOW_THREADS
+    return build_dict_list(rows);
+}
+
+static PyObject* py_ephemeral_count(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyLong_FromLongLong((long long)store->count(tid));
+}
+
+static PyObject* py_ephemeral_find(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *mid;
+    int newest_first = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &mid, &newest_first)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string js, target(tid), m(mid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->find(target, m, newest_first != 0, js);
+    Py_END_ALLOW_THREADS
+    if (!ok) Py_RETURN_NONE;
+    PyObject* d = json_parse_dict(js);
+    secure_zero(js.data(), js.size());
+    if (!d) Py_RETURN_NONE;
+    return d;
+}
+
+static PyObject* py_ephemeral_find_any(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* mid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &mid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string tid, js, m(mid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->find_any(m, tid, js);
+    Py_END_ALLOW_THREADS
+    if (!ok) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* d = json_parse_dict(js);
+    secure_zero(js.data(), js.size());
+    if (!d) return Py_BuildValue("(OO)", Py_None, Py_None);
+    PyObject* res = Py_BuildValue("(sO)", tid.c_str(), d);
+    Py_DECREF(d);
+    return res;
+}
+
+static PyObject* py_ephemeral_update(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char *tid, *old_mid, *old_js = "";
+    Py_ssize_t old_js_len = 0;
+    if (!PyArg_ParseTuple(args, "Ossy#O", &cap, &tid, &old_mid, &old_js, &old_js_len, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid), omid(old_mid ? old_mid : ""), ojs(old_js ? old_js : "", (size_t)old_js_len);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->update(target, omid, ojs, mid, js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    secure_zero(ojs.data(), ojs.size());
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_remove(PyObject*, PyObject* args) {
+    PyObject *cap, *msg_dict;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "OsO", &cap, &tid, &msg_dict)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::string mid, mtype, js;
+    double epoch = 0.0;
+    bool has_epoch = false;
+    if (!extract_msg_dict_meta(msg_dict, mid, epoch, has_epoch, mtype, js)) return nullptr;
+    std::string target(tid);
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = store->remove(target, mid, js);
+    Py_END_ALLOW_THREADS
+    secure_zero(js.data(), js.size());
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_delete(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char* tid;
+    if (!PyArg_ParseTuple(args, "Os", &cap, &tid)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyBool_FromLong(store->remove_chat(tid) ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_rename(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *old_id, *new_id;
+    if (!PyArg_ParseTuple(args, "Oss", &cap, &old_id, &new_id)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    return PyBool_FromLong(store->rename_chat(old_id, new_id) ? 1 : 0);
+}
+
+static PyObject* py_ephemeral_search(PyObject*, PyObject* args) {
+    PyObject* cap;
+    const char *tid, *query;
+    int fuzzy = 0;
+    if (!PyArg_ParseTuple(args, "Oss|p", &cap, &tid, &query, &fuzzy)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    std::vector<std::string> hits;
+    std::string target(tid), q(query);
+    Py_BEGIN_ALLOW_THREADS
+    store->search(target, q, fuzzy != 0, hits);
+    Py_END_ALLOW_THREADS
+    return build_dict_list(hits);
+}
+
+static PyObject* py_ephemeral_stats(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* store = static_cast<EphemeralStore*>(PyCapsule_GetPointer(cap, CAP_EPHEMERAL));
+    if (!store) return nullptr;
+    size_t chats = 0, msgs = 0;
+    bool prot = false;
+    store->stats(chats, msgs, prot);
+    return Py_BuildValue("{s:K,s:K,s:O}",
+                         "chats", (unsigned long long)chats,
+                         "messages", (unsigned long long)msgs,
+                         "ram_protected", prot ? Py_True : Py_False);
+}
+
 static PyMethodDef kMethods[] = {
+    {"vault_call", py_vault_call, METH_VARARGS, "Use the authenticated Windows vault service."},
+    {"vault_status", py_vault_status, METH_NOARGS, "Return live bound vault IPC session state."},
     {"fernet_encrypt", py_fernet_encrypt, METH_VARARGS, "OpenSSL EVP AES-128-CBC + HMAC-SHA256 Fernet encrypt."},
     {"fernet_decrypt", py_fernet_decrypt, METH_VARARGS, "OpenSSL EVP AES-128-CBC + HMAC-SHA256 Fernet decrypt."},
     {"json_loads", py_json_loads, METH_VARARGS, "Native C++17 RFC 8259 JSON parser to Python objects."},
     {"json_dumps", py_json_dumps, METH_VARARGS, "Native C++17 compact UTF-8 JSON serializer."},
+    {"ephemeral_new", py_ephemeral_new, METH_NOARGS, "Create a CryptProtectMemory-backed ephemeral RAM store."},
+    {"ephemeral_append", py_ephemeral_append, METH_VARARGS, "Append an encrypted ephemeral message."},
+    {"ephemeral_messages", py_ephemeral_messages, METH_VARARGS, "Return decrypted ephemeral messages for target_id."},
+    {"ephemeral_count", py_ephemeral_count, METH_VARARGS, "Return ephemeral message count for target_id."},
+    {"ephemeral_find", py_ephemeral_find, METH_VARARGS, "Find ephemeral message by msg_id."},
+    {"ephemeral_find_any", py_ephemeral_find_any, METH_VARARGS, "Find ephemeral message across all ephemeral chats."},
+    {"ephemeral_update", py_ephemeral_update, METH_VARARGS, "Update an encrypted ephemeral message."},
+    {"ephemeral_remove", py_ephemeral_remove, METH_VARARGS, "Remove an encrypted ephemeral message."},
+    {"ephemeral_delete", py_ephemeral_delete, METH_VARARGS, "Securely wipe all ephemeral messages for target_id."},
+    {"ephemeral_rename", py_ephemeral_rename, METH_VARARGS, "Rename an ephemeral target_id."},
+    {"ephemeral_search", py_ephemeral_search, METH_VARARGS, "Search encrypted ephemeral messages in native C++."},
+    {"ephemeral_stats", py_ephemeral_stats, METH_VARARGS, "Return ephemeral RAM store stats."},
     {"engine_open", py_engine_open, METH_VARARGS, "Open native SQLite + OpenSSL EVP history engine."},
     {"engine_set_active", py_engine_set_active, METH_VARARGS, "Set active peer (protected from RAM cache eviction)."},
     {"engine_get_recent", py_engine_get_recent, METH_VARARGS, "Load/return recent messages (default 15) as dicts from native cache/SQLite."},
@@ -2812,7 +3200,8 @@ static PyMethodDef kMethods[] = {
     {"engine_gallery_disk", py_engine_gallery_disk, METH_VARARGS, "Fetch all attachment messages directly from SQLite via msg_type index."},
     {"engine_apply_ops", py_engine_apply_ops, METH_VARARGS, "Apply incremental SQLite WAL transaction (append/update/delete only)."},
     {"engine_max_seq", py_engine_max_seq, METH_VARARGS, "Return highest seq in SQLite for target_id (-1 if empty)."},
-    {"engine_evict", py_engine_evict, METH_VARARGS, "Run 20-min TTL & 200MB LRU RAM cache eviction."},
+    {"engine_evict", py_engine_evict, METH_VARARGS, "Run TTL & LRU RAM cache eviction."},
+    {"engine_wipe_cache", py_engine_wipe_cache, METH_VARARGS, "Securely zero and drop all clean RAM cache entries."},
     {"engine_stats", py_engine_stats, METH_VARARGS, "Return native RAM cache stats."},
     {"engine_delete_chat", py_engine_delete_chat, METH_VARARGS, "Delete all SQLite rows for target_id."},
     {"engine_purge_cached", py_engine_purge_cached, METH_VARARGS, "Purge expired messages from native RAM cache."},
@@ -2840,6 +3229,12 @@ static struct PyModuleDef kModule = {
 PyMODINIT_FUNC PyInit__history_native(void) {
     PyObject* m = PyModule_Create(&kModule);
     if (!m) return nullptr;
+#ifdef GINKGO_BOUND_BUILD
+    PyModule_AddIntConstant(m, "BOUND_BUILD", 1);
+    PyModule_AddStringConstant(m, "RELEASE_ROOT", GINKGO_ROOT_HEX);
+    PyModule_AddStringConstant(m, "RELEASE_AUTH", GINKGO_AUTH_HEX);
+    PyModule_AddStringConstant(m, "RELEASE_VERSION", GINKGO_RELEASE_VERSION);
+#endif
     PyModule_AddIntConstant(m, "OP_APPEND", 1);
     PyModule_AddIntConstant(m, "OP_UPDATE", 2);
     PyModule_AddIntConstant(m, "OP_DELETE", 3);

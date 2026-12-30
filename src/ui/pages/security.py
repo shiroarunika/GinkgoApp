@@ -120,7 +120,12 @@ class LocalVaultCard(QFrame):
         self.btn_copy_fp.setEnabled(bool(self._my_pk))
 
         status = vault.protection_status()
+        health = vault.service_health()
         headline, detail = {
+            "bound_tpm": ("App-bound vault with TPM 2.0",
+                          "The signed Ginkgo service and this device protect your data key."),
+            "bound": ("App-bound vault",
+                      "Protected by the signed Ginkgo service and Windows DPAPI without TPM."),
             "dpapi": (
                 "Protected by Windows DPAPI",
                 "Only your Windows account on this PC can decrypt vault.dat (chat history, peers, and identity key).",
@@ -138,6 +143,20 @@ class LocalVaultCard(QFrame):
                 "Another program (such as antivirus or indexing) may be locking it. Your data is safe.",
             ),
         }.get(status, ("Unknown vault.dat format", "This file was not created by the current app version."))
+        if status in ("bound_tpm", "bound") and health == "disconnected":
+            headline = f"{headline} (service unavailable)"
+            detail = (
+                "GinkgoVault service is currently unreachable or stopped. "
+                "Your existing key and encrypted history are preserved; restart the GinkgoVault service to unlock."
+            )
+        else:
+            try:
+                from core import process_hardening
+                ph = process_hardening.status()
+                if ph.get("dacl") and ph.get("mitigations"):
+                    detail += " Process memory and RAM cache protection active."
+            except Exception:
+                pass
         self.lbl_vault_status.setText(headline)
         self.lbl_vault_detail.setText(detail)
 

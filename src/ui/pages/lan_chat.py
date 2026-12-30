@@ -1,3 +1,4 @@
+import gc
 import sys
 
 from PySide6.QtCore import (
@@ -133,6 +134,40 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         if net is None:
             return ""
         return net.get_peers().get(peer_id, {}).get("username", "")
+
+    def wipe_sensitive_ram(self) -> int:
+        self._ram_wiped_while_hidden = True
+        try:
+            if hasattr(self, "_close_chat_search"):
+                self._close_chat_search(focus_input=False)
+            if hasattr(self, "_clear_bubbles"):
+                self._clear_bubbles()
+        except Exception as exc:
+            _log_warning("wipe_sensitive_ram | Failed to clear chat widgets", exc)
+        history = getattr(self, "history", None)
+        wiped = 0
+        if history is not None and hasattr(history, "wipe_ram_cache"):
+            try:
+                wiped = int(history.wipe_ram_cache(include_active=True))
+            except Exception as exc:
+                _log_warning("wipe_sensitive_ram | Failed to wipe chat RAM cache", exc)
+        gc.collect()
+        return wiped
+
+    def restore_after_ram_wipe(self) -> None:
+        if not getattr(self, "_ram_wiped_while_hidden", False):
+            return
+        self._ram_wiped_while_hidden = False
+        target_id = getattr(self, "active_peer_id", None)
+        if not target_id:
+            return
+        try:
+            if hasattr(self, "_load_history"):
+                self._load_history(target_id)
+            if hasattr(self, "_render_chat_history"):
+                self._render_chat_history(target_id, keep_loaded=True)
+        except Exception as exc:
+            _log_warning("restore_after_ram_wipe | Failed to reload active chat", exc)
 
     def start_network(self):
         if self._network_started:

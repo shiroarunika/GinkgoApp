@@ -11,7 +11,8 @@ import time
 import unicodedata
 import zipfile
 
-from data import userdata as userdata
+from data import userdata, profile_settings
+from pathlib import Path
 
 FORMAT_VERSION = 1
 APP_NAME = "GinkgoApp"
@@ -442,14 +443,18 @@ def _is_reparse_or_link(path: str) -> bool:
         return True
 
 
+def _profile_root(name):
+    return userdata.ROAMING_DIR if name in {"config.conf", "theme.json", "themes"} else userdata.DATA_DIR
+
+
 def _collect_files():
-    root = userdata.DATA_DIR
     items = []
     for name in ROOT_FILES:
-        full = os.path.join(root, name)
+        full = os.path.join(_profile_root(name), name)
         if os.path.isfile(full) and not _is_reparse_or_link(full):
             items.append((name, full))
     for folder in ROOT_DIRS:
+        root = _profile_root(folder)
         base = os.path.join(root, folder)
         if not os.path.isdir(base) or _is_reparse_or_link(base):
             continue
@@ -470,6 +475,9 @@ def _collect_files():
 
 
 def _read_for_export(path: str):
+    if path == userdata.CONFIG_FILE:
+        merged = profile_settings.read(path, userdata.DEVICE_FILE)
+        return False, profile_settings.dump(merged).encode("utf-8")
     with open(path, "rb") as f:
         raw = f.read()
     if raw.lstrip().startswith(_TOKEN_PREFIX):
@@ -747,31 +755,50 @@ def apply_pending_import_early():
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = os.path.join(BACKUPS_DIR, f"pre-import-{stamp}")
-    moved = []
+    moved, installed = [], []
+    stage = Path(PENDING_DIR, _STAGED)
     try:
-        os.makedirs(backup, exist_ok=True)
+        if "config.conf" in names:
+            full = (stage / "config.conf").read_text(encoding="utf-8-sig")
+            parsed = profile_settings.parse(full)
+            portable, device = profile_settings.split(parsed)
+            userdata.atomic_write_text(str(stage / "device.conf"), device)
+            userdata.atomic_write_text(str(stage / "config.conf"), portable)
+            names.append("device.conf")
         for name in names:
-            current = os.path.join(userdata.DATA_DIR, name)
+            item = stage / name
+            if _is_reparse_or_link(str(item)):
+                raise DataTransferError("Invalid staged item.")
+            if name in {"theme.json", "themes"}:
+                for theme in ([item] if item.is_file() else item.rglob("*")):
+                    if _is_reparse_or_link(str(theme)) or (theme.is_file() and (
+                            theme.suffix.lower() != ".json" or not profile_settings.portable_theme(theme))):
+                        raise DataTransferError("Invalid portable theme.")
+        os.makedirs(backup, exist_ok=False)
+        for name in names:
+            current = os.path.join(_profile_root(name), name)
             if os.path.lexists(current):
-                os.replace(current, os.path.join(backup, name))
+                shutil.move(current, os.path.join(backup, name))
                 moved.append(name)
         for name in names:
-            os.replace(os.path.join(PENDING_DIR, _STAGED, name), os.path.join(userdata.DATA_DIR, name))
+            installed.append(name)
+            shutil.move(str(stage / name), os.path.join(_profile_root(name), name))
         shutil.rmtree(PENDING_DIR, ignore_errors=True)
         _prune_old_backups(keep=2)
     except Exception as e:
         userdata.log(f"[ERROR] Applying the data import failed, restoring the old data: {type(e).__name__}: {e}")
-        for name in names:
-            dst = os.path.join(userdata.DATA_DIR, name)
-            if name in moved:
-                try:
+        for name in set(moved + installed):
+            dst = os.path.join(_profile_root(name), name)
+            try:
+                if name in installed and os.path.lexists(dst):
                     if os.path.isdir(dst) and not os.path.islink(dst):
                         shutil.rmtree(dst)
-                    elif os.path.lexists(dst):
+                    else:
                         os.remove(dst)
-                    os.replace(os.path.join(backup, name), dst)
-                except OSError as e2:
-                    userdata.log(f"[ERROR] Failed to restore {name}: {type(e2).__name__}: {e2}")
+                if name in moved:
+                    shutil.move(os.path.join(backup, name), dst)
+            except OSError as e2:
+                userdata.log(f"[ERROR] Failed to restore {name}: {type(e2).__name__}: {e2}")
         try:
             os.replace(PENDING_DIR, os.path.join(userdata.DATA_DIR, f"import_failed-{stamp}"))
         except OSError as _exc:

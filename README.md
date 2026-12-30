@@ -27,6 +27,16 @@ A Windows 11 app for private communication over a local network or VPN, with no 
 * Contact verification by identity fingerprint
 * Warning before opening potentially dangerous executable files
 
+### Release verification
+
+Keep the installer and its matching `.exe.sig` file together. Before running an update, use a trusted Ed25519-enabled installation to verify it.
+
+```powershell
+& "C:\Program Files\Ginkgo App\GinkgoApp.exe" --verify-update "C:\Downloads\GinkgoApp_Setup_VERSION.exe"
+```
+
+Replace the example path with the downloaded installer. For a first installation, use the [standalone verification and signing guide](Ed25519SignAstras.md#9-panduan-operasional-setelah-implementasi) with a separately verified root fingerprint. Opening the installer directly skips this verification.
+
 ## Network
 * Automatic peer discovery
 * VPN support
