@@ -57,7 +57,12 @@ class HistoryStore:
             os.makedirs(self.base_dir, exist_ok=True)
             credential = vault.history_credentials()
             self._eng = _history_native.engine_open(
-                self.db_path, credential, self._initial_limit, self._ttl_seconds, self._max_ram_bytes,
+                self.db_path,
+                credential,
+                self._initial_limit,
+                self._ttl_seconds,
+                self._max_ram_bytes,
+                bool(vault.subkeys_enabled()),
             )
             if self._active_peer:
                 _history_native.engine_set_active(self._eng, self._active_peer)
@@ -252,34 +257,16 @@ class HistoryStore:
             return False
         with self._lock:
             self._migrate_legacy_for_target(old_id)
-            self.close()
             if self._active_peer == old_id:
                 self._active_peer = new_id
             if not os.path.isfile(self.db_path):
                 return False
             new_stem = userdata.file_stem_for_id(new_id)
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT COUNT(*) FROM messages WHERE target_id = ?", (old_id,))
-                if (cur.fetchone() or (0,))[0] == 0:
-                    return False
-                cur.execute("SELECT COALESCE(MAX(seq), -1) FROM messages WHERE target_id = ?", (new_id,))
-                max_new = int((cur.fetchone() or (-1,))[0])
-                if max_new >= 0:
-                    cur.execute(
-                        "UPDATE messages SET seq = seq + ?, target_id = ?, stem = ? WHERE target_id = ?",
-                        (max_new + 1, new_id, new_stem, old_id),
-                    )
-                else:
-                    cur.execute(
-                        "UPDATE messages SET target_id = ?, stem = ? WHERE target_id = ?",
-                        (new_id, new_stem, old_id),
-                    )
-                conn.commit()
-                return True
-            finally:
-                conn.close()
+            eng = self._ensure_engine()
+            renamed = bool(_history_native.engine_rename_target(eng, old_id, new_id, new_stem))
+            if self._active_peer:
+                _history_native.engine_set_active(eng, self._active_peer)
+            return renamed
 
     def export_all_chats(self) -> list[tuple[str, bytes]]:
         if not os.path.isfile(self.db_path):

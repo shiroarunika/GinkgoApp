@@ -264,6 +264,24 @@ class LANMessenger:
     def refresh_network(self) -> bool:
         return self._check_network_change()
 
+    def rebind_adapter(self) -> None:
+        from core import security_events
+        from .shared import get_bound_adapter_info
+        info = get_bound_adapter_info()
+        ip = self._current_ip()
+        bcast = get_broadcast_addr(ip, get_netmask(ip))
+        self.ctx.update_network(ip, bcast)
+        if hasattr(self.messaging, "transport") and hasattr(self.messaging.transport, "rebind"):
+            self.messaging.transport.rebind()
+        if hasattr(self.files, "receiver") and hasattr(self.files.receiver, "rebind"):
+            self.files.receiver.rebind()
+        if hasattr(self.discovery, "restart_sockets"):
+            self.discovery.restart_sockets()
+            self.discovery.announce(repeat=False)
+        label = f"{info['iface']} ({info['ip']})" if info else "Auto (All Interfaces)"
+        userdata.log(f"[INFO] Network adapter binding updated: {label}")
+        security_events.emit("NETWORK", "adapter_rebind", f"Bound to {label}")
+
     def refresh_discovery(self):
         run_async(self._refresh_discovery)
 

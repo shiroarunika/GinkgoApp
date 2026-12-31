@@ -18,11 +18,36 @@ from .ft_helpers import (BRIEF_PROGRESS_RESET_BYTES, BRIEF_RETRY_DELAYS, CHUNK_S
                          auto_resume_brief_enabled, auto_resume_long_enabled,
                          clamp_approval_timeout, get_file_sealer, reply_ip)
 from .ft_resume import file_fingerprint
+from core import vault_media as vault_media
 from .sanitize import IMAGE_EXTENSIONS, clean_image_preview, looks_like_voicenote, sanitize_reply_to
 from .shared import (FILE_PORT, MESSAGE_PORT, _send_framed_tcp, exchange_epk_tcp, get_channel,
                      my_pp_version, run_async, try_read_epk_response)
 
 from . import _net_native
+
+
+def _stream_send_bytes(sock: socket.socket, raw: bytes, sealer, progress_cb=None, offset: int = 0) -> int:
+    size = len(raw)
+    offset = int(offset or 0)
+    if offset < 0 or offset > size:
+        raise ValueError("invalid resume offset")
+    if offset == size:
+        if progress_cb:
+            progress_cb(size)
+        return size
+    sent = offset
+    last_cb = 0.0
+    view = memoryview(raw)
+    while sent < size:
+        end = min(sent + CHUNK_SIZE, size)
+        sock.sendall(sealer.seal(bytes(view[sent:end])))
+        sent = end
+        if progress_cb:
+            now = time.monotonic()
+            if sent >= size or (now - last_cb) >= PROGRESS_INTERVAL:
+                last_cb = now
+                progress_cb(sent)
+    return sent
 
 
 def _stream_send_native(sock: socket.socket, filepath: str, sealer, size: int,
@@ -385,7 +410,7 @@ class FileSender:
             userdata.log("[WARN] Voice message not sent: the file is not a valid 16 kHz mono 16-bit WAV.")
             return "failed"
         filename = os.path.basename(filepath)
-        filesize = os.path.getsize(filepath)
+        filesize = vault_media.logical_size(filepath)
         transfer_id = offer_id or uuid.uuid4().hex
         acquired = False
         if not is_pp and peer_id and not _holds_active:
@@ -469,11 +494,20 @@ class FileSender:
             sealer = self._prepare_file_sealer(cur_ip, peer_id)
             if sealer is None:
                 return "failed"
-            try:
-                f = open(filepath, "rb")
-            except OSError as e:
-                userdata.log(f"[WARN] File {filename!r} could not be opened for sending: {e}")
-                return "failed"
+            vault_raw = None
+            f = None
+            if vault_media.is_encrypted_file(filepath):
+                try:
+                    vault_raw = vault_media.read_bytes(filepath)
+                except Exception as e:
+                    userdata.log(f"[WARN] File {filename!r} could not be decrypted for sending: {e}")
+                    return "failed"
+            else:
+                try:
+                    f = open(filepath, "rb")
+                except OSError as e:
+                    userdata.log(f"[WARN] File {filename!r} could not be opened for sending: {e}")
+                    return "failed"
 
             header = json.dumps(header_dict).encode("utf-8")
             last_progress = [cur_offset]
@@ -483,8 +517,9 @@ class FileSender:
             self._offers.register_result(transfer_id, cur_ip, peer_id)
             io_failed = False
             try:
-                with f:
-                    if os.fstat(f.fileno()).st_size != filesize:
+                try:
+                    actual_size = len(vault_raw) if vault_raw is not None else os.fstat(f.fileno()).st_size
+                    if actual_size != filesize:
                         userdata.log(f"[WARN] File {filename!r} changed size since it was offered; sending cancelled.")
                         if not is_pp and peer_id and self._resume_store is not None:
                             self._resume_store.remove("send", transfer_id, peer_id)
@@ -496,6 +531,13 @@ class FileSender:
                         recovered = False
                         try:
                             sock.settimeout(3.0)
+                            from .shared import get_bound_bind_ip
+                            bind_ip = get_bound_bind_ip()
+                            if bind_ip:
+                                try:
+                                    sock.bind((bind_ip, 0))
+                                except OSError:
+                                    pass
                             sock.connect((cur_ip, FILE_PORT))
                             sock.settimeout(SEND_STALL_TIMEOUT)
                             sock.sendall(sealer.prefix)
@@ -506,7 +548,10 @@ class FileSender:
                                 if tracker:
                                     tracker.progress(idx, done)
 
-                            _stream_send_native(sock, filepath, sealer, filesize, _cb, filename, offset=cur_offset)
+                            if vault_raw is not None:
+                                _stream_send_bytes(sock, vault_raw, sealer, _cb, offset=cur_offset)
+                            else:
+                                _stream_send_native(sock, filepath, sealer, filesize, _cb, filename, offset=cur_offset)
                             if attempt == 0 and sealer.prefix[:4] == FS_MAGIC:
                                 try:
                                     sock.shutdown(socket.SHUT_WR)
@@ -544,6 +589,9 @@ class FileSender:
                                 return "failed"
                             continue
                         break
+                finally:
+                    if f is not None:
+                        f.close()
                 ctrl_out = self._control_outcome(transfer_id, peer_id)
                 if ctrl_out is not None:
                     return ctrl_out

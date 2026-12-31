@@ -131,7 +131,35 @@ def find_peer_photo(peer_id):
     return None
 
 
+def parse_voicenote_bytes(raw: bytes):
+    size = len(raw)
+    if size < VOICE_HEADER_BYTES or size > VOICE_MAX_BYTES:
+        return None
+    head = raw[:VOICE_HEADER_BYTES]
+    if head[0:4] != b"RIFF" or head[8:12] != b"WAVE" or head[12:16] != b"fmt " or head[36:40] != b"data":
+        return None
+    fmt_len = int.from_bytes(head[16:20], "little")
+    audio_fmt = int.from_bytes(head[20:22], "little")
+    channels = int.from_bytes(head[22:24], "little")
+    rate = int.from_bytes(head[24:28], "little")
+    byte_rate = int.from_bytes(head[28:32], "little")
+    align = int.from_bytes(head[32:34], "little")
+    bits = int.from_bytes(head[34:36], "little")
+    data_len = int.from_bytes(head[40:44], "little")
+    if (fmt_len != 16 or audio_fmt != 1 or channels != 1 or rate not in VOICENOTE_ALLOWED_RATES
+            or byte_rate != rate * 2 or align != 2 or bits != 16):
+        return None
+    if data_len <= 0 or data_len % 2 or VOICE_HEADER_BYTES + data_len != size:
+        return None
+    if data_len > VOICE_MAX_SECONDS * rate * 2:
+        return None
+    return rate, data_len
+
+
 def _parse_voicenote_header(path: str):
+    from core import vault_media as vault_media
+    if vault_media.is_encrypted_file(path):
+        return vault_media.cached_voicenote_meta(path, parse_voicenote_bytes)
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -177,11 +205,59 @@ def looks_like_voicenote(path: str) -> bool:
     return voicenote_duration_ms(path) >= 0
 
 
+EXECUTABLE_EXTENSIONS = frozenset({
+    ".exe", ".msi", ".msp", ".mst", ".msix", ".appx", ".application", ".appref-ms",
+    ".bat", ".cmd", ".com", ".scr", ".pif", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".wsc", ".sct",
+    ".hta", ".lnk", ".cpl", ".msc", ".reg", ".dll", ".sys", ".jar", ".sh",
+})
+
+
+def is_executable_name(name: str) -> bool:
+    if not name:
+        return False
+    return os.path.splitext(str(name).strip())[1].lower() in EXECUTABLE_EXTENSIONS
+
+
+def has_executable_magic(head: bytes) -> bool:
+    if not head or len(head) < 2:
+        return False
+    if head[:2] == b"MZ":
+        return True
+    if head[:4] == b"\x7fELF":
+        return True
+    return False
+
+
+def is_executable_file(path: str) -> bool:
+    if not path or os.path.isdir(path):
+        return False
+    if is_executable_name(path):
+        return True
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+        return has_executable_magic(head)
+    except OSError:
+        return False
+
+
+def looks_like_image_bytes(raw: bytes) -> bool:
+    head = raw[:12]
+    return (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+
+
 def looks_like_image(path: str) -> bool:
+    from core import vault_media as vault_media
+    if vault_media.is_encrypted_file(path):
+        try:
+            return looks_like_image_bytes(vault_media.read_bytes(path))
+        except Exception:
+            return False
     try:
         with open(path, "rb") as f:
             head = f.read(12)
     except OSError:
         return False
-    return (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")
-            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+    return looks_like_image_bytes(head)

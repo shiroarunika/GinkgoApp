@@ -145,8 +145,62 @@ class NetEventsMixin:
         status = (info or {}).get("status") if isinstance(info, dict) else None
         if status is None:
             status = (self.net.get_peers().get(peer_id) or {}).get("status")
-        if status == "online" and hasattr(self, "_schedule_auto_resume_for_peer"):
-            self._schedule_auto_resume_for_peer(peer_id)
+        if status == "online":
+            self._cancel_inactive_chat_clear(peer_id)
+            if hasattr(self, "_schedule_auto_resume_for_peer"):
+                self._schedule_auto_resume_for_peer(peer_id)
+
+    def _cancel_inactive_chat_clear(self, peer_id: str):
+        timers = getattr(self, "_inactive_clear_timers", None)
+        if not timers:
+            return
+        t = timers.pop(peer_id, None)
+        if t is not None:
+            try:
+                t.stop()
+                t.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _schedule_inactive_chat_clear(self, peer_id: str):
+        if not configreader.get_clear_inactive_chat():
+            return
+        self._cancel_inactive_chat_clear(peer_id)
+        grace = configreader.get_clear_inactive_grace_sec()
+        if grace <= 0:
+            self._execute_inactive_chat_clear(peer_id)
+            return
+        from PySide6.QtCore import QTimer
+        timers = getattr(self, "_inactive_clear_timers", None)
+        if timers is None:
+            timers = {}
+            self._inactive_clear_timers = timers
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(grace * 1000)
+        timer.timeout.connect(lambda pid=peer_id: self._execute_inactive_chat_clear(pid))
+        timers[peer_id] = timer
+        timer.start()
+
+    def _execute_inactive_chat_clear(self, peer_id: str):
+        self._cancel_inactive_chat_clear(peer_id)
+        if not configreader.get_clear_inactive_chat():
+            return
+        info = self.net.get_peers().get(peer_id) if hasattr(self, "net") else None
+        if info and info.get("status") == "online":
+            return
+        if hasattr(self, "history"):
+            try:
+                deleted = self.history.delete_chat(peer_id)
+            except Exception:
+                deleted = False
+            if deleted:
+                from core import security_events
+                security_events.emit("RAM", "clear_inactive_chat", f"Cleared history and RAM for offline peer {peer_id}")
+                if getattr(self, "active_peer_id", None) == peer_id and hasattr(self, "_clear_bubbles"):
+                    self._clear_bubbles()
+                if hasattr(self, "_refresh_peer_list"):
+                    self._refresh_peer_list(immediate=True)
 
     def _handle_peer_left(self, peer_id):
         self._refresh_poll_availability(peer_id)
@@ -158,6 +212,7 @@ class NetEventsMixin:
             self.net.notify_incognito_peer_offline(peer_id)
         if getattr(self, "_incognito_select_mode", False) and hasattr(self, "_sync_incognito_select_bar"):
             self._sync_incognito_select_bar()
+        self._schedule_inactive_chat_clear(peer_id)
         self._queue_idle_removal(peer_id)
 
     def _handle_message_received(self, sender_id, text, msg_id="", reply_to=None, urgent=False):

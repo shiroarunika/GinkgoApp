@@ -1,4 +1,6 @@
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -10,8 +12,10 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 # Isolate app data before importing config/userdata modules.
-_TEST_DATA_DIR = tempfile.mkdtemp(prefix="ginkgo_addon_test_")
-os.environ["GINKGO_DATA_DIR"] = _TEST_DATA_DIR
+if not os.environ.get("GINKGO_DATA_DIR"):
+    _TEST_DATA_DIR = tempfile.mkdtemp(prefix="ginkgo_addon_test_")
+    os.environ["GINKGO_DATA_DIR"] = _TEST_DATA_DIR
+    atexit.register(shutil.rmtree, _TEST_DATA_DIR, True)
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402

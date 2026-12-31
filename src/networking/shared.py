@@ -287,7 +287,63 @@ def list_local_ipv4_interfaces(check_static: bool = True) -> list:
     return items
 
 
+def get_bound_adapter_info() -> dict | None:
+    """Return live info for the configured bound adapter, or None if in Auto mode."""
+    try:
+        bound_name, bound_ip = configreader.get_bound_adapter()
+    except Exception:
+        return None
+    if not bound_name and not bound_ip:
+        return None
+    ifaces = list_local_ipv4_interfaces(check_static=False)
+    if bound_ip:
+        for item in ifaces:
+            if item.get("ip") == bound_ip:
+                return {**item, "active": True}
+    if bound_name:
+        low = bound_name.lower()
+        for item in ifaces:
+            if (item.get("iface") or "").lower() == low:
+                return {**item, "active": True}
+    if bound_ip and is_usable_ip(bound_ip):
+        return {
+            "ip": bound_ip,
+            "mask": "255.255.255.0",
+            "iface": bound_name or bound_ip,
+            "desc": "",
+            "is_lan": True,
+            "is_vpn": False,
+            "is_virtual": False,
+            "is_static": False,
+            "active": False,
+        }
+    return None
+
+
+def get_bound_bind_ip() -> str:
+    info = get_bound_adapter_info()
+    if info and info.get("active") and is_usable_ip(info.get("ip")):
+        return info["ip"]
+    return ""
+
+
+def ip_in_bound_subnet(remote_ip: str) -> bool:
+    info = get_bound_adapter_info()
+    if not info:
+        return True
+    if not info.get("active"):
+        return False
+    try:
+        net = ipaddress.IPv4Network(f"{info['ip']}/{info.get('mask') or '255.255.255.0'}", strict=False)
+        return ipaddress.IPv4Address(remote_ip) in net
+    except ValueError:
+        return False
+
+
 def get_local_ip() -> str:
+    bound_ip = get_bound_bind_ip()
+    if bound_ip:
+        return bound_ip
     try:
         pref = configreader.get_preferred_ip()
     except Exception:
@@ -352,6 +408,12 @@ _VPN_IFACE_KEYWORDS = ("vpn", "tailscale", "zerotier", "wireguard", "hamachi")
 
 
 def get_local_ipv4_networks() -> list:
+    bound = get_bound_adapter_info()
+    if bound is not None:
+        if bound.get("active") and is_usable_ip(bound.get("ip")):
+            mask = bound.get("mask") or "255.255.255.0"
+            return [(bound["ip"], mask, get_broadcast_addr(bound["ip"], mask))]
+        return []
     nets = []
     seen = set()
     win_adapters = _win_list_ipv4_adapters()
@@ -555,6 +617,12 @@ def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 
         needs_retry = False
         try:
             sock.settimeout(timeout)
+            bind_ip = get_bound_bind_ip()
+            if bind_ip:
+                try:
+                    sock.bind((bind_ip, 0))
+                except OSError:
+                    pass
             sock.connect((target_ip, port))
             sock.sendall(length_prefix)
             sock.sendall(data)

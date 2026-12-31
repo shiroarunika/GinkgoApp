@@ -7,6 +7,7 @@ from PySide6.QtCore import (QBuffer, QByteArray, QCoreApplication, QIODevice,
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
 
 from config import reader as configreader
+from core import vault_media as vault_media
 from data import userdata
 from networking.sanitize import (VOICE_HEADER_BYTES, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE,
                                  VOICENOTE_SAMPLE_RATE, voicenote_duration_ms,
@@ -88,11 +89,7 @@ def write_wav(path: str, pcm: bytes, sample_rate: int = VOICENOTE_SAMPLE_RATE) -
     header = (b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt "
               + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
               + b"data" + struct.pack("<I", n))
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(header)
-        f.write(pcm)
-    userdata.replace_file(tmp, path)
+    vault_media.write_encrypted(path, header + pcm)
 
 
 MIC_PERMISSION_DENIED_MSG = (
@@ -322,10 +319,9 @@ class VoicePlayer(QObject):
             self._pcm = b""
             return False
         try:
-            with open(self._path, "rb") as f:
-                f.seek(VOICE_HEADER_BYTES)
-                self._pcm = f.read()
-        except OSError:
+            raw = vault_media.read_bytes(self._path)
+            self._pcm = raw[VOICE_HEADER_BYTES:]
+        except Exception:
             self._pcm = b""
             self.duration_ms = 0
             return False
@@ -434,6 +430,7 @@ class VoicePlayer(QObject):
         self._playing = False
         self._timer.stop()
         self._stop_sink()
+        self._pcm = None
         if _current_player is self:
             _current_player = None
 

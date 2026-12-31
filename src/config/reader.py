@@ -54,11 +54,6 @@ font_semibold_italic   = f"{FONT_NAME} SemiBold"
 font_thin              = f"{FONT_NAME} Thin"
 font_thin_italic       = f"{FONT_NAME} Thin"
 
-_appdata = os.path.dirname(userdata.ROAMING_DIR) if userdata.BOUND_BUILD else None
-userdata.migrate_legacy(
-    resource_base=resource_path(''),
-    legacy_secrets_dirs=[os.path.join(_appdata, 'FwPyTools')] if _appdata else [],
-)
 userdata.remove_stale_tmp()
 
 
@@ -92,8 +87,6 @@ def _ini_to_text(parser: ConfigParser) -> str:
 from core import vault as vault
 
 _secrets_file = vault.SECRETS_FILE
-_legacy_secrets_file = userdata.SECRETS_FILE
-_legacy_secrets_backup = _legacy_secrets_file + '.bak'
 _secrets_lock = threading.Lock()
 
 
@@ -101,24 +94,6 @@ def _parse_text(text: str) -> ConfigParser:
     parser = _new_parser()
     parser.read_string(text)
     return parser
-
-
-def _wipe_legacy_secrets():
-    paths = [_legacy_secrets_file, _legacy_secrets_backup]
-    if _appdata:
-        old_fw = os.path.join(_appdata, 'FwPyTools', 'secrets.conf')
-        paths.extend([old_fw, old_fw + '.bak'])
-    for path in paths:
-        try:
-            if os.path.exists(path):
-                size = os.path.getsize(path)
-                with open(path, 'r+b') as f:
-                    f.write(b'\0' * size)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.remove(path)
-        except OSError as e:
-            userdata.log(f"[WARN] Failed to delete old {os.path.basename(path)}: {type(e).__name__}: {e}")
 
 
 SECRETS_RETRY_SECONDS = 10.0
@@ -132,12 +107,13 @@ def _read_secrets_file():
     deadline = time.monotonic() + SECRETS_RETRY_SECONDS
     while True:
         try:
-            data, _legacy = vault.read_file(_secrets_file, allow_plaintext=False)
+            data, _legacy = vault.read_file(_secrets_file, allow_plaintext=False, domain="identity")
             return data
         except FileNotFoundError:
             return None
         except vault.VaultUnavailable:
             raise
+
         except OSError as e:
             last = e
         if time.monotonic() >= deadline:
@@ -152,45 +128,20 @@ def _read_secrets_file():
 
 
 def _load_secrets() -> ConfigParser:
-    parser = None
     try:
         data = _read_secrets_file()
         if data is not None:
-            parser = _parse_text(data.decode('utf-8'))
+            return _parse_text(data.decode('utf-8'))
     except (SecretsUnavailableError, vault.VaultUnavailable):
         raise
+
     except Exception as e:
         raise SecretsUnavailableError("Cannot read secrets.dat. The existing identity was preserved.") from e
-    if data is not None:
-        pass
-    elif os.path.exists(_legacy_secrets_file) or os.path.exists(_legacy_secrets_backup):
-        for candidate in (_legacy_secrets_file, _legacy_secrets_backup):
-            if not os.path.exists(candidate):
-                continue
-            try:
-                parser = _parse_ini(candidate)
-                break
-            except Exception as e:
-                userdata.log(f"[WARN] Old {os.path.basename(candidate)} could not be read ({type(e).__name__}).")
-        if parser is not None:
-            if not parser.has_section('secrets'):
-                parser.add_section('secrets')
-            old_key = parser.get('secrets', 'history_encryption_key', fallback='')
-            parser.remove_option('secrets', 'history_encryption_key')
-            if old_key:
-                parser.set('secrets', 'legacy_history_key', old_key)
-            _write_secrets(parser)
-            _wipe_legacy_secrets()
-            userdata.log("[INFO] Old secrets.conf was migrated to secrets.dat (encrypted).")
-        else:
-            raise SecretsUnavailableError("Cannot read legacy secrets. Restore the original identity file.")
-    if parser is None:
-        parser = _new_parser()
-    return parser
+    return _new_parser()
 
 
 def _write_secrets(parser: ConfigParser):
-    vault.write_file(_secrets_file, _ini_to_text(parser).encode('utf-8'))
+    vault.write_file(_secrets_file, _ini_to_text(parser).encode('utf-8'), domain="identity")
 
 
 _secrets_config = _load_secrets()
@@ -345,11 +296,13 @@ def _resolve_my_pp_path() -> str:
         ext = '.jpg'
     target = os.path.join(userdata.MY_PROFILE_DIR, 'my_profile' + ext)
     try:
-        userdata.atomic_copy(stored, target)
+        from core import vault_media as vault_media
+        with open(stored, 'rb') as fh:
+            vault_media.write_encrypted(target, fh.read())
         config.set('rootacc', 'pp_path', target)
         save_config()
         return target
-    except OSError as e:
+    except Exception as e:
         userdata.log(f"[WARN] The profile photo could not be moved to the data folder: {type(e).__name__}: {e}")
         return default
 
@@ -377,15 +330,9 @@ try:
 except ImportError:
     _fernet_available = False
 
-_legacy_history_key = _get_secret('legacy_history_key')
-if _legacy_history_key:
-    vault.set_legacy_key(_legacy_history_key)
 _failed = vault.reencrypt_legacy_files()
-if _legacy_history_key and _failed == 0:
-    _remove_secret('legacy_history_key')
-    vault.set_legacy_key('')
-elif _failed:
-    userdata.log(f"[WARN] {_failed} old file(s) could not be re-encrypted yet; the old key is kept.")
+if _failed:
+    userdata.log(f"[WARN] {_failed} old file(s) could not be re-encrypted yet.")
 
 def _load_or_create_identity_key() -> str:
     stored = _get_secret('ed25519_private_key')
@@ -553,6 +500,7 @@ def set_allow_ip_roaming(enabled: bool):
         raise
 
 
+
 def get_close_to_tray() -> bool:
     try:
         return config.getboolean('app', 'close_to_tray', fallback=True)
@@ -572,6 +520,7 @@ def set_close_to_tray(enabled: bool):
         else:
             config.set('app', 'close_to_tray', previous)
         raise
+
 
 
 def get_audio_device(kind: str) -> str:
@@ -596,6 +545,7 @@ def set_audio_device(kind: str, device_id: str):
         else:
             config.set('audio', key, previous)
         raise
+
 
 
 def get_notification_enabled() -> bool:
@@ -678,6 +628,7 @@ def _set_notification_option(key: str, value: str):
         else:
             config.set('notification', key, previous)
         raise
+
 
 
 def get_show_notification_context() -> bool:
@@ -1164,6 +1115,7 @@ def set_added_addons(addon_ids: list[str]):
         raise
 
 
+
 def is_addon_added(addon_id: str) -> bool:
     aid = str(addon_id or '').strip().lower()
     return bool(aid) and aid in get_added_addons()
@@ -1201,6 +1153,7 @@ def set_addon_enabled(addon_id: str, enabled: bool):
             elif not had_sec and config.has_section('addons') and not config.options('addons'):
                 config.remove_section('addons')
         raise
+
 
 
 def add_addon(addon_id: str):
@@ -1265,3 +1218,131 @@ def remove_addon(addon_id: str):
             if not had_sec and config.has_section('addons') and not config.options('addons'):
                 config.remove_section('addons')
         raise
+
+
+# ---- Advanced settings (stored in device.conf) ----
+
+def _get_adv_bool(key: str, default: bool = False) -> bool:
+    try:
+        return config.getboolean('advanced', key, fallback=default)
+    except Exception:
+        return default
+
+
+def _set_adv_val(key: str, value: str):
+    with _config_lock:
+        had_sec = config.has_section('advanced')
+        prev = config.get('advanced', key, fallback=None)
+        if not had_sec:
+            config.add_section('advanced')
+        config.set('advanced', key, str(value))
+    try:
+        save_config()
+    except Exception:
+        with _config_lock:
+            if prev is not None:
+                config.set('advanced', key, prev)
+            elif had_sec and config.has_section('advanced'):
+                config.remove_option('advanced', key)
+            elif not had_sec and config.has_section('advanced') and not config.options('advanced'):
+                config.remove_section('advanced')
+        raise
+
+
+def get_strict_ram_usage() -> bool:
+    return _get_adv_bool('strict_ram_usage', False)
+
+
+def set_strict_ram_usage(enabled: bool):
+    _set_adv_val('strict_ram_usage', 'true' if enabled else 'false')
+
+
+def get_force_tpm() -> bool:
+    return _get_adv_bool('force_tpm', False)
+
+
+def set_force_tpm(enabled: bool):
+    _set_adv_val('force_tpm', 'true' if enabled else 'false')
+
+
+def get_force_gva1s() -> bool:
+    return _get_adv_bool('force_gva1s', False)
+
+
+def set_force_gva1s(enabled: bool):
+    _set_adv_val('force_gva1s', 'true' if enabled else 'false')
+
+
+def get_disable_file_encryption() -> bool:
+    return _get_adv_bool('disable_file_encryption', False)
+
+
+def set_disable_file_encryption(enabled: bool):
+    _set_adv_val('disable_file_encryption', 'true' if enabled else 'false')
+
+
+def get_disable_vault_service() -> bool:
+    if userdata.BOUND_BUILD:
+        return False
+    return _get_adv_bool('disable_vault_service', False)
+
+
+def set_disable_vault_service(enabled: bool):
+    if userdata.BOUND_BUILD:
+        raise PermissionError("GinkgoVaultService cannot be disabled in signed Release builds.")
+    _set_adv_val('disable_vault_service', 'true' if enabled else 'false')
+
+
+def get_bound_adapter() -> tuple[str, str]:
+    try:
+        name = config.get('advanced', 'bound_adapter_name', fallback='').strip()
+        ip = config.get('advanced', 'bound_adapter_ip', fallback='').strip()
+        return name, ip
+    except Exception:
+        return '', ''
+
+
+def set_bound_adapter(name: str, ip: str):
+    n = str(name or '').strip()
+    a = str(ip or '').strip()
+    with _config_lock:
+        if not config.has_section('advanced'):
+            config.add_section('advanced')
+        config.set('advanced', 'bound_adapter_name', n)
+        config.set('advanced', 'bound_adapter_ip', a)
+        if a:
+            if not config.has_section('network'):
+                config.add_section('network')
+            config.set('network', 'preferred_ip', a)
+    save_config()
+
+
+def get_clear_inactive_chat() -> bool:
+    return _get_adv_bool('clear_inactive_chat', False)
+
+
+def set_clear_inactive_chat(enabled: bool):
+    _set_adv_val('clear_inactive_chat', 'true' if enabled else 'false')
+
+
+def get_clear_inactive_grace_sec() -> int:
+    try:
+        val = int(config.get('advanced', 'clear_inactive_grace_sec', fallback='30'))
+        return max(0, min(600, val))
+    except Exception:
+        return 30
+
+
+def set_clear_inactive_grace_sec(seconds: int):
+    val = max(0, min(600, int(seconds)))
+    _set_adv_val('clear_inactive_grace_sec', str(val))
+
+
+def get_block_executable_files() -> bool:
+    return _get_adv_bool('block_executable_files', False)
+
+
+def set_block_executable_files(enabled: bool):
+    _set_adv_val('block_executable_files', 'true' if enabled else 'false')
+
+

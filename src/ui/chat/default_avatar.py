@@ -2,12 +2,13 @@ import functools
 import hashlib
 import os
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFontMetricsF, QImage, QLinearGradient, QPainter
 
 from data.handled_log import log_handled as _log_handled
 
 from appearance import qfont, resource_path
+from core import vault_media as vault_media
 from data import userdata as userdata
 
 AVATAR_IMG_SIZE = 200
@@ -148,17 +149,19 @@ def ensure_default_avatar_jpg(target_dir: str, stem: str, name: str, color_seed:
     try:
         os.makedirs(target_dir, exist_ok=True)
         img = render_initials_image(initials, bg_hex)
-        tmp_path = path + ".tmp.jpg"
-        if not img.save(tmp_path, "JPG", JPG_QUALITY):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                _log_handled("[DEFAULT_AVATAR] ensure_default_avatar_jpg | Could not remove temporary avatar")
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        try:
+            saved = img.save(buf, "JPG", JPG_QUALITY)
+            raw = bytes(buf.data()) if saved else b""
+        finally:
+            buf.close()
+        if not saved or not raw:
             return ""
-        userdata.replace_file(tmp_path, path)
+        vault_media.write_encrypted(path, raw)
         remove_default_avatar_jpgs(target_dir, stem, keep_path=path)
         return path
-    except OSError as _exc:
+    except Exception as _exc:
         userdata.log_ignored("ensure_default_avatar_jpg", _exc)
         return ""
 
@@ -181,9 +184,9 @@ def is_legacy_default_logo(filepath: str) -> bool:
     if logo_size is None:
         return False
     try:
-        if os.path.getsize(filepath) != logo_size:
+        if vault_media.logical_size(filepath) != logo_size:
             return False
-        with open(filepath, "rb") as f:
-            return hashlib.sha256(f.read()).digest() == logo_hash
-    except OSError:
+        data = vault_media.read_bytes(filepath)
+        return hashlib.sha256(data).digest() == logo_hash
+    except Exception:
         return False

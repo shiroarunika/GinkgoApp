@@ -35,7 +35,7 @@ MAX_TOTAL_BYTES = 8 << 30
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 
 ROOT_FILES = ("config.conf", "theme.json", "secrets.dat", "peers.json", "peer_prefs.json")
-ROOT_DIRS = ("history", "profile", "peer_photos", "clipboard", "themes")
+ROOT_DIRS = ("history", "profile", "peer_photos", "clipboard", "voicenotes", "themes")
 _TOKEN_PREFIX = b"gAAAA"
 
 PENDING_DIR = os.path.join(userdata.DATA_DIR, "import_pending")
@@ -59,8 +59,11 @@ _PLAIN_IMPORT_BLOCKED_OPTIONS = (
 )
 
 
+_MUST_ENCRYPT_PREFIXES = ("history/", "voicenotes/", "clipboard/", "profile/", "peer_photos/", "default_avatars/")
+
+
 def _must_encrypt_rel(rel: str) -> bool:
-    return rel in _MUST_ENCRYPT_ROOT or rel.startswith("history/")
+    return rel in _MUST_ENCRYPT_ROOT or rel.startswith(_MUST_ENCRYPT_PREFIXES)
 
 
 def _sanitize_imported_config(text: str, data_dir: str, *, encrypted_backup: bool) -> str:
@@ -474,7 +477,19 @@ def _collect_files():
     return items
 
 
-def _read_for_export(path: str):
+def _domain_for_rel(rel: str) -> str:
+    if rel == "secrets.dat":
+        return "identity"
+    if rel in ("peers.json", "fixed_groups.json", "peer_prefs.json", "window_state.json", "transfers/resume_state.json"):
+        return "state"
+    if rel.startswith("history/"):
+        return "history"
+    if rel.startswith(("voicenotes/", "clipboard/", "profile/", "peer_photos/", "default_avatars/", "thumbs/")):
+        return "media"
+    return "unified"
+
+
+def _read_for_export(path: str, rel: str = ""):
     if path == userdata.CONFIG_FILE:
         merged = profile_settings.read(path, userdata.DEVICE_FILE)
         return False, profile_settings.dump(merged).encode("utf-8")
@@ -482,14 +497,18 @@ def _read_for_export(path: str):
         raw = f.read()
     if raw.lstrip().startswith(_TOKEN_PREFIX):
         from core import vault as vault
-        data, _legacy = vault.decode_stored(raw)
+        data, _legacy = vault.decode_stored(raw, domain=_domain_for_rel(rel))
         return True, data
     return False, raw
 
 
 def export_data(dest_path: str, password: str = "") -> dict:
     password = password or ""
-    encrypted = bool(password)
+    if not password:
+        raise DataTransferError(
+            "A password is required to export data so your chats and identity key stay encrypted."
+        )
+    encrypted = True
     items = _collect_files()
     entries, skipped, total = [], [], 0
     dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
@@ -508,7 +527,7 @@ def export_data(dest_path: str, password: str = "") -> dict:
             with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                 for rel, full in items:
                     try:
-                        was_encrypted, data = _read_for_export(full)
+                        was_encrypted, data = _read_for_export(full, rel)
                     except Exception as e:
                         skipped.append((rel, f"{type(e).__name__}"))
                         continue
@@ -697,7 +716,8 @@ class Archive:
 
                 target = os.path.join(staged_root, *rel.split("/"))
                 encrypt_file = f["enc"] or _must_encrypt_rel(rel)
-                userdata.atomic_write_bytes(target, vault.encrypt(data) if encrypt_file else data)
+                dom = _domain_for_rel(rel)
+                userdata.atomic_write_bytes(target, vault.encrypt(data, domain=dom) if encrypt_file else data)
                 written.append(rel)
             plan = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "files": written,
                     "backup_created": self.info["created"], "source_dir": old_dir}

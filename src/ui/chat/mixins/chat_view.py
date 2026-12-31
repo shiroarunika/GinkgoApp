@@ -258,6 +258,13 @@ class ChatViewMixin:
         if hasattr(self, "_set_folder_mode"):
             self._set_folder_mode(False)
         self._sync_active_sidebar_row()
+        if hasattr(self, "history"):
+            try:
+                self.history.set_active_peer("")
+                if configreader.get_strict_ram_usage() and hasattr(self.history, "evict_idle"):
+                    self.history.evict_idle(ttl_seconds=0)
+            except Exception:
+                pass
         self.net.set_active_peer(None)
         if hasattr(self.net, "set_active_group"):
             self.net.set_active_group(None)
@@ -657,6 +664,16 @@ class ChatViewMixin:
             safe_message_box(self, QMessageBox.Icon.Warning, "File not found",
                              "This file has been moved or deleted.")
             return
+        if not os.path.isdir(path) and configreader.get_block_executable_files():
+            from networking.sanitize import is_executable_file
+            if is_executable_file(path):
+                from core import security_events
+                security_events.emit("TRANSFER", "blocked_executable_open", f"Blocked opening {os.path.basename(path)}", "ALERT")
+                safe_message_box(
+                    self, QMessageBox.Icon.Warning, "Executable blocked",
+                    f"{os.path.basename(path)} is blocked by Advanced Settings (Block executable files).",
+                )
+                return
         if not os.path.isdir(path) and os.path.splitext(path)[1].lower() in RISKY_EXTENSIONS:
             answer = safe_message_box(
                 self, QMessageBox.Icon.Question, "Open file?",
@@ -668,6 +685,11 @@ class ChatViewMixin:
             if answer != QMessageBox.StandardButton.Yes:
                 return
         try:
+            from core import vault_media as vault_media
+            if not os.path.isdir(path) and vault_media.is_encrypted_file(path):
+                from ..image_viewer import EncryptedImageViewer
+                EncryptedImageViewer(path, self.window()).exec()
+                return
             if not addons.open_photo_with_addon(path):
                 os.startfile(path)
         except Exception as e:

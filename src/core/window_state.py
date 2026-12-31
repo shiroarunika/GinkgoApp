@@ -3,6 +3,7 @@ import os
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QGuiApplication
+from core import vault as vault
 from data import userdata as userdata
 
 STATE_FILE = os.path.join(userdata.DATA_DIR, "window_state.json")
@@ -11,10 +12,17 @@ _MIN_W, _MIN_H = 400, 300
 
 def load() -> dict:
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        payload, legacy = vault.read_file(STATE_FILE, allow_plaintext=True, domain="state")
+        data = json.loads(payload.decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            return {}
+        if legacy:
+            try:
+                vault.write_file(STATE_FILE, json.dumps(data).encode("utf-8"), domain="state")
+            except Exception as _exc:
+                userdata.log_ignored("window_state.migrate", _exc)
+        return data
+    except (OSError, ValueError, vault.VaultError):
         return {}
 
 
@@ -24,7 +32,7 @@ def save(window, sidebar_width: int | None):
         data = {"x": geo.x(), "y": geo.y(), "w": geo.width(), "h": geo.height(),
                 "maximized": bool(window.isMaximized()),
                 "sidebar": int(sidebar_width) if sidebar_width else None}
-        userdata.atomic_write_text(STATE_FILE, json.dumps(data))
+        vault.write_file(STATE_FILE, json.dumps(data).encode("utf-8"), domain="state")
     except Exception as _exc:
         userdata.log_ignored("save", _exc)
 

@@ -28,7 +28,7 @@ class PeerStore:
         self._load_warned = 0.0
 
     def _read_saved(self) -> dict:
-        payload, _legacy = vault.read_file(self._file)
+        payload, _legacy = vault.read_file(self._file, domain="state")
         saved = json.loads(payload.decode("utf-8-sig"))
         if not isinstance(saved, dict):
             raise ValueError("isi peers.json bukan objek JSON")
@@ -125,7 +125,11 @@ class PeerStore:
                 data = {pid: {k: v for k, v in info.items() if not k.startswith("_")}
                         for pid, info in self._peers.items()}
             try:
-                vault.write_file(self._file, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                vault.write_file(
+                    self._file,
+                    json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    domain="state",
+                )
             except Exception as e:
                 with self._save_lock:
                     self._dirty = True

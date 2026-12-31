@@ -106,11 +106,40 @@ class BoundVault:
         if blob.startswith(TAGS) and self.envelope != blob:
             raise OSError("The service did not reopen the same protected vault.")
 
-    def encrypt(self, data):
-        return self._call(2, data)
+    def encrypt(self, data, domain: int = 0):
+        dom = int(domain)
+        if dom <= 0:
+            return self._call(2, data)
+        return self._call(10, bytes([dom]) + bytes(data))
 
-    def decrypt(self, token):
-        data = self._call(3, token)
+    def decrypt(self, token, domain: int = 0):
+        dom = int(domain)
+        if dom <= 0:
+            data = self._call(3, token)
+        else:
+            data = self._call(11, bytes([dom]) + bytes(token))
         if data is None:
             raise InvalidToken
         return data
+
+    def probe_tpm(self) -> tuple[bool, str]:
+        """Run deep TPM 2.0 verification in GinkgoVaultService (TBS + PCP + non-exportable RSA round-trip)."""
+        try:
+            res = self._call(8, b"")
+        except OSError as exc:
+            return False, f"SERVICE_ERROR:{exc}"
+        if res is None:
+            return False, "TPM_PROBE_FAILED"
+        text = res.decode("utf-8", errors="replace").strip()
+        return (text == "TPM2_OK" or text.startswith("OK:")), text
+
+    def migrate_mode(self, target_mode: str) -> bytes:
+        """Re-wrap the active vault key in GinkgoVaultService as 'T' (GVA1T TPM) or 'S' (GVA1S DPAPI)."""
+        mode = str(target_mode or "").strip().upper()
+        if mode not in ("T", "S"):
+            raise ValueError("target_mode must be 'T' or 'S'")
+        res = self._call(9, mode.encode("ascii"))
+        if not res or not res.startswith(TAGS):
+            raise OSError(f"GinkgoVaultService refused to migrate vault to mode {mode!r}.")
+        self.envelope = res
+        return res

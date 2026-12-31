@@ -190,8 +190,8 @@ def mark_clean_exit(code=0):
 
 _EXPORT_NOTE = (
     "This file was exported from Ginkgo App. It lists errors, warnings and key events.\n"
-    "It can contain IP addresses, peer IDs, peer names and file names. It never contains message\n"
-    "text, passwords or encryption keys. Check it before sharing it publicly.\n"
+    "IP addresses, peer/transfer IDs and user home paths are automatically redacted.\n"
+    "It never contains message text, passwords or encryption keys. Review it before sharing publicly.\n"
 )
 
 

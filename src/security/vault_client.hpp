@@ -93,7 +93,7 @@ public:
             }
             if (sendFrame(pipe, op, data, size) && receive(pipe, response, result)) {
                 state.store(1, std::memory_order_relaxed);
-                if (response == Invalid && op == Decrypt) return false;
+                if (response == Invalid && (op == Decrypt || op == DecryptDom || op == ProbeTpm || op == MigrateMode)) return false;
                 if (response == Encrypted) return true;
             }
             reset();

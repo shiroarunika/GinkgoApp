@@ -10,6 +10,8 @@ from ..helpers import AVATAR_SIZE
 
 INCOGNITO_TRIGGER = "Start:Incognito"
 ABOUT_TRIGGER = "start:about"
+ADVANCED_SETTINGS_TRIGGER = "start:advancedsettings"
+SECURITY_MONITORING_TRIGGER = "start:securitymonitoring"
 
 
 class IncognitoMixin:
@@ -37,7 +39,7 @@ class IncognitoMixin:
 
     def _on_peer_search_changed(self, text: str):
         norm = text.strip().casefold()
-        if norm == ABOUT_TRIGGER:
+        if norm in (ABOUT_TRIGGER, ADVANCED_SETTINGS_TRIGGER, SECURITY_MONITORING_TRIGGER):
             if getattr(self, "_incognito_select_mode", False):
                 self._incognito_select_mode = False
                 self._incognito_selected_peer = None
@@ -45,7 +47,12 @@ class IncognitoMixin:
                     self.incognito_select_bar.hide()
             if hasattr(self, "peer_search"):
                 self.peer_search.clear()
-            QTimer.singleShot(0, self._open_about_dialog)
+            if norm == ABOUT_TRIGGER:
+                QTimer.singleShot(0, self._open_about_dialog)
+            elif norm == ADVANCED_SETTINGS_TRIGGER:
+                QTimer.singleShot(0, self._open_advanced_settings_window)
+            elif norm == SECURITY_MONITORING_TRIGGER:
+                QTimer.singleShot(0, self._open_security_monitoring_window)
             return
         is_trigger = (norm == INCOGNITO_TRIGGER.casefold())
         if is_trigger:
@@ -73,6 +80,16 @@ class IncognitoMixin:
             AboutDialog(self.window()).exec()
         finally:
             self._about_dialog_open = False
+
+    def _open_advanced_settings_window(self):
+        win = self.window()
+        if hasattr(win, "open_advanced_settings"):
+            win.open_advanced_settings()
+
+    def _open_security_monitoring_window(self):
+        win = self.window()
+        if hasattr(win, "open_security_monitoring"):
+            win.open_security_monitoring()
 
     def _sync_incognito_select_bar(self):
         if not hasattr(self, "lbl_incog_select"):

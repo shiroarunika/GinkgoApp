@@ -100,7 +100,8 @@ def _copy(source, target, old, new):
                 for key, value in parsed.items(section):
                     parsed.set(section, key, _remap(value, old, new))
             tmp.write_text(profile_settings.dump(parsed), encoding="utf-8")
-        elif source == old / "storage.json" or source == old / "transfers/resume_state.json":
+        elif source == old / "storage.json" or (
+                source == old / "transfers/resume_state.json" and not source.read_bytes().lstrip().startswith(b"gAAAA")):
             try:
                 data = json.loads(source.read_text(encoding="utf-8-sig"))
             except ValueError:
@@ -139,9 +140,10 @@ def verify_profile(root, bound=False):
             cipher = BoundVault(raw)
         else:
             cipher = Fernet(dpapi(raw[7:], False))
-        for name in ("secrets.dat", "peers.json", "fixed_groups.json", "peer_prefs.json"):
+        for name in ("secrets.dat", "peers.json", "fixed_groups.json", "peer_prefs.json",
+                     "transfers/resume_state.json", "window_state.json"):
             path = root / name
-            if path.is_file() and (name == "secrets.dat" or path.read_bytes()[:5] == b"gAAAA"):
+            if path.is_file() and (name == "secrets.dat" or path.read_bytes().lstrip()[:5] == b"gAAAA"):
                 cipher.decrypt(path.read_bytes())
     elif db.exists() or secrets.exists():
         raise OSError("Missing legacy vault. Restore vault.dat before migration.")

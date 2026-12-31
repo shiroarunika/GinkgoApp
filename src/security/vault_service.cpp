@@ -249,6 +249,91 @@ bool hasTpm2() {
     return info[1] == 2;
 }
 
+bool deepProbeTpm(std::string& detailOut) {
+    detailOut.clear();
+    try {
+        if (!hasTpm2()) {
+            detailOut = "NO_TPM2";
+            return false;
+        }
+    } catch (...) {
+        detailOut = "TBS_ERROR";
+        return false;
+    }
+    NCRYPT_PROV_HANDLE provider = 0;
+    NCRYPT_KEY_HANDLE key = 0;
+    bool ok = false;
+    do {
+        if (NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0) != 0) {
+            detailOut = "NO_PROVIDER";
+            break;
+        }
+        const wchar_t* name = L"GinkgoVault.Device.v1";
+        if (NCryptOpenKey(provider, &key, name, 0, NCRYPT_SILENT_FLAG) != 0) {
+            detailOut = "NO_PERSISTED_KEY";
+            break;
+        }
+        DWORD policy = 1, returned = 0;
+        if (NCryptGetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE*)&policy, sizeof policy, &returned, 0) != 0 ||
+            returned != sizeof policy || policy != 0) {
+            detailOut = "EXPORTABLE_KEY";
+            break;
+        }
+        std::string challenge(32, '\0');
+        if (BCryptGenRandom(nullptr, (BYTE*)challenge.data(), 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            detailOut = "RNG_FAILED";
+            break;
+        }
+        BCRYPT_OAEP_PADDING_INFO padding{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+        std::string cipher(256, '\0'), plain(256, '\0');
+        DWORD csize = 0, psize = 0;
+        if (NCryptEncrypt(key, (BYTE*)challenge.data(), 32, &padding,
+                          (BYTE*)cipher.data(), DWORD(cipher.size()), &csize,
+                          NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG) != 0 || csize == 0) {
+            secure_zero(challenge.data(), challenge.size());
+            detailOut = "ENCRYPT_FAILED";
+            break;
+        }
+        cipher.resize(csize);
+        if (NCryptDecrypt(key, (BYTE*)cipher.data(), DWORD(cipher.size()), &padding,
+                          (BYTE*)plain.data(), DWORD(plain.size()), &psize,
+                          NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG) != 0 || psize != 32) {
+            secure_zero(challenge.data(), challenge.size());
+            secure_zero(plain.data(), plain.size());
+            detailOut = "DECRYPT_FAILED";
+            break;
+        }
+        plain.resize(psize);
+        ok = ct_equal32(reinterpret_cast<const uint8_t*>(challenge.data()),
+                        reinterpret_cast<const uint8_t*>(plain.data()));
+        secure_zero(challenge.data(), challenge.size());
+        secure_zero(plain.data(), plain.size());
+        detailOut = ok ? "TPM2_OK" : "ROUNDTRIP_MISMATCH";
+    } while (false);
+    if (key) NCryptFreeObject(key);
+    if (provider) NCryptFreeObject(provider);
+    return ok;
+}
+
+std::string wrapKeyMode(HANDLE pipe, const Key32& key, bool useTpm) {
+    std::string raw(reinterpret_cast<const char*>(key.b.data()), 32);
+    Wipe guard{raw};
+    if (useTpm) require(hasTpm2());
+    auto user = useTpm ? protect(pipe, true, PlatformKey().transform(true, raw))
+                       : protect(pipe, true, raw);
+    char mode = useTpm ? 'T' : 'S';
+    std::string env = std::string("GVA1") + mode + protect(nullptr, true, mode + user);
+    // Verify round-trip unwrap before returning migrated envelope
+    Key32 verifyKey;
+    std::string inner = protect(nullptr, false, env.substr(5));
+    require(inner.size() > 1 && inner[0] == mode);
+    std::string check = protect(pipe, false, inner.substr(1));
+    Wipe checkGuard{check};
+    if (useTpm) check = PlatformKey().transform(false, check);
+    require(check.size() == 32 && ct_equal32(reinterpret_cast<const uint8_t*>(check.data()), key.b.data()));
+    return env;
+}
+
 std::string unlock(HANDLE pipe, const std::string& blob, Key32& key, bool (*detectTpm)() = hasTpm2) {
     const bool existing = blob.compare(0, 5, "GVA1T") == 0 || blob.compare(0, 5, "GVA1S") == 0;
     bool tpm = existing ? blob[4] == 'T' : detectTpm();
@@ -336,6 +421,10 @@ void serve(HANDLE connection) {
         require(release_verify::installed(L"GinkgoVaultService.exe"));
         Key32 key;
         auto wrapped = unlock(connection, blob, key);
+        std::array<Key32, DomainCount> domainKeys{};
+        for (uint8_t d = 0; d < DomainCount; ++d) {
+            require(derive_domain_subkey(key, d, domainKeys[d]));
+        }
         require(sendFrame(connection, Open, wrapped.data(), wrapped.size()));
         auto limiter = limiterForSid(userSid);
         for (;;) {
@@ -343,12 +432,65 @@ void serve(HANDLE connection) {
             Wipe wipeIn{data}, wipeOut{out};
             if (!receive(connection, op, data)) break;
             require(WaitForSingleObject(client.value, 0) == WAIT_TIMEOUT);
-            if (op == Batch) {
+            if (op == Batch || op == BatchDom) {
                 require(!isClientDebugged(clientPid));
-                unsigned count = countBatch(data);
+                uint8_t dom = DomainUnified;
+                std::string_view batchView(data);
+                if (op == BatchDom) {
+                    require(!batchView.empty());
+                    dom = static_cast<uint8_t>(batchView[0]);
+                    require(dom < DomainCount);
+                    batchView.remove_prefix(1);
+                }
+                unsigned count = countBatch(batchView);
                 require(limiter->consume(double(count), client.value, stopEvent));
-                decryptBatch(key, data, out);
+                decryptBatch(domainKeys[dom], batchView, out);
                 require(sendFrame(connection, Encrypted, out.data(), out.size()));
+                continue;
+            }
+            if (op == Index || op == IndexDom) {
+                require(data.size() <= 4096);
+                uint8_t dom = DomainUnified;
+                std::string_view view(data);
+                if (op == IndexDom) {
+                    require(!view.empty());
+                    dom = static_cast<uint8_t>(view[0]);
+                    require(dom < DomainCount);
+                    view.remove_prefix(1);
+                }
+                auto sep = view.find('\0');
+                require(sep != std::string_view::npos);
+                std::string_view field(view.data(), sep);
+                std::string_view val(view.data() + sep + 1, view.size() - sep - 1);
+                bool ok = fernet_index_token(domainKeys[dom], field, val, out);
+                require(sendFrame(connection, ok ? Encrypted : Invalid, out.data(), ok ? out.size() : 0));
+                continue;
+            }
+            if (op == ProbeTpm) {
+                std::string detail;
+                bool ok = deepProbeTpm(detail);
+                require(sendFrame(connection, ok ? Encrypted : Invalid, detail.data(), detail.size()));
+                continue;
+            }
+            if (op == MigrateMode) {
+                require(!isClientDebugged(clientPid));
+                require(data.size() == 1 && (data[0] == 'T' || data[0] == 'S'));
+                std::string migrated = wrapKeyMode(connection, key, data[0] == 'T');
+                require(sendFrame(connection, Encrypted, migrated.data(), migrated.size()));
+                continue;
+            }
+            if (op == EncryptDom || op == DecryptDom) {
+                require(!data.empty());
+                uint8_t dom = static_cast<uint8_t>(data[0]);
+                require(dom < DomainCount);
+                if (op == DecryptDom) {
+                    require(!isClientDebugged(clientPid));
+                    require(limiter->consume(1.0, client.value, stopEvent));
+                }
+                bool ok = (op == EncryptDom)
+                    ? fernet_encrypt_evp(domainKeys[dom], (BYTE*)data.data() + 1, data.size() - 1, out)
+                    : fernet_decrypt_evp(domainKeys[dom], (BYTE*)data.data() + 1, data.size() - 1, out);
+                require(sendFrame(connection, ok ? Encrypted : Invalid, out.data(), ok ? out.size() : 0));
                 continue;
             }
             require(op == Encrypt || op == Decrypt);

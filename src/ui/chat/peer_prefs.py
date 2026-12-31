@@ -35,7 +35,7 @@ def _load(strict: bool = False) -> dict:
     if _cache is None:
         data = {}
         try:
-            raw_bytes, legacy = vault.read_file(PREFS_FILE)
+            raw_bytes, legacy = vault.read_file(PREFS_FILE, domain="state")
             raw = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(raw, dict):
                 data = {
@@ -45,7 +45,11 @@ def _load(strict: bool = False) -> dict:
                 }
             if legacy and raw_bytes.strip():
                 try:
-                    vault.write_file(PREFS_FILE, json.dumps(data, indent=1, sort_keys=True).encode("utf-8"))
+                    vault.write_file(
+                        PREFS_FILE,
+                        json.dumps(data, indent=1, sort_keys=True).encode("utf-8"),
+                        domain="state",
+                    )
                 except OSError as _exc:
                     userdata.log_ignored("peer_prefs._load", _exc)
         except FileNotFoundError:
@@ -79,7 +83,11 @@ def set_pref(peer_id: str, key: str, value):
             updated.pop(peer_id, None)
         else:
             updated[peer_id] = entry
-        vault.write_file(PREFS_FILE, json.dumps(updated, indent=1, sort_keys=True).encode("utf-8"))
+        vault.write_file(
+            PREFS_FILE,
+            json.dumps(updated, indent=1, sort_keys=True).encode("utf-8"),
+            domain="state",
+        )
         data.clear()
         data.update(updated)
 
@@ -95,7 +103,11 @@ def rename_peer(old_id: str, new_id: str) -> bool:
         entry = updated.pop(old_id)
         updated.setdefault(new_id, entry)
         try:
-            vault.write_file(PREFS_FILE, json.dumps(updated, indent=1, sort_keys=True).encode("utf-8"))
+            vault.write_file(
+                PREFS_FILE,
+                json.dumps(updated, indent=1, sort_keys=True).encode("utf-8"),
+                domain="state",
+            )
         except OSError as exc:
             userdata.log(f"[WARN] Could not save renamed peer_prefs: {exc}")
             return False

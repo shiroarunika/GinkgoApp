@@ -109,9 +109,21 @@ class AttachmentMixin:
     def _on_image_pasted(self, image: QImage):
         if not self.active_peer_id or image.isNull():
             return
+        from PySide6.QtCore import QBuffer, QIODevice
+        from core import vault_media as vault_media
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        try:
+            if not image.save(buf, "PNG"):
+                return
+            raw = bytes(buf.data())
+        finally:
+            buf.close()
         os.makedirs(userdata.CLIPBOARD_DIR, exist_ok=True)
         path = os.path.join(userdata.CLIPBOARD_DIR, f"clipboard_paste_{uuid.uuid4().hex[:8]}.png")
-        if not image.save(path, "PNG"):
+        try:
+            vault_media.write_encrypted(path, raw)
+        except Exception:
             return
         before = len(self._staged_images.get(self.active_peer_id, ()))
         self._stage_images([path])
@@ -137,7 +149,8 @@ class AttachmentMixin:
         max_mb = settings.get("max_file_size_mb")
         if max_mb is not None and (filepath or total_bytes is not None):
             try:
-                raw_bytes = total_bytes if total_bytes is not None else os.path.getsize(filepath)
+                from core import vault_media as vault_media
+                raw_bytes = total_bytes if total_bytes is not None else vault_media.logical_size(filepath)
                 size_mb = raw_bytes / (1024 * 1024)
                 if size_mb > float(max_mb):
                     if not silent:
@@ -160,14 +173,29 @@ class AttachmentMixin:
             return
         staged = self._staged_images.setdefault(target_id, [])
         oversized = []
+        blocked_exec = []
+        block_exec = configreader.get_block_executable_files()
         for path in paths:
             path = os.path.abspath(path)
             if path in staged or not (os.path.isfile(path) or os.path.isdir(path)):
                 continue
+            if block_exec and os.path.isfile(path):
+                from networking.sanitize import is_executable_file
+                if is_executable_file(path):
+                    blocked_exec.append(os.path.basename(path))
+                    continue
             if os.path.isfile(path) and not self._check_group_file_allowed(target_id, path, silent=True):
                 oversized.append(os.path.basename(path))
                 continue
             staged.append(path)
+        if blocked_exec:
+            from core import security_events
+            security_events.emit("TRANSFER", "blocked_executable_attach", f"Blocked {len(blocked_exec)} executable file(s)", "WARN")
+            QMessageBox.warning(
+                self, "Executable blocked",
+                "Executable files are blocked by Advanced Settings (Block executable files):\n"
+                + "\n".join(blocked_exec[:8]) + ("\n..." if len(blocked_exec) > 8 else ""),
+            )
         if oversized:
             max_mb = ((self.active_groups.get(target_id) or {}).get("settings") or {}).get("max_file_size_mb")
             QMessageBox.warning(
@@ -257,7 +285,8 @@ class AttachmentMixin:
             if not os.path.isfile(path):
                 continue
             try:
-                size = os.path.getsize(path)
+                from core import vault_media as vault_media
+                size = vault_media.logical_size(path)
             except OSError:
                 continue
             xid = uuid.uuid4().hex

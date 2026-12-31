@@ -138,7 +138,7 @@ class DataUI(QWidget):
         row.addWidget(self.btn_import)
         self.btn_export = QPushButton("Export")
         self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_export.setToolTip("Save chats, contacts, identity and settings to one file (password optional)")
+        self.btn_export.setToolTip("Save chats, contacts, identity and settings to an encrypted backup file")
         self.btn_export.clicked.connect(self._export_clicked)
         row.addWidget(self.btn_export)
         row.addStretch(1)
@@ -509,19 +509,18 @@ class DataUI(QWidget):
     def _ask_export_password(self):
         return PasswordDialog(
             self.window(), "Export data",
-            "Enter a password to encrypt the backup. Leave it empty to export without encryption.",
-            confirm=True, allow_empty=True, min_length=self.MIN_PASSWORD).exec()
+            "Enter a password to encrypt the backup. Plaintext exports are disabled to protect your identity key and chats.",
+            confirm=True, allow_empty=False, min_length=self.MIN_PASSWORD).exec()
 
     def _export_clicked(self):
         password = self._ask_export_password()
-        if password is None:
+        if not password:
             return
-        encrypted = bool(password)
-        ext = data_transfer.EXT_ENCRYPTED if encrypted else data_transfer.EXT_PLAIN
+        ext = data_transfer.EXT_ENCRYPTED
         suggested = os.path.join(self._start_dir(), f"GinkgoApp-backup-{time.strftime('%Y%m%d-%H%M')}{ext}")
         dest, _ = QFileDialog.getSaveFileName(
             self, "Export data", suggested,
-            "Encrypted backup (*.ginkgobak)" if encrypted else "Zip archive (*.zip)")
+            "Encrypted backup (*.ginkgobak)")
         if not dest:
             return
         if not dest.lower().endswith(ext):

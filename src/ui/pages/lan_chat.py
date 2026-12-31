@@ -123,6 +123,7 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
         self._init_resize_timer()
         self._init_checking_timer()
         self._init_cleanup()
+        self.apply_strict_ram_mode(configreader.get_strict_ram_usage(), quiet=True)
         self.setAcceptDrops(True)
 
         if not defer_network:
@@ -151,8 +152,67 @@ class LanChatUI(BuildUIMixin, SidebarMixin, NetEventsMixin, ReplyMixin, FileTran
                 wiped = int(history.wipe_ram_cache(include_active=True))
             except Exception as exc:
                 _log_warning("wipe_sensitive_ram | Failed to wipe chat RAM cache", exc)
+        try:
+            from core import vault_media as vault_media
+            vault_media.wipe_ram_caches()
+        except Exception as exc:
+            _log_warning("wipe_sensitive_ram | Failed to wipe vault media caches", exc)
+        try:
+            from ui.chat import thumbnails as thumbnails
+            thumbnails.clear_ram_cache()
+        except Exception as exc:
+            _log_warning("wipe_sensitive_ram | Failed to clear thumbnail RAM cache", exc)
+        profile = getattr(self, "profile", None)
+        if profile is not None and hasattr(profile, "clear_cache"):
+            try:
+                profile.clear_cache()
+            except Exception as exc:
+                _log_warning("wipe_sensitive_ram | Failed to clear profile pixmap cache", exc)
+        try:
+            from core import security_events
+            security_events.emit("RAM", "wipe_sensitive_ram", f"Wiped {wiped} peer history cache(s) + RAM media caches")
+        except Exception:
+            pass
         gc.collect()
         return wiped
+
+    def apply_strict_ram_mode(self, enabled: bool, *, quiet: bool = False) -> None:
+        strict = bool(enabled)
+        try:
+            from ui.chat import thumbnails as thumbnails
+            thumbnails.set_memory_limit(24 if strict else 300)
+        except Exception as exc:
+            _log_warning("apply_strict_ram_mode | Thumbnail limit update failed", exc)
+        profile = getattr(self, "profile", None)
+        if profile is not None:
+            profile.MAX_CACHE_ITEMS = 32 if strict else 256
+            cache = getattr(profile, "_cache", None)
+            if cache is not None:
+                while len(cache) > profile.MAX_CACHE_ITEMS:
+                    cache.popitem(last=False)
+        history = getattr(self, "history", None)
+        if history is not None:
+            store = getattr(history, "_store", None)
+            if store is not None:
+                store._max_ram_bytes = (8 * 1024 * 1024) if strict else (32 * 1024 * 1024)
+                store._ttl_seconds = 60 if strict else 300
+            if strict and hasattr(history, "evict_idle"):
+                try:
+                    history.evict_idle(ttl_seconds=0, max_ram_bytes=8 * 1024 * 1024)
+                except Exception:
+                    pass
+        if not quiet:
+            from core import security_events
+            security_events.emit("RAM", "strict_ram_mode", "Enabled (24 thumbs / 8 MiB history)" if strict else "Disabled (default cache)")
+        gc.collect()
+
+    def rebind_network_adapter(self) -> None:
+        net = getattr(self, "net", None)
+        if net is not None and hasattr(net, "rebind_adapter"):
+            try:
+                net.rebind_adapter()
+            except Exception as exc:
+                _log_warning("rebind_network_adapter | Adapter rebind failed", exc)
 
     def restore_after_ram_wipe(self) -> None:
         if not getattr(self, "_ram_wiped_while_hidden", False):

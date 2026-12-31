@@ -6,6 +6,7 @@ import shutil
 import threading
 import time
 
+from core import vault as vault
 from data import userdata as userdata
 
 RESUME_TTL = 24 * 3600.0
@@ -89,19 +90,21 @@ class ResumeStore:
         if not os.path.isfile(self._path):
             return
         try:
-            with open(self._path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            payload, legacy = vault.read_file(self._path, allow_plaintext=True, domain="state")
+            raw = json.loads(payload.decode("utf-8-sig"))
             if isinstance(raw, dict):
                 self._entries = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
-        except (OSError, ValueError) as exc:
+                if legacy and self._entries:
+                    self._save_locked()
+        except (OSError, ValueError, vault.VaultError) as exc:
             userdata.log_ignored("ResumeStore._load", exc)
             self._entries = {}
 
     def _save_locked(self):
         try:
             os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
-            userdata.atomic_write_text(self._path, json.dumps(self._entries, ensure_ascii=False))
-        except OSError as exc:
+            vault.write_file(self._path, json.dumps(self._entries, ensure_ascii=False).encode("utf-8"), domain="state")
+        except (OSError, vault.VaultError) as exc:
             userdata.log_ignored("ResumeStore._save_locked", exc)
 
     def _prune_locked(self, now: float, cleanup_files: bool = True) -> bool:

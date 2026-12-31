@@ -117,7 +117,6 @@ def _compute_download_dir() -> str:
 CONFIG_FILE = os.path.join(ROAMING_DIR, "config.conf")
 THEME_FILE = os.path.join(ROAMING_DIR, "theme.json")
 THEMES_DIR = os.path.join(ROAMING_DIR, "themes")
-SECRETS_FILE = os.path.join(DATA_DIR, "secrets.conf")
 PEERS_FILE = os.path.join(DATA_DIR, "peers.json")
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 MY_PROFILE_DIR = os.path.join(DATA_DIR, "profile")
@@ -131,7 +130,6 @@ CALL_RINGTONE_DIR = os.path.join(DATA_DIR, "call_ringtone")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "ginkgo.log")
 TRANSFERS_DIR = os.path.join(DATA_DIR, "transfers")
-MIGRATION_MARKER = os.path.join(DATA_DIR, ".legacy_migrated")
 FIXED_GROUPS_FILE = os.path.join(DATA_DIR, "fixed_groups.json")
 
 _ALL_DIRS = (DATA_DIR, THEMES_DIR, HISTORY_DIR, MY_PROFILE_DIR, PEER_PHOTO_DIR, DEFAULT_AVATAR_DIR,
@@ -248,6 +246,35 @@ _last_line = None
 _last_time = 0.0
 _repeat_count = 0
 _TAG_RE = re.compile(r"^\[([A-Z]+)\]\s*")
+_IPV4_RE = re.compile(r"(?<![.\d])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![.\d])")
+_UUID_HEX_RE = re.compile(
+    r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\b"
+)
+_GROUP_ID_RE = re.compile(r"\bGROUP-[0-9A-Za-z]{4,32}\b")
+
+
+def _short_tag(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:6]
+
+
+def redact_log_text(text: str) -> str:
+    if not text:
+        return text
+    home = os.path.expanduser("~")
+    if home and len(home) > 3 and home != "~":
+        for variant in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            text = re.sub(re.escape(variant), "<USER_HOME>", text, flags=re.IGNORECASE)
+
+    def _mask_ip(match: re.Match) -> str:
+        parts = [int(match.group(i)) for i in range(1, 5)]
+        if any(p > 255 for p in parts):
+            return match.group(0)
+        return f"<IP:{_short_tag(match.group(0))}>"
+
+    text = _IPV4_RE.sub(_mask_ip, text)
+    text = _GROUP_ID_RE.sub(lambda m: f"<GROUP:{_short_tag(m.group(0))}>", text)
+    text = _UUID_HEX_RE.sub(lambda m: f"<ID:{_short_tag(m.group(0).lower())}>", text)
+    return text
 
 
 def _rotate_locked():
@@ -269,7 +296,8 @@ def _rotate_locked():
 def _write_locked(level: str, message: str, when: float):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)) + f".{int(when * 1000) % 1000:03d}"
     thread = threading.current_thread().name
-    body = message.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
+    safe_msg = redact_log_text(message)
+    body = safe_msg.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
     line = f"{stamp} [{level}] ({thread}) {body}\n"
     os.makedirs(LOG_DIR, exist_ok=True)
     _rotate_locked()
@@ -472,67 +500,6 @@ def file_stem_for_id(identifier) -> str:
         return safe
     digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:10]
     return f"{(safe or 'id').lower()[:40]}-{digest}"
-
-
-def _unique_dirs(dirs) -> list:
-    seen, out = set(), []
-    for d in dirs:
-        if not d:
-            continue
-        key = os.path.normcase(os.path.abspath(d))
-        if key not in seen and os.path.isdir(d):
-            seen.add(key)
-            out.append(d)
-    return out
-
-
-def _copy_if_absent(src: str, dst: str) -> bool:
-    if os.path.exists(dst) or not os.path.isfile(src):
-        return False
-    try:
-        atomic_copy(src, dst)
-        return True
-    except OSError as e:
-        log(f"[WARN] Migration of {src!r} failed: {type(e).__name__}: {e}")
-        return False
-
-
-def migrate_legacy(resource_base: str, legacy_secrets_dirs=()):
-    if os.path.exists(MIGRATION_MARKER):
-        return
-    exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else None
-    bases = _unique_dirs([exe_dir, resource_base])
-    moved = []
-
-    for folder in _unique_dirs(legacy_secrets_dirs):
-        if _copy_if_absent(os.path.join(folder, "secrets.conf"), SECRETS_FILE):
-            moved.append("secrets.conf")
-            break
-
-    for base in bases:
-        for rel in (os.path.join("data", "peers.json"), os.path.join("downloads", "peers.json")):
-            if _copy_if_absent(os.path.join(base, rel), PEERS_FILE):
-                moved.append("peers.json")
-        for sub, target in ((os.path.join("downloads", "history"), HISTORY_DIR),
-                            (os.path.join("downloads", "profiles"), PEER_PHOTO_DIR)):
-            src_dir = os.path.join(base, sub)
-            try:
-                names = os.listdir(src_dir)
-            except FileNotFoundError:
-                continue
-            except OSError as _exc:
-                log_ignored("migrate_legacy", _exc)
-                continue
-            count = sum(1 for n in names if _copy_if_absent(os.path.join(src_dir, n), os.path.join(target, n)))
-            if count:
-                moved.append(f"{count} file(s) from {sub}")
-
-    try:
-        atomic_write_text(MIGRATION_MARKER, time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-    except OSError as _exc:
-        log_ignored("migrate_legacy", _exc)
-    if moved:
-        log("[INFO] Migrated from the old location: " + ", ".join(moved))
 
 
 def _initialize_profile():

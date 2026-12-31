@@ -11,6 +11,7 @@ from data.handled_log import log_handled as _log_handled
 
 from data import userdata as userdata
 from core import vault as vault
+from core import vault_media as vault_media
 from networking.sanitize import clean_image_preview
 
 THUMB_MAX = 200
@@ -78,7 +79,8 @@ def _disk_read(key: str):
     try:
         with open(p, "rb") as f:
             raw = f.read()
-        img = QImage.fromData(vault.decrypt(raw), "PNG")
+        plain, _legacy = vault.decode_stored(raw, allow_plaintext=True, domain="media")
+        img = QImage.fromData(plain, "PNG")
         if not img.isNull():
             return img
     except FileNotFoundError:
@@ -104,7 +106,8 @@ def _disk_write(key: str, img: QImage):
         finally:
             buf.close()
         os.makedirs(THUMB_DIR, exist_ok=True)
-        userdata.atomic_write_bytes(_disk_path(key), vault.encrypt(raw))
+        payload = raw if vault_media._media_encryption_disabled() else vault.encrypt(raw, domain="media")
+        userdata.atomic_write_bytes(_disk_path(key), payload)
         with _mem_lock:
             _writes += 1
             should_prune = (_writes % _PRUNE_EVERY == 0)
@@ -154,11 +157,32 @@ def disk_cache_stats() -> tuple:
     return files, size
 
 
-def clear_cache() -> tuple:
+def set_memory_limit(max_items: int) -> None:
+    global MEM_CACHE_ITEMS
+    MEM_CACHE_ITEMS = max(8, int(max_items))
     with _mem_lock:
+        while len(_mem) > MEM_CACHE_ITEMS:
+            _mem.popitem(last=False)
+        while len(_mem_fast) > MEM_CACHE_ITEMS:
+            _mem_fast.popitem(last=False)
+
+
+def ram_cache_stats() -> tuple[int, int]:
+    with _mem_lock:
+        return len(_mem), len(_mem_fast)
+
+
+def clear_ram_cache() -> int:
+    with _mem_lock:
+        n = len(_mem)
         _mem.clear()
         _mem_fast.clear()
         _video_thumb_failed.clear()
+    return n
+
+
+def clear_cache() -> tuple:
+    clear_ram_cache()
     removed = freed = 0
     try:
         entries = list(os.scandir(THUMB_DIR))
@@ -185,38 +209,36 @@ def load_thumbnail(path: str, dpr: float = 1.0):
         if fast_hit is not None:
             return fast_hit
 
-        reader = QImageReader(abs_path)
-        reader.setAutoTransform(True)
-        src = reader.size()
-        if not src.isValid():
-            return None, None
-        trans = reader.transformation()
-        swapped = bool(trans & QImageIOHandler.Transformation.TransformationRotate90)
-        if swapped:
-            src = src.transposed()
-        shown = _display_size(src.width(), src.height())
-        phys = QSize(max(1, round(shown.width() * dpr)), max(1, round(shown.height() * dpr)))
-
-        key = hashlib.sha1(
-            f"{abs_path}|{st.st_mtime_ns}|{st.st_size}|{max(phys.width(), phys.height())}".encode("utf-8")
-        ).hexdigest()
-        hit = _mem_get(key)
-        if hit is not None:
-            _mem_put(key, hit[0], hit[1], fast_key=fast_key)
-            return hit
-
-        img = _disk_read(key)
-        if img is None:
-            rd = QImageReader(abs_path)
-            rd.setAutoTransform(True)
-            rd.setScaledSize(phys.transposed() if swapped else phys)
-            img = rd.read()
-            if img.isNull():
+        with vault_media.qimage_reader(abs_path) as reader:
+            reader.setAutoTransform(True)
+            src = reader.size()
+            if not src.isValid():
                 return None, None
-            if img.size() != phys:
-                img = img.scaled(phys, Qt.AspectRatioMode.KeepAspectRatio,
-                                 Qt.TransformationMode.SmoothTransformation)
-            _disk_write(key, img)
+            trans = reader.transformation()
+            swapped = bool(trans & QImageIOHandler.Transformation.TransformationRotate90)
+            if swapped:
+                src = src.transposed()
+            shown = _display_size(src.width(), src.height())
+            phys = QSize(max(1, round(shown.width() * dpr)), max(1, round(shown.height() * dpr)))
+
+            key = hashlib.sha1(
+                f"{abs_path}|{st.st_mtime_ns}|{st.st_size}|{max(phys.width(), phys.height())}".encode("utf-8")
+            ).hexdigest()
+            hit = _mem_get(key)
+            if hit is not None:
+                _mem_put(key, hit[0], hit[1], fast_key=fast_key)
+                return hit
+
+            img = _disk_read(key)
+            if img is None:
+                reader.setScaledSize(phys.transposed() if swapped else phys)
+                img = reader.read()
+                if img.isNull():
+                    return None, None
+                if img.size() != phys:
+                    img = img.scaled(phys, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+                _disk_write(key, img)
         pm = QPixmap.fromImage(img)
         pm.setDevicePixelRatio(dpr)
         actual_shown = QSize(max(1, round(img.width() / dpr)), max(1, round(img.height() / dpr)))
@@ -281,33 +303,31 @@ def load_thumbnail_image(path: str, dpr: float = 1.0):
     try:
         abs_path = os.path.abspath(path)
         st = os.stat(abs_path)
-        reader = QImageReader(abs_path)
-        reader.setAutoTransform(True)
-        src = reader.size()
-        if not src.isValid():
-            return None, None
-        trans = reader.transformation()
-        swapped = bool(trans & QImageIOHandler.Transformation.TransformationRotate90)
-        if swapped:
-            src = src.transposed()
-        shown = _display_size(src.width(), src.height())
-        phys = QSize(max(1, round(shown.width() * dpr)), max(1, round(shown.height() * dpr)))
-
-        key = hashlib.sha1(
-            f"{abs_path}|{st.st_mtime_ns}|{st.st_size}|{max(phys.width(), phys.height())}".encode("utf-8")
-        ).hexdigest()
-        img = _disk_read(key)
-        if img is None:
-            rd = QImageReader(abs_path)
-            rd.setAutoTransform(True)
-            rd.setScaledSize(phys.transposed() if swapped else phys)
-            img = rd.read()
-            if img.isNull():
+        with vault_media.qimage_reader(abs_path) as reader:
+            reader.setAutoTransform(True)
+            src = reader.size()
+            if not src.isValid():
                 return None, None
-            if img.size() != phys:
-                img = img.scaled(phys, Qt.AspectRatioMode.KeepAspectRatio,
-                                 Qt.TransformationMode.SmoothTransformation)
-            _disk_write(key, img)
+            trans = reader.transformation()
+            swapped = bool(trans & QImageIOHandler.Transformation.TransformationRotate90)
+            if swapped:
+                src = src.transposed()
+            shown = _display_size(src.width(), src.height())
+            phys = QSize(max(1, round(shown.width() * dpr)), max(1, round(shown.height() * dpr)))
+
+            key = hashlib.sha1(
+                f"{abs_path}|{st.st_mtime_ns}|{st.st_size}|{max(phys.width(), phys.height())}".encode("utf-8")
+            ).hexdigest()
+            img = _disk_read(key)
+            if img is None:
+                reader.setScaledSize(phys.transposed() if swapped else phys)
+                img = reader.read()
+                if img.isNull():
+                    return None, None
+                if img.size() != phys:
+                    img = img.scaled(phys, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+                _disk_write(key, img)
         actual_shown = QSize(max(1, round(img.width() / dpr)), max(1, round(img.height() / dpr)))
         return img, actual_shown
     except FileNotFoundError:

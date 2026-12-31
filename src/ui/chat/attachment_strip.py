@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollA
 
 from appearance import qfont, theme
 from config import reader as configreader
+from core import vault_media as vault_media
 from utils import icons
 
 from .helpers import format_size, is_image_file
@@ -13,12 +14,12 @@ from .helpers import format_size, is_image_file
 
 def make_thumb(path: str, size: int, dpr: float = 1.0) -> QPixmap:
     px = max(1, round(size * dpr))
-    reader = QImageReader(path)
-    reader.setAutoTransform(True)
-    src = reader.size()
-    if src.isValid() and src.width() > 0 and src.height() > 0:
-        reader.setScaledSize(src.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
-    image = reader.read()
+    with vault_media.qimage_reader(path) as reader:
+        reader.setAutoTransform(True)
+        src = reader.size()
+        if src.isValid() and src.width() > 0 and src.height() > 0:
+            reader.setScaledSize(src.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
+        image = reader.read()
 
     out = QPixmap(px, px)
     out.fill(Qt.GlobalColor.transparent)
@@ -74,7 +75,7 @@ def _file_subtitle(path: str) -> str:
         except OSError:
             return "Folder"
     try:
-        return format_size(os.path.getsize(path))
+        return format_size(vault_media.logical_size(path))
     except OSError:
         return "File"
 

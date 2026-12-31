@@ -34,10 +34,24 @@ class ComposerMixin:
             self._slow_mode_last[target_id] = now
         return True
 
+    def _handle_secret_command(self, text: str) -> bool:
+        cmd = (text or "").strip().lower()
+        if cmd not in ("start:advancedsettings", "start:securitymonitoring"):
+            return False
+        self.text_input.clear()
+        win = self.window()
+        if cmd == "start:advancedsettings" and hasattr(win, "open_advanced_settings"):
+            win.open_advanced_settings()
+        elif cmd == "start:securitymonitoring" and hasattr(win, "open_security_monitoring"):
+            win.open_security_monitoring()
+        return True
+
     def _send_current_message(self, urgent: bool = False):
+        text = self.text_input.toPlainText().strip()
+        if self._handle_secret_command(text):
+            return
         if not self.active_peer_id:
             return
-        text = self.text_input.toPlainText().strip()
         staged = self._staged_images.get(self.active_peer_id)
         if not text and not staged:
             return

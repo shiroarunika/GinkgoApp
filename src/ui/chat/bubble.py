@@ -1527,7 +1527,8 @@ class ChatBubble(QWidget):
             path = (m.get("content") or "") if (m.get("is_me") or m.get("file_state", "done") == "done") else ""
             if not path:
                 return
-            pixmap = QPixmap(path)
+            from core import vault_media as vault_media
+            pixmap = vault_media.load_qpixmap(path)
             if not pixmap.isNull():
                 QApplication.clipboard().setPixmap(pixmap)
         else:

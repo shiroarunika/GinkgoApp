@@ -51,8 +51,20 @@ try:
         _app = QApplication.instance() or QApplication(sys.argv)
         QMessageBox.information(None, "Ginkgo App", "Ginkgo App is already running. Check the system tray.")
         sys.exit(0)
-    if _profile.BOUND_BUILD:
-        from core import vault as _vault
+    from core import vault as _vault
+    from core import vault_lock as _vault_lock
+    if _vault_lock.is_vault_locked(_vault.VAULT_FILE):
+        from PySide6.QtWidgets import QApplication
+        from ui.components.lock_dialog import AppLockDialog
+        _unlock_app = QApplication.instance() or QApplication(sys.argv)
+        _dlg = AppLockDialog(reason="Unlock Ginkgo App", allow_cancel=True)
+        if _dlg.exec() != _dlg.DialogCode.Accepted or _dlg.unlocked_blob is None:
+            sys.exit(0)
+        _vault.provide_unlocked_vault(_dlg.unlocked_blob, rewrap_passphrase=_dlg.passphrase)
+        _dlg.passphrase = ""
+        _dlg.unlocked_blob = None
+        _vault.ensure_available()
+    elif _profile.BOUND_BUILD or _vault._read_device_flag("advanced", "force_tpm", False):
         _vault.ensure_available()
 except Exception as exc:
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -88,10 +100,7 @@ except Exception as _exc:
 try:
     from data import userdata as _ud_setup_check
     _secrets_dat = os.path.join(_ud_setup_check.DATA_DIR, "secrets.dat")
-    _legacy_sec = _ud_setup_check.SECRETS_FILE
-    if (not os.path.exists(_secrets_dat)
-            and not os.path.exists(_legacy_sec)
-            and not os.path.exists(_legacy_sec + ".bak")):
+    if not os.path.exists(_secrets_dat):
         os.environ["GINKGO_SETUP_MODE"] = "1"
     else:
         os.environ.pop("GINKGO_SETUP_MODE", None)
@@ -265,13 +274,14 @@ def main() -> int:
     configreader.applied_zoom_level = zoom
     if zoom != 100:
         os.environ["QT_SCALE_FACTOR"] = f"{zoom / 100.0:g}"
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
+        if QApplication.instance() is None:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
     else:
         os.environ.pop("QT_SCALE_FACTOR", None)
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
 
     if crashlog is not None:
         crashlog.mark_session_start()

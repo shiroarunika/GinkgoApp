@@ -68,13 +68,24 @@ class MessageTransport:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             prepare_listen_socket(sock)
-            sock.bind(("", MESSAGE_PORT))
+            from .shared import get_bound_bind_ip
+            bind_ip = get_bound_bind_ip() or ""
+            sock.bind((bind_ip, MESSAGE_PORT))
             sock.listen(LISTEN_BACKLOG)
         except OSError as e:
             sock.close()
             self._listen_error = e
             return None
+        self._active_sock = sock
         return sock
+
+    def rebind(self):
+        sock = getattr(self, "_active_sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def listen(self):
         delay = LISTEN_RETRY_MIN

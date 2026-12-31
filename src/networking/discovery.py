@@ -73,6 +73,13 @@ class DiscoveryService:
             self._close_socket(self._tx)
             tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            from .shared import get_bound_bind_ip
+            bind_ip = get_bound_bind_ip()
+            if bind_ip:
+                try:
+                    tx.bind((bind_ip, 0))
+                except OSError:
+                    pass
             self._tx = tx
             self._tx_errors = 0
             self.ctx.register_socket(tx)
@@ -84,6 +91,13 @@ class DiscoveryService:
             self._close_socket(self._tx)
             tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            from .shared import get_bound_bind_ip
+            bind_ip = get_bound_bind_ip()
+            if bind_ip:
+                try:
+                    tx.bind((bind_ip, 0))
+                except OSError:
+                    pass
             self._tx = tx
             self._tx_errors = 0
             self.ctx.register_socket(tx)
@@ -143,6 +157,10 @@ class DiscoveryService:
                 self._tx_errors += 1
 
     def _source_ip_for(self, target_ip: str) -> str:
+        from .shared import get_bound_bind_ip
+        bound_ip = get_bound_bind_ip()
+        if bound_ip:
+            return bound_ip
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect((target_ip, DISCOVERY_PORT))
@@ -359,6 +377,9 @@ class DiscoveryService:
                 sock = None
                 if self.ctx.wait(1.0):
                     return
+                continue
+            from .shared import ip_in_bound_subnet
+            if not ip_in_bound_subnet(addr[0]):
                 continue
             try:
                 self._handle_packet(data, addr)

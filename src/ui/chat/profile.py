@@ -1,13 +1,14 @@
 import os
 from collections import OrderedDict
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from data.handled_log import log_handled as _log_handled
 
 from config import reader as configreader
+from core import vault_media as vault_media
 from data import userdata as userdata
 from utils import icons as icons
 from utils.icons import icon_path
@@ -81,6 +82,9 @@ class ProfileManager:
     def _invalidate_cache(self, filepath: str):
         for key in [k for k in self._cache if k[0] == filepath]:
             del self._cache[key]
+
+    def clear_cache(self):
+        self._cache.clear()
 
     def set_peer_photo(self, peer_id: str, filepath: str):
         old = self._peer_path.get(peer_id)
@@ -175,7 +179,7 @@ class ProfileManager:
             self._cache.move_to_end(key)
             return cached
 
-        pixmap = QPixmap(filepath)
+        pixmap = vault_media.load_qpixmap(filepath)
         if pixmap.isNull():
             fallback = QPixmap(size, size)
             fallback.fill(Qt.GlobalColor.gray)
@@ -222,15 +226,16 @@ class ProfileManager:
             ext, fmt = (".png", "PNG") if cropped.hasAlphaChannel() else (".jpg", "JPG")
             new_path = os.path.join(userdata.MY_PROFILE_DIR, "my_profile" + ext)
             os.makedirs(userdata.MY_PROFILE_DIR, exist_ok=True)
-            tmp_path = new_path + ".tmp" + ext
-            saved = cropped.save(tmp_path, fmt) if fmt == "PNG" else cropped.save(tmp_path, fmt, 90)
-            if not saved:
-                try:
-                    os.remove(tmp_path)
-                except OSError as _exc:
-                    userdata.log_ignored("change_picture", _exc)
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            try:
+                saved = cropped.save(buf, fmt) if fmt == "PNG" else cropped.save(buf, fmt, 90)
+                raw_bytes = bytes(buf.data()) if saved else b""
+            finally:
+                buf.close()
+            if not saved or not raw_bytes:
                 raise OSError(f"Could not save the image to {new_path}")
-            userdata.replace_file(tmp_path, new_path)
+            vault_media.write_encrypted(new_path, raw_bytes)
 
             cfg = configreader.config
             with configreader._config_lock:

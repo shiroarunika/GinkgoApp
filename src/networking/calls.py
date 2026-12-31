@@ -155,7 +155,9 @@ class CallService:
     def _open_socket() -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
-        sock.bind(("", 0))
+        from .shared import get_bound_bind_ip
+        bind_ip = get_bound_bind_ip() or ""
+        sock.bind((bind_ip, 0))
         sock.settimeout(0.2)
         ioctl = getattr(sock, "ioctl", None)
         if ioctl is not None and hasattr(socket, "SIO_UDP_CONNRESET"):

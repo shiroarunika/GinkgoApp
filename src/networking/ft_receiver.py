@@ -17,11 +17,32 @@ from .ft_helpers import (BRIEF_RECEIVER_GRACE, LISTEN_MAX_ACCEPT_ERRORS, LISTEN_
                          MAX_HEADER_FRAME, PROGRESS_INTERVAL, auto_resume_brief_enabled,
                          claim_unique_path, recv_frame, remove_stale_profile_files)
 from .ft_resume import part_path_for
-from .sanitize import MAX_ID_LEN, clean_str, looks_like_image, looks_like_voicenote, safe_filename
+from core import vault_media as vault_media
+from .sanitize import (MAX_ID_LEN, clean_str, looks_like_image, looks_like_image_bytes,
+                       looks_like_voicenote, parse_voicenote_bytes, safe_filename)
 from .shared import (EPK_RESP_MAGIC, FILE_PORT, _recv_exact, exchange_epk_tcp, get_channel,
                      make_epk_bundle, prepare_listen_socket, run_async)
 
 from . import _net_native
+
+
+def _stream_recv_bytes(conn: socket.socket, opener, expected_size: int,
+                       progress_cb=None, size_err_msg: str = "data exceeds the size promised in the header") -> bytes:
+    buf = bytearray()
+    received = 0
+    last_cb = 0.0
+    while received < expected_size:
+        chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))
+        if received + len(chunk) > expected_size:
+            raise ValueError(size_err_msg)
+        buf.extend(chunk)
+        received += len(chunk)
+        if progress_cb:
+            now = time.monotonic()
+            if received >= expected_size or (now - last_cb) >= PROGRESS_INTERVAL:
+                last_cb = now
+                progress_cb(received)
+    return bytes(buf)
 
 
 def _stream_recv_native(conn: socket.socket, tmp_path: str, opener, expected_size: int,
@@ -108,13 +129,24 @@ class FileReceiver:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             prepare_listen_socket(sock)
-            sock.bind(("", FILE_PORT))
+            from .shared import get_bound_bind_ip
+            bind_ip = get_bound_bind_ip() or ""
+            sock.bind((bind_ip, FILE_PORT))
             sock.listen(100)
         except OSError as e:
             sock.close()
             self._listen_error = e
             return None
+        self._active_sock = sock
         return sock
+
+    def rebind(self):
+        sock = getattr(self, "_active_sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def listen(self):
         delay, failures = LISTEN_RETRY_MIN, 0
@@ -326,6 +358,7 @@ class FileReceiver:
             if req_offset < 0 or req_offset > filesize:
                 raise ValueError("invalid resume offset in file header")
 
+            in_memory_media = bool((is_pp or entry.get("is_voicenote")) and req_offset == 0)
             tmp_path = (f"{save_path}.{uuid.uuid4().hex[:8]}.part"
                         if is_pp else part_path_for(save_path, transfer_id))
             os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
@@ -342,7 +375,7 @@ class FileReceiver:
                     path=save_path, total=filesize,
                     is_voicenote=bool(entry.get("is_voicenote")),
                 )
-                if self._resume_store is not None:
+                if self._resume_store is not None and not in_memory_media:
                     self._resume_store.save_receive(
                         transfer_id, sender_id,
                         ip=addr[0], save_path=save_path, tmp_path=tmp_path,
@@ -362,12 +395,17 @@ class FileReceiver:
             conn.settimeout(60.0)
             received = req_offset
             keep_partial = False
+            mem_bytes = None
             try:
                 cb = (
                     (lambda done: self._emit_progress(state="transferring", done=done, **base_event))
                     if base_event else None
                 )
-                received = _stream_recv_native(conn, tmp_path, opener, filesize, cb, offset=req_offset)
+                if in_memory_media:
+                    mem_bytes = _stream_recv_bytes(conn, opener, filesize, cb)
+                    received = len(mem_bytes)
+                else:
+                    received = _stream_recv_native(conn, tmp_path, opener, filesize, cb, offset=req_offset)
                 complete = received >= filesize
             except (OSError, EOFError) as io_exc:
                 ctrl = (self._offers.get_control_action(transfer_id, sender_id)
@@ -379,7 +417,7 @@ class FileReceiver:
                     ctrl_stop = ("cancel", ctrl.get("by", "me"), 0)
                     reason = "cancelled"
                     return
-                if not is_pp and self._resume_store is not None:
+                if not is_pp and not in_memory_media and self._resume_store is not None:
                     keep_partial = True
                     actual_done = 0
                     if os.path.isfile(tmp_path):
@@ -409,7 +447,7 @@ class FileReceiver:
                     return
                 raise
             finally:
-                if not complete and not keep_partial:
+                if not complete and not keep_partial and not in_memory_media:
                     try:
                         os.remove(tmp_path)
                     except OSError as _exc:
@@ -420,26 +458,72 @@ class FileReceiver:
             if (entry["auto"] or entry.get("claim_unique")) and not is_pp:
                 final_path = claim_unique_path(save_path)
                 claimed = True
-            if entry.get("is_voicenote") and not looks_like_voicenote(tmp_path):
-                self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
-                if self._resume_store is not None:
-                    self._resume_store.remove("receive", transfer_id, sender_id)
-                userdata.log(f"[WARN] Voice message from {addr[0]} is not a valid 16 kHz mono WAV, discarded.")
-                reason = "invalid_voicenote"
-                if base_event:
-                    self._emit_progress(state="failed", done=received, **base_event)
-                    base_event = None
-                return
-            if is_pp and not looks_like_image(tmp_path):
-                self._cleanup_rejected_files(tmp_path, None)
-                userdata.log(f"[WARN] Profile photo from {addr[0]} is not a JPEG/PNG/WEBP image, discarded.")
-                reason = "invalid_image"
-                return
-            try:
-                userdata.replace_file(tmp_path, final_path)
-            except OSError:
-                self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
-                raise
+            if in_memory_media:
+                if entry.get("is_voicenote") and parse_voicenote_bytes(mem_bytes) is None:
+                    if claimed:
+                        self._cleanup_rejected_files(None, final_path)
+                    if self._resume_store is not None:
+                        self._resume_store.remove("receive", transfer_id, sender_id)
+                    userdata.log(f"[WARN] Voice message from {addr[0]} is not a valid 16 kHz mono WAV, discarded.")
+                    reason = "invalid_voicenote"
+                    if base_event:
+                        self._emit_progress(state="failed", done=received, **base_event)
+                        base_event = None
+                    return
+                if is_pp and not looks_like_image_bytes(mem_bytes):
+                    userdata.log(f"[WARN] Profile photo from {addr[0]} is not a JPEG/PNG/WEBP image, discarded.")
+                    reason = "invalid_image"
+                    return
+                try:
+                    vault_media.write_encrypted(final_path, mem_bytes)
+                except OSError:
+                    if claimed:
+                        self._cleanup_rejected_files(None, final_path)
+                    raise
+            else:
+                if entry.get("is_voicenote") and not looks_like_voicenote(tmp_path):
+                    self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
+                    if self._resume_store is not None:
+                        self._resume_store.remove("receive", transfer_id, sender_id)
+                    userdata.log(f"[WARN] Voice message from {addr[0]} is not a valid 16 kHz mono WAV, discarded.")
+                    reason = "invalid_voicenote"
+                    if base_event:
+                        self._emit_progress(state="failed", done=received, **base_event)
+                        base_event = None
+                    return
+                if is_pp and not looks_like_image(tmp_path):
+                    self._cleanup_rejected_files(tmp_path, None)
+                    userdata.log(f"[WARN] Profile photo from {addr[0]} is not a JPEG/PNG/WEBP image, discarded.")
+                    reason = "invalid_image"
+                    return
+                if not is_pp and not entry.get("is_voicenote") and configreader.get_block_executable_files():
+                    from .sanitize import is_executable_file
+                    if is_executable_file(tmp_path) or is_executable_file(final_path):
+                        from core import security_events
+                        self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
+                        if self._resume_store is not None:
+                            self._resume_store.remove("receive", transfer_id, sender_id)
+                        userdata.log(f"[SECURITY] Discarded received executable payload from {addr[0]}.")
+                        security_events.emit("TRANSFER", "blocked_executable_payload", f"Discarded executable payload from {addr[0]}", "ALERT")
+                        reason = "blocked_executable"
+                        if base_event:
+                            self._emit_progress(state="failed", done=received, **base_event)
+                            base_event = None
+                        return
+                try:
+                    if entry.get("is_voicenote") or is_pp:
+                        with open(tmp_path, "rb") as fh:
+                            raw_tmp = fh.read()
+                        vault_media.write_encrypted(final_path, raw_tmp)
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    else:
+                        userdata.replace_file(tmp_path, final_path)
+                except OSError:
+                    self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
+                    raise
             if self._resume_store is not None and not is_pp:
                 self._resume_store.remove("receive", transfer_id, sender_id)
             save_path = final_path

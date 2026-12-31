@@ -18,7 +18,7 @@ def write_serialized(filepath, payload) -> None:
         store, target_id = filepath
         store.apply_ops(target_id, payload)
         return
-    userdata.atomic_write_bytes(filepath, vault.encrypt(payload))
+    userdata.atomic_write_bytes(filepath, vault.encrypt(payload, domain="history"))
 
 
 def _valid_history(data) -> bool:
@@ -35,7 +35,7 @@ def load_history_decrypted(filepath: str) -> dict:
         return {"messages": []}
 
     try:
-        payload, _needs_reencrypt = vault.decode_stored(raw)
+        payload, _needs_reencrypt = vault.decode_stored(raw, domain="history")
         data = json.loads(payload.decode("utf-8-sig"))
         if _valid_history(data):
             data.setdefault("messages", [])

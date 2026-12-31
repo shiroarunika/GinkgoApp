@@ -217,9 +217,9 @@ from core import vault
 reader.config.set('rootacc','username','testuser')
 reader.save_config()
 assert 'testuser' not in Path(ud.CONFIG_FILE).read_text()
-backup = str(Path(ud.DATA_DIR, 'backup.zip'))
-tx.export_data(backup)
-with tx.Archive(backup) as archive:
+backup = str(Path(ud.DATA_DIR, 'backup.ginkgobak'))
+tx.export_data(backup, 'TestBackupPass123!')
+with tx.Archive(backup, 'TestBackupPass123!') as archive:
     archive.stage()
 reader.config.set('rootacc','username','other')
 reader.save_config()

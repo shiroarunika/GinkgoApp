@@ -9,7 +9,30 @@ namespace vaultipc {
 constexpr wchar_t pipeName[] = LR"(\\.\pipe\GinkgoApp.Vault.v1)";
 constexpr wchar_t serviceName[] = L"GinkgoVault";
 constexpr uint32_t maxSize = 64u << 20;
-enum Operation : uint32_t { Open = 1, Encrypt, Decrypt, Encrypted, Invalid, Batch };
+enum Operation : uint32_t {
+    Open = 1,
+    Encrypt = 2,
+    Decrypt = 3,
+    Encrypted = 4,
+    Invalid = 5,
+    Batch = 6,
+    Index = 7,
+    ProbeTpm = 8,
+    MigrateMode = 9,
+    EncryptDom = 10,
+    DecryptDom = 11,
+    BatchDom = 12,
+    IndexDom = 13,
+};
+enum VaultDomain : uint8_t {
+    DomainUnified = 0,
+    DomainIdentity = 1,
+    DomainHistory = 2,
+    DomainIndex = 3,
+    DomainMedia = 4,
+    DomainState = 5,
+    DomainCount = 6,
+};
 inline bool pop(std::string_view& frame, std::string_view& item) {
     if (frame.size() < sizeof(uint32_t)) return false;
     uint32_t size = 0;

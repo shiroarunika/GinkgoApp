@@ -325,7 +325,8 @@ class _LargeAlbumItem(QWidget):
     def _load_large(path: str, max_w: int, dpr: float) -> QPixmap | None:
         if not path or not os.path.isfile(path):
             return None
-        pm = QPixmap(path)
+        from core import vault_media as vault_media
+        pm = vault_media.load_qpixmap(path)
         if pm.isNull():
             return None
         phys_w = max(1, int(round(max_w * dpr)))
@@ -572,7 +573,8 @@ class AlbumGalleryDialog(_OverlayDialog):
         if chosen is None or not _qt_is_valid(self):
             return
         if chosen is act_copy:
-            pm = QPixmap(path)
+            from core import vault_media as vault_media
+            pm = vault_media.load_qpixmap(path)
             if not pm.isNull():
                 QApplication.clipboard().setPixmap(pm)
         elif chosen is act_reply:

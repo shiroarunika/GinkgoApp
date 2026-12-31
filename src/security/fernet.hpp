@@ -8,9 +8,10 @@ inline void secure_zero(void* ptr, size_t len) noexcept {
 
 struct Key32 {
     bool remote = false;
+    uint8_t domain = 0;
     std::array<uint8_t, 32> b{};
     Key32() = default;
-    explicit Key32(const uint8_t* src) { std::memcpy(b.data(), src, 32); }
+    explicit Key32(const uint8_t* src, uint8_t dom = 0) : domain(dom) { std::memcpy(b.data(), src, 32); }
     Key32(const Key32&) = delete;
     Key32& operator=(const Key32&) = delete;
     ~Key32() { secure_zero(b.data(), b.size()); }
@@ -205,9 +206,59 @@ static bool b64url_decode(const uint8_t* data, size_t len, std::vector<uint8_t>&
     return true;
 }
 
+static const char* domain_hkdf_info(uint8_t domain) noexcept {
+    switch (domain) {
+        case 1: return "GinkgoApp.subkey.identity.v1";
+        case 2: return "GinkgoApp.subkey.history.v1";
+        case 3: return "GinkgoApp.subkey.index.v1";
+        case 4: return "GinkgoApp.subkey.media.v1";
+        case 5: return "GinkgoApp.subkey.state.v1";
+        default: return nullptr;
+    }
+}
+
+static bool derive_domain_subkey(const Key32& master, uint8_t domain, Key32& out) {
+    out.remote = master.remote;
+    out.domain = domain;
+    if (master.remote) return true;
+    if (domain == 0) {
+        std::memcpy(out.b.data(), master.b.data(), 32);
+        return true;
+    }
+    const char* info = domain_hkdf_info(domain);
+    if (!info || !g_ssl.ensure_loaded()) return false;
+    static constexpr char kSalt[] = "GinkgoApp.subkeys.salt.v1";
+    uint8_t prk[32]{};
+    unsigned int prk_len = 0;
+    bool ok = g_ssl.HMAC(g_ssl.EVP_sha256(), kSalt, (int)(sizeof(kSalt) - 1),
+                         master.b.data(), 32, prk, &prk_len) && prk_len == 32;
+    if (!ok) {
+        secure_zero(prk, sizeof(prk));
+        return false;
+    }
+    std::string msg(info);
+    msg.push_back('\x01');
+    unsigned int okm_len = 0;
+    ok = g_ssl.HMAC(g_ssl.EVP_sha256(), prk, 32,
+                    reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+                    out.b.data(), &okm_len) && okm_len == 32;
+    secure_zero(prk, sizeof(prk));
+    secure_zero(msg.data(), msg.size());
+    return ok;
+}
+
 static bool fernet_encrypt_evp(const Key32& key, const uint8_t* pt, size_t pt_len, std::string& token_out) {
 #ifndef GINKGO_SERVICE
-    if (key.remote) return vaultipc::session.request(vaultipc::Encrypt, pt, pt_len, token_out);
+    if (key.remote) {
+        if (key.domain == 0) return vaultipc::session.request(vaultipc::Encrypt, pt, pt_len, token_out);
+        std::string req;
+        req.reserve(1 + pt_len);
+        req.push_back(static_cast<char>(key.domain));
+        req.append(reinterpret_cast<const char*>(pt), pt_len);
+        bool ok = vaultipc::session.request(vaultipc::EncryptDom, req.data(), req.size(), token_out);
+        secure_zero(req.data(), req.size());
+        return ok;
+    }
 #endif
     if (!g_ssl.ensure_loaded()) return false;
     uint8_t iv[16];
@@ -242,7 +293,14 @@ static bool fernet_encrypt_evp(const Key32& key, const uint8_t* pt, size_t pt_le
 
 static bool fernet_decrypt_evp(const Key32& key, const uint8_t* token, size_t token_len, std::string& pt_out) {
 #ifndef GINKGO_SERVICE
-    if (key.remote) return vaultipc::session.request(vaultipc::Decrypt, token, token_len, pt_out);
+    if (key.remote) {
+        if (key.domain == 0) return vaultipc::session.request(vaultipc::Decrypt, token, token_len, pt_out);
+        std::string req;
+        req.reserve(1 + token_len);
+        req.push_back(static_cast<char>(key.domain));
+        req.append(reinterpret_cast<const char*>(token), token_len);
+        return vaultipc::session.request(vaultipc::DecryptDom, req.data(), req.size(), pt_out);
+    }
 #endif
     if (!g_ssl.ensure_loaded()) return false;
     std::vector<uint8_t> raw;
@@ -278,6 +336,59 @@ static bool fernet_decrypt_evp(const Key32& key, const uint8_t* token, size_t to
         return false;
     }
     pt_out.resize((size_t)(len1 + len2));
+    return true;
+}
+
+static bool fernet_index_token(const Key32& key, std::string_view domain, std::string_view value,
+                               std::string& hex_out) {
+    if (domain.empty() || domain.size() > 32 || value.size() > 4000) return false;
+#ifndef GINKGO_SERVICE
+    if (key.remote) {
+        std::string req;
+        if (key.domain == 0) {
+            req.reserve(domain.size() + 1 + value.size());
+            req.append(domain);
+            req.push_back('\0');
+            req.append(value);
+            bool ok = vaultipc::session.request(vaultipc::Index, req.data(), req.size(), hex_out);
+            secure_zero(req.data(), req.size());
+            return ok && hex_out.size() == 32;
+        }
+        req.reserve(1 + domain.size() + 1 + value.size());
+        req.push_back(static_cast<char>(key.domain));
+        req.append(domain);
+        req.push_back('\0');
+        req.append(value);
+        bool ok = vaultipc::session.request(vaultipc::IndexDom, req.data(), req.size(), hex_out);
+        secure_zero(req.data(), req.size());
+        return ok && hex_out.size() == 32;
+    }
+#endif
+    if (!g_ssl.ensure_loaded()) return false;
+    static constexpr std::string_view kPrefix("GinkgoApp.idx.v1\0", 17);
+    std::string msg;
+    msg.reserve(kPrefix.size() + domain.size() + 1 + value.size());
+    msg.append(kPrefix);
+    msg.append(domain);
+    msg.push_back('\0');
+    msg.append(value);
+    uint8_t mac[32]{};
+    unsigned int mac_len = 0;
+    bool ok = g_ssl.HMAC(g_ssl.EVP_sha256(), key.sign_key(), 16,
+                         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+                         mac, &mac_len) && mac_len == 32;
+    secure_zero(msg.data(), msg.size());
+    if (!ok) {
+        secure_zero(mac, sizeof(mac));
+        return false;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    hex_out.resize(32);
+    for (int i = 0; i < 16; ++i) {
+        hex_out[i * 2]     = kHex[mac[i] >> 4];
+        hex_out[i * 2 + 1] = kHex[mac[i] & 0x0Fu];
+    }
+    secure_zero(mac, sizeof(mac));
     return true;
 }
 

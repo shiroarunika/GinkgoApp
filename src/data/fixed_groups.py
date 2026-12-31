@@ -67,7 +67,7 @@ def _clean_group_entry(entry: dict) -> dict | None:
 
 def load_fixed_groups() -> dict[str, dict]:
     try:
-        raw, _legacy = vault.read_file(userdata.FIXED_GROUPS_FILE, allow_plaintext=False)
+        raw, _legacy = vault.read_file(userdata.FIXED_GROUPS_FILE, allow_plaintext=False, domain="state")
     except FileNotFoundError:
         return {}
     except vault.VaultError as exc:
@@ -101,7 +101,7 @@ def save_fixed_groups(groups: dict[str, dict]) -> None:
         if cleaned:
             payload[gid] = cleaned
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    vault.write_file(userdata.FIXED_GROUPS_FILE, encoded)
+    vault.write_file(userdata.FIXED_GROUPS_FILE, encoded, domain="state")
 
 
 def expired_group_ids(groups: dict[str, dict], my_id: str, now: float | None = None) -> list[str]:

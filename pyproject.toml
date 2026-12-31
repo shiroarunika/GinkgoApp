@@ -1,6 +1,6 @@
 [project]
 name = "ginkgoapp"
-version = "1.01.3"
+version = "1.02.4"
 description = "LAN Chat & File Transfer Desktop Application (PySide6)"
 requires-python = ">=3.10"
 

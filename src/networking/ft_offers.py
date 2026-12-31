@@ -130,6 +130,15 @@ class OfferManager:
                          sender_id)
                 return
         ext = os.path.splitext(name)[1].lower()
+        if not is_pp and not is_voicenote and not is_folder and configreader.get_block_executable_files():
+            from .sanitize import is_executable_name
+            if is_executable_name(name):
+                from core import security_events
+                userdata.log(f"[SECURITY] Blocked executable file offer {name!r} from {addr[0]}.")
+                security_events.emit("TRANSFER", "blocked_executable_offer", f"Rejected {name} from {addr[0]}", "ALERT")
+                reply_ip(addr[0], {"type": "file_reject", "id": self._ctx.my_id, "transfer_id": transfer_id},
+                         sender_id)
+                return
         preview = ""
         if not is_folder and not is_pp and ext in IMAGE_EXTENSIONS:
             preview = clean_image_preview(packet.get("image_preview"))
