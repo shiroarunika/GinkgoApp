@@ -1020,15 +1020,20 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         ]
         for iface in raw_ifaces:
             ip = iface.get("ip") or ""
-            prefix = int(iface.get("prefix") or 24)
-            name = iface.get("name") or ip
+            mask = iface.get("mask") or "255.255.255.0"
+            name = iface.get("iface") or iface.get("name") or ip
             desc = iface.get("desc") or ""
             try:
-                net = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+                if iface.get("prefix") is not None:
+                    net = ipaddress.IPv4Network(f"{ip}/{int(iface['prefix'])}", strict=False)
+                else:
+                    net = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+                prefix = net.prefixlen
                 cidr = str(net)
                 bcast = str(net.broadcast_address)
             except ValueError:
-                cidr = f"{ip}/{prefix}"
+                prefix = 24
+                cidr = f"{ip}/24"
                 bcast = "255.255.255.255"
             is_vpn = _is_vpn_iface(name, desc, ip)
             kind = "VPN / Tunnel" if is_vpn else ("Primary LAN" if ip == primary_ip else "LAN Interface")
@@ -1037,6 +1042,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
                 "name": name,
                 "desc": desc or name,
                 "ip": ip,
+                "mask": mask,
                 "prefix": prefix,
                 "cidr": cidr,
                 "broadcast": bcast,
@@ -1128,8 +1134,9 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
             f"Call UDP Ephemeral"
         )
         if bound_name or bound_ip:
-            if live_bound is not None:
-                policy = f"Bound to {live_bound['name']} ({live_bound['ip']}) — online"
+            if live_bound is not None and live_bound.get("active", True):
+                live_name = live_bound.get("iface") or live_bound.get("name") or bound_name or live_bound.get("ip", "")
+                policy = f"Bound to {live_name} ({live_bound.get('ip', '')}) — online"
             else:
                 policy = f"Bound to {bound_name or bound_ip} — adapter currently offline/missing"
         else:
@@ -1149,20 +1156,26 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
             return
         name = info.get("name") or ""
         ip = info.get("ip") or ""
-        configreader.set_bound_adapter(name, ip)
-        if callable(self._on_adapter_bound):
-            self._on_adapter_bound()
-        security_events.emit("NET", "adapter_bound", f"Bound network sockets to {name} ({ip})")
-        self._refresh_adapters()
-        self._notify_security_changed()
+        try:
+            configreader.set_bound_adapter(name, ip)
+            if callable(self._on_adapter_bound):
+                self._on_adapter_bound()
+            security_events.emit("NET", "adapter_bound", f"Bound network sockets to {name} ({ip})")
+            self._refresh_adapters()
+            self._notify_security_changed()
+        except Exception as exc:
+            QMessageBox.warning(self, "Adapter Binding Failed", f"Could not bind to {name} ({ip}):\n\n{exc}")
 
     def _on_reset_adapter(self):
-        configreader.set_bound_adapter("", "")
-        if callable(self._on_adapter_bound):
-            self._on_adapter_bound()
-        security_events.emit("NET", "adapter_unbound", "Reset network adapter binding to Auto (all interfaces)")
-        self._refresh_adapters()
-        self._notify_security_changed()
+        try:
+            configreader.set_bound_adapter("", "")
+            if callable(self._on_adapter_bound):
+                self._on_adapter_bound()
+            security_events.emit("NET", "adapter_unbound", "Reset network adapter binding to Auto (all interfaces)")
+            self._refresh_adapters()
+            self._notify_security_changed()
+        except Exception as exc:
+            QMessageBox.warning(self, "Reset Adapter Failed", f"Could not reset adapter binding:\n\n{exc}")
 
     # ------------------------------------------------------------------
     # Tab 4: Chat Handling

@@ -141,6 +141,7 @@ class FileReceiver:
         return sock
 
     def rebind(self):
+        self._rebind_requested = True
         sock = getattr(self, "_active_sock", None)
         if sock is not None:
             try:
@@ -175,6 +176,9 @@ class FileReceiver:
                     _log_handled("[FT_RECEIVER] listen | Listener close failed")
             if not self._ctx.running:
                 return
+            if getattr(self, "_rebind_requested", False):
+                self._rebind_requested = False
+                continue
             userdata.log("[WARN] File listener stopped because accept() kept failing; the socket is being rebuilt.")
             if self._ctx.wait(LISTEN_RETRY_MIN):
                 return
@@ -185,7 +189,7 @@ class FileReceiver:
             try:
                 conn, addr = sock.accept()
             except OSError as e:
-                if not self._ctx.running:
+                if not self._ctx.running or getattr(self, "_rebind_requested", False):
                     return
                 errors += 1
                 if errors >= LISTEN_MAX_ACCEPT_ERRORS:

@@ -409,6 +409,61 @@ class TestSecretWindowsSmoke(unittest.TestCase):
                     sdlg.close()
         app.processEvents()
 
+    def test_adapter_bind_reset_ui_and_monitoring_real_schema(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.pages.advanced_settings import AdvancedSettingsWindow
+        from ui.pages.security_monitoring import STATUS_PASS, collect_security_snapshot
+
+        app = QApplication.instance() or QApplication([])
+        real_schema_ifaces = [
+            {
+                "ip": "192.168.100.25",
+                "mask": "255.255.255.0",
+                "iface": "Wi-Fi",
+                "desc": "Intel(R) Wi-Fi 6",
+                "is_lan": True,
+                "is_virtual": False,
+                "is_static": False,
+            },
+            {
+                "ip": "10.10.0.5",
+                "mask": "255.255.255.0",
+                "iface": "Ethernet",
+                "desc": "Realtek PCIe GbE",
+                "is_lan": True,
+                "is_virtual": False,
+                "is_static": True,
+            },
+        ]
+        rebound = []
+        with (
+            mock.patch("ui.pages.advanced_settings.list_local_ipv4_interfaces", return_value=real_schema_ifaces),
+            mock.patch.object(net_shared, "list_local_ipv4_interfaces", return_value=real_schema_ifaces),
+        ):
+            adv = AdvancedSettingsWindow(on_adapter_bound=lambda: rebound.append("rebind"))
+            # Pick Ethernet card (index 2 after Auto and Wi-Fi)
+            eth = [it for it in adv._adapters_list if it["name"] == "Ethernet"][0]
+            adv._on_pick_adapter(eth)
+            adv._on_bind_selected_adapter()
+            self.assertEqual(rebound, ["rebind"])
+            self.assertIn("Ethernet", adv._ad_detail_labels["active_bind"].text())
+            self.assertIn("online", adv._ad_detail_labels["active_bind"].text())
+
+            # Security monitoring must render PASS with no KeyError on real schema
+            sections = collect_security_snapshot(active_audit=False)
+            ad_item = [it for sec in sections for it in sec["items"] if it["id"] == "adapter_bind"][0]
+            self.assertEqual(ad_item["status"], STATUS_PASS)
+            self.assertIn("Ethernet", ad_item["detail"])
+            self.assertIn("10.10.0.5/24", ad_item["detail"])
+
+            # Reset back to Auto
+            adv._on_reset_adapter()
+            self.assertEqual(len(rebound), 2)
+            self.assertIn("Auto", adv._ad_detail_labels["active_bind"].text())
+            adv.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

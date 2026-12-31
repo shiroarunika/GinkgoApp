@@ -441,9 +441,18 @@ def collect_security_snapshot(*, active_audit: bool = False, net=None, history=N
     bound_name, bound_ip = configreader.get_bound_adapter()
     if bound_name or bound_ip:
         live = get_bound_adapter_info()
-        if live is not None:
+        if live is not None and live.get("active", True):
+            import ipaddress
             ad_status = STATUS_PASS
-            ad_detail = f"Bound to {live['name']} ({live['ip']}/{live['prefix']})"
+            iface_name = live.get("iface") or live.get("name") or bound_name or live.get("ip", "")
+            live_ip = live.get("ip") or bound_ip
+            prefix = live.get("prefix")
+            if prefix is None:
+                try:
+                    prefix = ipaddress.IPv4Network(f"{live_ip}/{live.get('mask') or '255.255.255.0'}", strict=False).prefixlen
+                except ValueError:
+                    prefix = 24
+            ad_detail = f"Bound to {iface_name} ({live_ip}/{prefix})"
         else:
             ad_status = STATUS_FAIL
             ad_detail = f"Bound adapter '{bound_name or bound_ip}' is currently offline/missing."
