@@ -1293,6 +1293,14 @@ def set_disable_vault_service(enabled: bool):
     _set_adv_val('disable_vault_service', 'true' if enabled else 'false')
 
 
+def get_force_disable_ephemeral_key() -> bool:
+    return _get_adv_bool('force_disable_ephemeral_key', False)
+
+
+def set_force_disable_ephemeral_key(enabled: bool):
+    _set_adv_val('force_disable_ephemeral_key', 'true' if enabled else 'false')
+
+
 def get_bound_adapter() -> tuple[str, str]:
     try:
         name = config.get('advanced', 'bound_adapter_name', fallback='').strip()
@@ -1344,5 +1352,23 @@ def get_block_executable_files() -> bool:
 
 def set_block_executable_files(enabled: bool):
     _set_adv_val('block_executable_files', 'true' if enabled else 'false')
+
+
+DELETED_MSG_RETENTION_DAYS = (0, 7, 14, 30)
+
+
+def get_deleted_msg_retention_days() -> int:
+    try:
+        val = int(config.get('advanced', 'deleted_msg_retention_days', fallback='0'))
+        return val if val in DELETED_MSG_RETENTION_DAYS else 0
+    except Exception:
+        return 0
+
+
+def set_deleted_msg_retention_days(days: int):
+    val = int(days)
+    if val not in DELETED_MSG_RETENTION_DAYS:
+        raise ValueError(f"Invalid deleted_msg_retention_days: {days!r}")
+    _set_adv_val('deleted_msg_retention_days', str(val))
 
 

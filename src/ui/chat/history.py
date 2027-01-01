@@ -411,12 +411,22 @@ class HistoryManager:
         if persist:
             self.save(target_id)
 
+    def _effective_deferred_delete_days(self) -> int:
+        try:
+            from config import reader as configreader
+            if configreader.get_clear_inactive_chat():
+                return 0
+            return int(configreader.get_deleted_msg_retention_days())
+        except Exception:
+            return 0
+
     def remove(self, target_id: str, msg_data: dict) -> bool:
         if self.is_ephemeral(target_id):
             if not isinstance(msg_data, dict):
                 return False
             return bool(_history_native.ephemeral_remove(self._ephemeral, target_id, msg_data))
         self._ensure_loaded(target_id)
+        defer_days = self._effective_deferred_delete_days()
         with self._lock:
             if target_id in self._unreadable:
                 try:
@@ -427,10 +437,73 @@ class HistoryManager:
             seq = self._store.stage_remove(target_id, msg_data)
             if seq < 0:
                 return False
-            self._pending_ops.setdefault(target_id, []).append((_history_native.OP_DELETE, seq))
+            if defer_days > 0:
+                now = time.time()
+                deferred_msg = dict(msg_data)
+                deferred_msg["deleted"] = True
+                deferred_msg["deleted_at"] = now
+                deferred_msg["purge_after"] = now + defer_days * 86400.0
+                self._pending_ops.setdefault(target_id, []).append(
+                    (_history_native.OP_SOFT_DELETE, seq, deferred_msg)
+                )
+            else:
+                self._pending_ops.setdefault(target_id, []).append((_history_native.OP_DELETE, seq))
         self.save(target_id)
-        _cleanup_message_artifacts([msg_data])
+        if defer_days <= 0:
+            _cleanup_message_artifacts([msg_data])
         return True
+
+    def deferred_deleted_stats(self) -> dict:
+        self.flush()
+        with self._io_lock:
+            try:
+                return self._store.deferred_deleted_stats()
+            except Exception as e:
+                userdata.log_ignored("HistoryManager.deferred_deleted_stats", e)
+                return {"count": 0, "oldest_deleted_at": 0.0, "next_purge_at": 0.0}
+
+    def purge_expired_deleted(self, now: float | None = None) -> int:
+        self.flush()
+        ts = time.time() if now is None else float(now)
+        dropped = []
+        removed = 0
+        with self._io_lock:
+            try:
+                removed, dropped = self._store.purge_expired_deleted(ts)
+            except Exception as e:
+                userdata.log_exception("Deferred deleted message purge failed", e, "WARN")
+        if dropped:
+            _cleanup_message_artifacts(dropped)
+        return removed
+
+    def purge_all_deleted(self) -> int:
+        self.flush()
+        dropped = []
+        removed = 0
+        with self._io_lock:
+            try:
+                removed, dropped = self._store.purge_all_deleted()
+            except Exception as e:
+                userdata.log_exception("Manual purge of deferred deleted messages failed", e, "WARN")
+        if dropped:
+            _cleanup_message_artifacts(dropped)
+        return removed
+
+    def update_deleted_retention(self, new_days: int, *, purge_now_if_zero: bool = True) -> int:
+        self.flush()
+        days = int(new_days)
+        if days <= 0 and not purge_now_if_zero:
+            return 0
+        dropped = []
+        removed = 0
+        with self._io_lock:
+            try:
+                removed, dropped = self._store.update_deleted_retention(days, time.time())
+            except Exception as e:
+                userdata.log_exception("Updating deferred deleted retention failed", e, "WARN")
+        if dropped:
+            _cleanup_message_artifacts(dropped)
+        return removed
 
     def purge_cached(self, cutoff: float) -> set:
         affected, del_seqs_map, dropped = self._store.purge_cached(cutoff)

@@ -144,6 +144,114 @@ class SidebarMixin:
         if info is not None and self.active_peer_id == gid:
             self.chat_header_status.setText(self._group_status_text(info))
 
+    def _is_group_creator(self, info: dict | None) -> bool:
+        if not info or getattr(self, "net", None) is None:
+            return False
+        my_id = getattr(self.net, "my_id", "")
+        if not my_id:
+            return False
+        if info.get("is_creator"):
+            return True
+        return info.get("group_type") == "fixed" and info.get("admin_id") == my_id
+
+    @staticmethod
+    def _joined_system_msg_id(gid: str) -> str:
+        return f"sys-joined-{gid}"
+
+    def _format_group_member_name(self, pid: str, peers: dict) -> str:
+        p = peers.get(pid) if isinstance(peers, dict) else None
+        name = (p or {}).get("username") if isinstance(p, dict) else None
+        return name if name else f"{pid[:8]}…"
+
+    @staticmethod
+    def _shorten_joined_name(name: str, max_len: int = 16) -> str:
+        clean = " ".join(str(name or "").split())
+        if len(clean) <= max_len:
+            return clean
+        words = clean.split(" ")
+        if len(words) >= 3:
+            for keep in range(len(words) - 1, 0, -1):
+                initials = "".join(w[0].upper() for w in words[keep:] if w)
+                cand = " ".join(words[:keep]) + " " + initials
+                if len(cand) <= max_len:
+                    return cand
+        tail_len = 3
+        if max_len <= tail_len + 4:
+            return clean[:max_len]
+        head_len = max_len - tail_len - 3
+        head = clean[:head_len].rstrip()
+        tail = clean[-tail_len:]
+        return f"{head}...{tail}"
+
+    def _sync_creator_joined_message(self, gid: str):
+        if not gid or getattr(self, "net", None) is None:
+            return
+        my_id = getattr(self.net, "my_id", "")
+        if not my_id:
+            return
+        changed_fixed = False
+        with _groups_guard(self):
+            info = self.active_groups.get(gid)
+            if not info or not self._is_group_creator(info):
+                return
+            members = list(info.get("members") or ())
+            absent = set(info.get("absent") or ())
+            left = set(info.get("left") or ())
+            prev_joined = list(info.get("joined") or ())
+            ordered_others = [m for m in members if m and m != my_id and m not in left]
+            valid_members = set(ordered_others)
+            joined = [m for m in prev_joined if m in valid_members]
+            for m in ordered_others:
+                if m not in absent and m not in joined:
+                    joined.append(m)
+            if joined != prev_joined:
+                info["joined"] = joined
+                if info.get("group_type") == "fixed":
+                    changed_fixed = True
+        if changed_fixed:
+            self._save_fixed_groups()
+
+        joined_set = set(joined)
+        peers = self.net.get_peers()
+        rows = []
+        for pid in ordered_others:
+            raw_name = self._format_group_member_name(pid, peers)
+            rows.append({
+                "name": self._shorten_joined_name(raw_name),
+                "status": "Joined" if pid in joined_set else "Pending",
+            })
+
+        msg_id = self._joined_system_msg_id(gid)
+        live = self.history.find_message(gid, msg_id, newest_first=True)
+        if not rows:
+            if live is None:
+                return
+            text = "No other members in group"
+        else:
+            pad = max(len(r["name"]) for r in rows)
+            text = "\n".join(f"{r['name'].ljust(pad)}: {r['status']}" for r in rows)
+
+        if live is None:
+            self._append_message(
+                gid, "System", "text", text,
+                is_me=False, msg_id=msg_id, track_status=False,
+                extra={"joined_rows": rows},
+            )
+            return
+
+        if live.get("content") == text and live.get("joined_rows") == rows:
+            return
+        self.history.update_message(gid, live, {"content": text, "joined_rows": rows})
+        bubble = self.bubble_by_msg_id.get(msg_id)
+        if bubble is not None:
+            if isinstance(getattr(bubble, "msg", None), dict) and bubble.msg is not live:
+                bubble.msg.clear()
+                bubble.msg.update(live)
+            try:
+                bubble.update_text(text)
+            except RuntimeError:
+                self.bubble_by_msg_id.pop(msg_id, None)
+
     def _ips_of(self, peer_ids) -> list:
         peers = self.net.get_peers()
         return [peers[pid]["ip"] for pid in peer_ids
@@ -218,6 +326,8 @@ class SidebarMixin:
             info["members"].remove(target_pid)
             info["absent"].discard(target_pid)
             info["left"].discard(target_pid)
+            if "joined" in info and target_pid in info["joined"]:
+                info["joined"] = [m for m in info["joined"] if m != target_pid]
             members_copy = list(info["members"])
             settings_copy = dict(info.get("settings") or {})
         self._save_fixed_groups()
@@ -238,6 +348,7 @@ class SidebarMixin:
                 admin_hb_ts=cur_hb_ts,
                 admin_hb_sig=cur_hb_sig,
             )
+        self._sync_creator_joined_message(gid)
         self._append_message(gid, "System", "text", f"You removed {self._peer_name(target_pid)} from the group.", is_me=False)
         self._refresh_peer_list()
         self._refresh_group_header(gid)
@@ -349,6 +460,7 @@ class SidebarMixin:
         with _groups_guard(self):
             for pid in fresh:
                 info["members"].append(pid)
+                info["absent"].add(pid)
                 info["left"].discard(pid)
             roster = list(info["members"])
             hb_ts = float(info.get("admin_hb_ts") or 0.0)
@@ -380,6 +492,7 @@ class SidebarMixin:
         names = ", ".join(self._peer_name(pid) for pid in new_ids)
         verb = "You added" if fresh else "You invited back"
         self._append_message(gid, "System", "text", f"{verb} {names}.", is_me=False)
+        self._sync_creator_joined_message(gid)
         self._refresh_peer_list()
         self._refresh_group_header(gid)
         self.net.check_groups_now(gid)
@@ -460,8 +573,10 @@ class SidebarMixin:
             self.active_groups[group_id] = {
                 "name": name,
                 "members": members,
-                "absent": set(),
+                "absent": {pid for pid in members if pid != self.net.my_id},
                 "left": set(),
+                "joined": [],
+                "is_creator": True,
                 "group_type": "fixed" if is_fixed else "temporary",
                 "admin_id": admin_id,
                 "settings": clean_settings,
@@ -482,6 +597,7 @@ class SidebarMixin:
         self.net.check_groups_now(group_id)
         self._refresh_peer_list(immediate=True)
         self._open_chat_with(group_id, is_group=True)
+        self._sync_creator_joined_message(group_id)
 
     def _create_broadcast(self, name: str, selected_ips: list):
         bcast_id = f"BCAST-{uuid.uuid4().hex[:6].upper()}"

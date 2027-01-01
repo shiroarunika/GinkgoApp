@@ -149,6 +149,14 @@ class NetEventsMixin:
             self._cancel_inactive_chat_clear(peer_id)
             if hasattr(self, "_schedule_auto_resume_for_peer"):
                 self._schedule_auto_resume_for_peer(peer_id)
+        if hasattr(self, "_sync_creator_joined_message"):
+            with _groups_guard(self):
+                joined_gids = [
+                    gid for gid, ginfo in self.active_groups.items()
+                    if self._is_group_creator(ginfo) and peer_id in (ginfo.get("members") or ())
+                ]
+            for gid in joined_gids:
+                self._sync_creator_joined_message(gid)
 
     def _cancel_inactive_chat_clear(self, peer_id: str):
         timers = getattr(self, "_inactive_clear_timers", None)
@@ -437,20 +445,28 @@ class NetEventsMixin:
 
     def _mark_group_member_present(self, gid: str, peer_id: str):
         changed = False
+        needs_join_sync = False
         with _groups_guard(self):
             info = self.active_groups.get(gid)
-            if info is not None and peer_id in info["absent"]:
-                info["absent"].discard(peer_id)
-                changed = True
+            if info is not None:
+                if peer_id in info["absent"]:
+                    info["absent"].discard(peer_id)
+                    changed = True
+                if self._is_group_creator(info) and peer_id != self.net.my_id and peer_id not in (info.get("joined") or ()):
+                    needs_join_sync = True
         if changed:
             self._refresh_group_header(gid)
+        if changed or needs_join_sync:
+            self._sync_creator_joined_message(gid)
 
     def _merge_group_members(self, gid: str, sender_id: str, ids: list, explicit: bool):
         info = self.active_groups.get(gid)
         if info is None or sender_id not in info["members"]:
             return
         added = []
+        is_creator = False
         with _groups_guard(self):
+            is_creator = self._is_group_creator(info)
             for pid in ids:
                 if not isinstance(pid, str) or pid == self.net.my_id or pid in info["members"]:
                     continue
@@ -459,14 +475,19 @@ class NetEventsMixin:
                 if len(info["members"]) >= MAX_GROUP_MEMBERS:
                     break
                 info["members"].append(pid)
+                if explicit or pid != sender_id:
+                    info["absent"].add(pid)
                 info["left"].discard(pid)
                 added.append(pid)
         if not added:
             return
-        names = ", ".join(self._peer_name(pid) for pid in added)
-        text = (f"{self._peer_name(sender_id)} added {names}." if explicit
-                else f"{names} joined the group.")
-        self._append_message(gid, "System", "text", text, is_me=False)
+        if explicit or not is_creator:
+            names = ", ".join(self._peer_name(pid) for pid in added)
+            text = (f"{self._peer_name(sender_id)} added {names}." if explicit
+                    else f"{names} joined the group.")
+            self._append_message(gid, "System", "text", text, is_me=False)
+        else:
+            self._sync_creator_joined_message(gid)
         self._refresh_peer_list()
         self._refresh_group_header(gid)
         self.net.check_groups_now(gid)
@@ -531,6 +552,7 @@ class NetEventsMixin:
         if pid == self.net.my_id:
             return
         changed = False
+        became_present = False
         with _groups_guard(self):
             info = self._group_member(gid, pid)
             if info is None:
@@ -539,11 +561,14 @@ class NetEventsMixin:
             if packet.get("present"):
                 changed = pid in absent
                 absent.discard(pid)
+                became_present = True
             else:
                 changed = pid not in absent
                 absent.add(pid)
         if changed:
             self._refresh_group_header(gid)
+        if became_present:
+            self._sync_creator_joined_message(gid)
 
     def _handle_group_message(self, packet):
         gid = packet.get("group_id")
@@ -578,10 +603,13 @@ class NetEventsMixin:
             info["members"].remove(leaver_id)
             info["absent"].discard(leaver_id)
             info["left"].add(leaver_id)
+            if "joined" in info and leaver_id in info["joined"]:
+                info["joined"] = [m for m in info["joined"] if m != leaver_id]
             is_fixed = info.get("group_type") == "fixed"
         leaver_name = self._peer_name(leaver_id)
         if is_fixed:
             self._save_fixed_groups()
+        self._sync_creator_joined_message(gid)
         self._append_message(gid, "System", "text", f"{leaver_name} has left the group.", is_me=False)
         self._refresh_peer_list()
         self._refresh_group_header(gid)
@@ -769,6 +797,10 @@ class NetEventsMixin:
                 if isinstance(absent, set) and old_id in absent:
                     absent.discard(old_id)
                     absent.add(new_id)
+                joined = ginfo.get("joined")
+                if isinstance(joined, list) and old_id in joined:
+                    ginfo["joined"] = list(dict.fromkeys(new_id if m == old_id else m for m in joined))
+                    groups_changed = True
         if groups_changed and hasattr(self, "_save_fixed_groups"):
             self._save_fixed_groups()
         if self.active_peer_id == old_id:

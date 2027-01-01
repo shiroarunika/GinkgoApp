@@ -345,7 +345,7 @@ class FileSender:
         tracker = None
         if not is_pp:
             try:
-                size = os.path.getsize(filepath)
+                size = vault_media.logical_size(filepath)
             except OSError as e:
                 userdata.log(f"[WARN] The file could not be read: {e}")
                 size = 0
@@ -380,7 +380,7 @@ class FileSender:
     def _send_to_many(self, pairs: list, filepath: str, transfer_id, **kwargs):
         targets = [(pid, ip) for pid, ip in pairs if ip != self._ctx.local_ip]
         try:
-            size = os.path.getsize(filepath)
+            size = vault_media.logical_size(filepath)
         except OSError as e:
             userdata.log(f"[WARN] The file could not be read: {e}")
             size = 0
@@ -781,6 +781,13 @@ class FileSender:
                     recovered = False
                     try:
                         sock.settimeout(3.0)
+                        from .shared import get_bound_bind_ip
+                        bind_ip = get_bound_bind_ip()
+                        if bind_ip:
+                            try:
+                                sock.bind((bind_ip, 0))
+                            except OSError:
+                                pass
                         sock.connect((cur_ip, FILE_PORT))
                         sock.settimeout(SEND_STALL_TIMEOUT)
                         sock.sendall(sealer.prefix)

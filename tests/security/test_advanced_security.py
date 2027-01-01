@@ -464,6 +464,320 @@ class TestSecretWindowsSmoke(unittest.TestCase):
             adv.close()
         app.processEvents()
 
+    def test_stage_images_and_file_receiver_with_files_and_folders(self):
+        import socket
+        import threading
+        from ui.chat.mixins.attachments import AttachmentMixin
+        from networking.ft_receiver import FileReceiver
+        from networking.ft_sender import _stream_send_native
+
+        with tempfile.TemporaryDirectory() as td:
+            normal_file = os.path.join(td, "doc.txt")
+            with open(normal_file, "wb") as fh:
+                fh.write(b"hello ginkgo file transfer!")
+            folder_src = os.path.join(td, "my_folder")
+            os.makedirs(folder_src)
+            with open(os.path.join(folder_src, "a.txt"), "wb") as fh:
+                fh.write(b"folder content A")
+            exe_file = os.path.join(td, "tool.exe")
+            with open(exe_file, "wb") as fh:
+                fh.write(b"MZ\x90\x00" + b"\x00" * 32)
+
+            # 1. Test AttachmentMixin._stage_images for file + folder (block_exec OFF vs ON)
+            class _DummyAttach(AttachmentMixin):
+                def __init__(self):
+                    self.active_peer_id = "peer_1"
+                    self.active_groups = {}
+                    self._staged_images = {}
+                    self.text_input = mock.Mock()
+                def _refresh_attachment_strip(self):
+                    pass
+
+            dummy = _DummyAttach()
+            with mock.patch("config.reader.get_block_executable_files", return_value=False):
+                dummy._stage_images([normal_file, folder_src, exe_file])
+                self.assertEqual(len(dummy._staged_images["peer_1"]), 3)
+
+            dummy._staged_images.clear()
+            with (
+                mock.patch("config.reader.get_block_executable_files", return_value=True),
+                mock.patch("ui.chat.mixins.attachments.QMessageBox.warning") as warn_mock,
+            ):
+                dummy._stage_images([normal_file, folder_src, exe_file])
+                self.assertEqual(len(dummy._staged_images["peer_1"]), 2)
+                self.assertNotIn(os.path.abspath(exe_file), dummy._staged_images["peer_1"])
+                warn_mock.assert_called_once()
+
+            # 2. Test FileReceiver.receive_file_locked over a real socketpair (plain framing)
+            class _NoopCrypto:
+                def seal(self, data: bytes) -> bytes:
+                    frame = data + (b"\x00" * 16)
+                    return len(frame).to_bytes(4, "big") + frame
+                def open(self, data: bytes) -> bytes:
+                    return data[:-16]
+
+            crypto = _NoopCrypto()
+            dest_file = os.path.join(td, "recv_doc.txt")
+            received_cb = []
+            progress_ev = []
+
+            class _FakeOffers:
+                def pop_matching_transfer(self, tid, ip, fsize, is_pp, sid, aid, is_folder, is_vn):
+                    return {
+                        "path": dest_file, "size": fsize, "is_pp": False, "auto": True,
+                        "claim_unique": False, "sender_id": sid, "is_group": False,
+                        "group_id": "", "ip": ip, "name": "doc.txt", "is_folder": False,
+                        "count": 0, "is_voicenote": False, "image_preview": "",
+                        "reply_to": None, "incognito_id": "",
+                    }
+                def mark_receive_active(self, _tid): pass
+                def unmark_receive_active(self, _tid): pass
+                def send_result(self, sid, ip, tid, ok, reason=""):
+                    received_cb.append((ok, reason))
+
+            ctx = mock.Mock()
+            ctx.running = True
+            ctx.callbacks.on_file_received = lambda sid, p: received_cb.append(("file", p))
+            recvr = FileReceiver(ctx, mock.Mock(), _FakeOffers(), lambda **kw: progress_ev.append(kw))
+            hdr_dict = {
+                "id": "peer_1", "name": "doc.txt", "size": os.path.getsize(normal_file),
+                "is_pp": False, "transfer_id": "tid_1",
+            }
+            recvr._decrypt_header = lambda conn, ip: (crypto, "peer_1", hdr_dict)
+
+            s_send, s_recv = socket.socketpair()
+            try:
+                t = threading.Thread(target=recvr.receive_file_locked, args=(s_recv, ("127.0.0.1", 12345)))
+                t.start()
+                _stream_send_native(s_send, normal_file, crypto, os.path.getsize(normal_file))
+                s_send.close()
+                t.join(timeout=5.0)
+            finally:
+                try:
+                    s_send.close()
+                except OSError:
+                    pass
+                try:
+                    s_recv.close()
+                except OSError:
+                    pass
+
+            self.assertTrue(os.path.isfile(dest_file))
+            with open(dest_file, "rb") as fh:
+                self.assertEqual(fh.read(), b"hello ginkgo file transfer!")
+            self.assertIn((True, ""), received_cb)
+
+            # 3. Test FileReceiver.receive_folder over a real socketpair
+            dest_folder = os.path.join(td, "recv_folder")
+            s_send2, s_recv2 = socket.socketpair()
+            folder_res = []
+            entry = {
+                "path": dest_folder, "size": len(b"folder content A"), "count": 1,
+                "sender_id": "peer_1", "is_group": False, "group_id": "", "incognito_id": "",
+                "name": "my_folder", "auto": False, "claim_unique": False,
+            }
+            try:
+                t2 = threading.Thread(
+                    target=lambda: folder_res.append(recvr.receive_folder(s_recv2, crypto, entry, "tid_f1", ("127.0.0.1", 12345)))
+                )
+                t2.start()
+                s_send2.sendall(crypto.seal(json.dumps({"rel": "a.txt", "size": len(b"folder content A")}).encode("utf-8")))
+                s_send2.sendall(crypto.seal(b"folder content A"))
+                s_send2.sendall(crypto.seal(json.dumps({"end": True}).encode("utf-8")))
+                s_send2.close()
+                t2.join(timeout=5.0)
+            finally:
+                try:
+                    s_send2.close()
+                except OSError:
+                    pass
+                try:
+                    s_recv2.close()
+                except OSError:
+                    pass
+
+            self.assertEqual(folder_res[0][0], "done")
+            with open(os.path.join(dest_folder, "a.txt"), "rb") as fh:
+                self.assertEqual(fh.read(), b"folder content A")
+
+    def test_deferred_message_deletion_lifecycle_export_rekey_and_ui(self):
+        import base64
+        import time as _time
+        from cryptography.fernet import Fernet
+        from config import reader as configreader
+        from data.history_store import HistoryStore
+        from ui.chat.history import HistoryManager
+        from PySide6.QtWidgets import QApplication
+        from ui.pages.advanced_settings import AdvancedSettingsWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            hist_dir = os.path.join(td, "history")
+            voice_dir = os.path.join(td, "voicenotes")
+            os.makedirs(hist_dir, exist_ok=True)
+            os.makedirs(voice_dir, exist_ok=True)
+            key32 = os.urandom(32)
+            fk = Fernet(base64.urlsafe_b64encode(key32))
+
+            with (
+                mock.patch.object(userdata, "DATA_DIR", td),
+                mock.patch.object(userdata, "HISTORY_DIR", hist_dir),
+                mock.patch.object(userdata, "VOICE_DIR", voice_dir),
+                mock.patch.object(vault, "_fernet", fk),
+                mock.patch.object(vault, "_raw_key_32", key32),
+                mock.patch.object(vault, "_subkey_fernets", {}),
+                mock.patch.object(vault, "SUBKEYS_MARKER", os.path.join(td, ".vault_subkeys")),
+            ):
+                # 1. Default retention = 0 days -> immediate permanent delete
+                configreader.set_clear_inactive_chat(False)
+                configreader.set_deleted_msg_retention_days(0)
+                mgr = HistoryManager(base_dir=hist_dir)
+                m_imm = {"msg_id": "m_imm", "type": "text", "content": "gone now", "epoch": 1700000001.0}
+                mgr.append("peer_def", m_imm)
+                mgr.flush()
+                self.assertTrue(mgr.remove("peer_def", m_imm))
+                mgr.flush()
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 0)
+                self.assertEqual(mgr.messages("peer_def"), [])
+
+                # 2. Retention = 7 days -> deferred delete hidden from UI, preserved in export tagged as deleted
+                configreader.set_deleted_msg_retention_days(7)
+                vn_path = os.path.join(voice_dir, "vn_defer.wav")
+                with open(vn_path, "wb") as fh:
+                    fh.write(b"fake_voice_blob")
+                m_keep = {"msg_id": "m_keep", "type": "text", "content": "still visible", "epoch": 1700000010.0}
+                m_del = {"msg_id": "m_del", "type": "voice", "content": vn_path, "epoch": 1700000020.0}
+                mgr.append("peer_def", m_keep)
+                mgr.append("peer_def", m_del)
+                mgr.flush()
+                self.assertTrue(mgr.remove("peer_def", m_del))
+                mgr.flush()
+
+                # Hidden from UI messages, search, total count
+                visible = mgr.messages("peer_def")
+                self.assertEqual([m["msg_id"] for m in visible], ["m_keep"])
+                self.assertEqual(mgr.total_message_count("peer_def"), 1)
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 1)
+                # Voice artifact NOT deleted yet while deferred!
+                self.assertTrue(os.path.isfile(vn_path))
+
+                # Export includes BOTH messages, with m_del tagged deleted=True
+                exported = mgr._store.export_all_chats()
+                self.assertEqual(len(exported), 1)
+                parsed = json.loads(exported[0][1].decode("utf-8"))["messages"]
+                self.assertEqual([m["msg_id"] for m in parsed], ["m_keep", "m_del"])
+                self.assertFalse(parsed[0].get("deleted", False))
+                self.assertTrue(parsed[1].get("deleted"))
+                self.assertGreater(parsed[1].get("deleted_at", 0), 0)
+                self.assertGreater(parsed[1].get("purge_after", 0), parsed[1]["deleted_at"])
+
+                # 3. Subkey rekey (v2 -> v3 -> v2) preserves deleted_messages cleanly
+                mgr._store.close()
+                db_path = os.path.join(hist_dir, "history.db")
+                self.assertTrue(_history_native.engine_rekey_subkeys(db_path, key32, True))
+                self.assertTrue(_history_native.engine_rekey_subkeys(db_path, key32, False))
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 1)
+
+                # 4. Expired auto-purge removes expired rows & cleans up deferred media artifact
+                purged_exp = mgr.purge_expired_deleted(now=_time.time() + 8 * 86400.0)
+                self.assertEqual(purged_exp, 1)
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 0)
+                self.assertFalse(os.path.isfile(vn_path))
+
+                # 5. Re-importing exported legacy JSON with deleted=True puts it in deleted_messages, not active chat
+                legacy_dir = os.path.join(td, "history_reimp")
+                os.makedirs(legacy_dir, exist_ok=True)
+                stem = userdata.file_stem_for_id("peer_reimp")
+                with open(os.path.join(legacy_dir, f"{stem}.json"), "wb") as fh:
+                    fh.write(vault.encrypt(exported[0][1]))
+                st_imp = HistoryStore(legacy_dir)
+                tot_imp, rows_imp = st_imp.load_recent("peer_reimp", 20)
+                self.assertEqual(tot_imp, 1)
+                self.assertEqual([r["msg_id"] for r in rows_imp], ["m_keep"])
+                self.assertEqual(st_imp.deferred_deleted_stats()["count"], 1)
+                st_imp.close()
+
+                # 6. Manual purge_all_deleted + UI graying when Clear Inactive Chat is ON
+                m_del2 = {"msg_id": "m_del2", "type": "text", "content": "defer me", "epoch": 1700000030.0}
+                mgr.append("peer_def", m_del2)
+                mgr.flush()
+                mgr.remove("peer_def", m_del2)
+                mgr.flush()
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 1)
+
+                adv = AdvancedSettingsWindow(get_history=lambda: mgr)
+                vals = [int(adv.cmb_deleted_retention.itemData(i)) for i in range(adv.cmb_deleted_retention.count())]
+                self.assertEqual(vals, [0, 7, 14, 30])
+                self.assertTrue(adv.cmb_deleted_retention.isEnabled())
+                self.assertTrue(adv.btn_purge_deferred.isEnabled())
+
+                # Turning Clear Inactive Chat ON grays out deferred deletion dropdown
+                adv.sw_clear_inactive.setChecked(True)
+                adv._on_toggle_clear_inactive(True)
+                self.assertFalse(adv.cmb_deleted_retention.isEnabled())
+
+                # Manual purge removes all deferred messages
+                self.assertEqual(mgr.purge_all_deleted(), 1)
+                self.assertEqual(mgr.deferred_deleted_stats()["count"], 0)
+                adv._refresh_deferred_deletion_ui()
+                self.assertFalse(adv.btn_purge_deferred.isEnabled())
+                adv.close()
+
+                configreader.set_clear_inactive_chat(False)
+                configreader.set_deleted_msg_retention_days(0)
+                mgr.stop()
+        app.processEvents()
+
+    def test_force_disable_ephemeral_key_and_security_tab_rename(self):
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from config import reader as configreader
+        from networking import cipher, shared
+        from ui.pages.advanced_settings import AdvancedSettingsWindow
+        from ui.pages.security_monitoring import collect_security_snapshot, STATUS_WARN
+
+        app = QApplication.instance() or QApplication([])
+        prev_disable = configreader.get_force_disable_ephemeral_key()
+        prev_fs = configreader.get_forward_secrecy_enabled()
+        try:
+            toggled_net = []
+            fake_net = type("N", (), {"set_force_disable_ephemeral_key": lambda _s, v: toggled_net.append(v)})()
+            adv = AdvancedSettingsWindow(get_net=lambda: fake_net)
+            self.assertEqual(adv._nav_buttons[adv.TAB_SECURITY]._label, "Security")
+            self.assertTrue(hasattr(adv, "sw_disable_ephemeral"))
+            with mock.patch("ui.pages.advanced_settings.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes):
+                adv._on_toggle_disable_ephemeral(True)
+            self.assertEqual(toggled_net, [True])
+            adv._on_toggle_disable_ephemeral(False)
+            self.assertEqual(toggled_net, [True, False])
+            adv.close()
+
+            configreader.set_forward_secrecy_enabled(True)
+            configreader.set_force_disable_ephemeral_key(True)
+            self.assertTrue(shared.force_disable_ephemeral_key())
+            self.assertFalse(shared.forward_secrecy_strict())
+            self.assertFalse(shared.exchange_epk_tcp("127.0.0.1"))
+
+            ring = cipher.EphemeralKeyRing(disabled_fn=shared.force_disable_ephemeral_key)
+            self.assertEqual(ring.current_public_b64(), "")
+            self.assertEqual(ring.rotate(), "")
+            self.assertFalse(ring.maybe_rotate())
+
+            # Re-enabling immediately allows ephemeral key generation again
+            configreader.set_force_disable_ephemeral_key(False)
+            self.assertTrue(shared.forward_secrecy_strict())
+            self.assertNotEqual(ring.rotate(), "")
+
+            # Security monitoring reflects forced disable accurately
+            configreader.set_force_disable_ephemeral_key(True)
+            snap = collect_security_snapshot(active_audit=False)
+            all_items = {it["id"]: it for sec in snap for it in sec["items"]}
+            self.assertEqual(all_items["proto_crypto"]["status"], STATUS_WARN)
+            self.assertIn("force-disabled", all_items["proto_crypto"]["detail"].lower())
+        finally:
+            configreader.set_force_disable_ephemeral_key(prev_disable)
+            configreader.set_forward_secrecy_enabled(prev_fs)
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

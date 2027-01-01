@@ -96,7 +96,15 @@ class HistoryStore:
             eng = self._ensure_engine()
             if msgs:
                 next_seq = _history_native.engine_max_seq(eng, target_id) + 1
-                ops = [(_history_native.OP_APPEND, next_seq + i, m) for i, m in enumerate(msgs)]
+                ops = []
+                for i, m in enumerate(msgs):
+                    if m.get("deleted") is True:
+                        dm = dict(m)
+                        if not dm.get("purge_after"):
+                            dm["purge_after"] = float(dm.get("deleted_at") or 0.0) + 7 * 86400.0
+                        ops.append((_history_native.OP_SOFT_DELETE, next_seq + i, dm))
+                    else:
+                        ops.append((_history_native.OP_APPEND, next_seq + i, m))
                 _history_native.engine_apply_ops(eng, target_id, stem, ops)
             try:
                 os.remove(path)
@@ -278,3 +286,34 @@ class HistoryStore:
                 (stem, _history_native.json_dumps({"messages": [_local_media(m) for m in msgs]}))
                 for stem, msgs in chats
             ]
+
+    def deferred_deleted_stats(self) -> dict:
+        if not os.path.isfile(self.db_path):
+            return {"count": 0, "oldest_deleted_at": 0.0, "next_purge_at": 0.0}
+        with self._lock:
+            eng = self._ensure_engine()
+            return dict(_history_native.engine_deferred_deleted_stats(eng))
+
+    def purge_expired_deleted(self, now_epoch: float) -> tuple[int, list[dict]]:
+        if not os.path.isfile(self.db_path):
+            return 0, []
+        with self._lock:
+            eng = self._ensure_engine()
+            cnt, dropped = _history_native.engine_purge_expired_deleted(eng, float(now_epoch))
+            return int(cnt), [_local_media(m) for m in dropped]
+
+    def purge_all_deleted(self) -> tuple[int, list[dict]]:
+        if not os.path.isfile(self.db_path):
+            return 0, []
+        with self._lock:
+            eng = self._ensure_engine()
+            cnt, dropped = _history_native.engine_purge_all_deleted(eng)
+            return int(cnt), [_local_media(m) for m in dropped]
+
+    def update_deleted_retention(self, new_days: int, now_epoch: float) -> tuple[int, list[dict]]:
+        if not os.path.isfile(self.db_path):
+            return 0, []
+        with self._lock:
+            eng = self._ensure_engine()
+            cnt, dropped = _history_native.engine_update_deleted_retention(eng, int(new_days), float(now_epoch))
+            return int(cnt), [_local_media(m) for m in dropped]

@@ -11,6 +11,7 @@ class GroupStore:
             for gid, entry in initial_fixed.items():
                 entry["absent"] = set(entry.get("members") or ())
                 entry["left"] = set()
+                entry.setdefault("joined", [])
                 self.groups[gid] = entry
 
     def init_absent_for_self(self, my_id: str):
@@ -42,6 +43,7 @@ class GroupStore:
                 gid: {
                     **info,
                     "members": list(info.get("members") or ()),
+                    "joined": list(info.get("joined") or ()),
                     "settings": dict(info.get("settings") or {}),
                 }
                 for gid, info in self.groups.items()

@@ -1,9 +1,10 @@
-"""Secret window: start:advancedsettings — Advanced RAM, Local Security, Adapters, and Chat Handling."""
+"""Secret window: start:advancedsettings — Advanced RAM, Security, Adapters, and Chat Handling."""
 from __future__ import annotations
 
 import ipaddress
 import os
 import sys
+import time
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
@@ -284,6 +285,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         self,
         *,
         get_net=None,
+        get_history=None,
         on_screen_capture_changed=None,
         on_strict_ram_changed=None,
         on_adapter_bound=None,
@@ -294,6 +296,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
     ):
         super().__init__("Ginkgo App — Advanced Settings", width=940, height=660, min_size=(760, 520), parent=parent)
         self._get_net = get_net
+        self._get_history = get_history
         self._on_screen_capture_changed = on_screen_capture_changed
         self._on_strict_ram_changed = on_strict_ram_changed
         self._on_adapter_bound = on_adapter_bound
@@ -409,7 +412,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
 
         categories = [
             "RAM Management",
-            "Local Security",
+            "Security",
             "Adapters",
             "Chat Handling",
         ]
@@ -495,9 +498,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         )
         self.sw_strict_ram.toggled.connect(self._on_toggle_strict_ram)
 
-        body.addSpacing(12)
-        body.addWidget(_divider())
-        body.addSpacing(12)
+        body.addSpacing(14)
 
         card = self._card_frame()
         c_lay = QVBoxLayout(card)
@@ -561,11 +562,11 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         self._lbl_ram_stats.setText("\n".join(lines))
 
     # ------------------------------------------------------------------
-    # Tab 2: Local Security
+    # Tab 2: Security
     # ------------------------------------------------------------------
     def _build_security_tab(self) -> QWidget:
         scroll, body = make_scroll_pane()
-        title = QLabel("Local Security")
+        title = QLabel("Security")
         title.setFont(qfont("Bold", 15))
         title.setStyleSheet(f"color: {theme.text.primary}; background: transparent;")
         body.addWidget(title)
@@ -579,7 +580,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         )
         self.sw_screen_capture.toggled.connect(self._on_toggle_screen_capture)
 
-        body.addWidget(_divider())
+        body.addSpacing(8)
 
         # 2. Force TPM 2.0
         self.sw_force_tpm, self._hint_force_tpm = self._make_switch_row(
@@ -599,7 +600,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         )
         self.sw_force_gva1s.toggled.connect(self._on_toggle_force_gva1s)
 
-        body.addWidget(_divider())
+        body.addSpacing(8)
 
         # 4. Lock app at login (Argon2id)
         self.sw_app_lock, self._hint_app_lock = self._make_switch_row(
@@ -618,7 +619,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         lock_btn_row.addStretch(1)
         body.addLayout(lock_btn_row)
 
-        body.addWidget(_divider())
+        body.addSpacing(8)
 
         # 5. Separate vault subkeys
         self.sw_subkeys, self._hint_subkeys = self._make_switch_row(
@@ -631,7 +632,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         )
         self.sw_subkeys.toggled.connect(self._on_toggle_subkeys)
 
-        body.addWidget(_divider())
+        body.addSpacing(8)
 
         # 6. Disable file encryption (media only)
         self.sw_disable_file_enc, _ = self._make_switch_row(
@@ -649,6 +650,17 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
             "Locked in signed Release builds to prevent security downgrade. Available in Dev builds only.",
         )
         self.sw_disable_vault_svc.toggled.connect(self._on_toggle_disable_vault_svc)
+
+        body.addSpacing(8)
+
+        # 8. Force disable Ephemeral key
+        self.sw_disable_ephemeral, self._hint_disable_ephemeral = self._make_switch_row(
+            body,
+            "Force disable Ephemeral key",
+            "Disables X25519 ephemeral key generation, rotation, and Forward Secrecy negotiation. "
+            "All chats and file transfers fall back to static X25519 identity keys only.",
+        )
+        self.sw_disable_ephemeral.toggled.connect(self._on_toggle_disable_ephemeral)
 
         body.addStretch(1)
         return scroll
@@ -894,6 +906,35 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         security_events.emit(
             "VAULT", "vault_service_toggled",
             f"Disable GinkgoVaultService (Dev) set to {checked}",
+            level="WARN" if checked else "INFO",
+        )
+        self._notify_security_changed()
+
+    def _on_toggle_disable_ephemeral(self, checked: bool):
+        if self._syncing:
+            return
+        if checked:
+            ans = QMessageBox.warning(
+                self,
+                "Force Disable Ephemeral Key?",
+                "This disables X25519 ephemeral keys and turns off Forward Secrecy for messages and file transfers.\n"
+                "Connections will use static X25519 identity keys only.\n\nContinue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self._sync_switches()
+                return
+        configreader.set_force_disable_ephemeral_key(checked)
+        net = self._get_net() if callable(self._get_net) else None
+        if net is not None and hasattr(net, "set_force_disable_ephemeral_key"):
+            try:
+                net.set_force_disable_ephemeral_key(checked)
+            except Exception as exc:
+                userdata.log_ignored("set_force_disable_ephemeral_key", exc)
+        security_events.emit(
+            "NETWORK", "force_disable_ephemeral_toggled",
+            f"Force disable Ephemeral key {'ENABLED (Forward Secrecy OFF)' if checked else 'DISABLED (Forward Secrecy active)'}",
             level="WARN" if checked else "INFO",
         )
         self._notify_security_changed()
@@ -1212,7 +1253,58 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         grace_row.addWidget(self.cmb_grace)
         body.addLayout(grace_row)
 
-        body.addWidget(_divider())
+        body.addSpacing(10)
+
+        # Deferred Message Deletion (history.db)
+        self._defer_card = self._card_frame()
+        dc_lay = QVBoxLayout(self._defer_card)
+        dc_lay.setContentsMargins(18, 16, 18, 16)
+        dc_lay.setSpacing(8)
+
+        self._lbl_defer_title = QLabel("Deferred Message Deletion (history.db)")
+        self._lbl_defer_title.setFont(qfont("SemiBold", 10.5))
+        self._lbl_defer_title.setStyleSheet(f"color: {theme.text.primary}; background: transparent; border: none;")
+        dc_lay.addWidget(self._lbl_defer_title)
+
+        self._lbl_defer_decl = QLabel("")
+        self._lbl_defer_decl.setWordWrap(True)
+        self._lbl_defer_decl.setFont(qfont("Regular", 9))
+        self._lbl_defer_decl.setStyleSheet(f"color: {theme.text.secondary}; background: transparent; border: none;")
+        dc_lay.addWidget(self._lbl_defer_decl)
+
+        self._lbl_defer_stats = QLabel("")
+        self._lbl_defer_stats.setWordWrap(True)
+        self._lbl_defer_stats.setFont(qfont("Medium", 8.5))
+        self._lbl_defer_stats.setStyleSheet(f"color: {theme.text.secondary}; background: transparent; border: none;")
+        dc_lay.addWidget(self._lbl_defer_stats)
+
+        ret_row = QHBoxLayout()
+        ret_row.setContentsMargins(0, 4, 0, 2)
+        self._lbl_defer_ret = QLabel("Keep deleted messages in history.db for")
+        self._lbl_defer_ret.setFont(qfont("Medium", 9.5))
+        self._lbl_defer_ret.setStyleSheet(f"color: {theme.text.primary}; background: transparent; border: none;")
+        self.cmb_deleted_retention = QComboBox()
+        self.cmb_deleted_retention.setFixedWidth(220)
+        self.cmb_deleted_retention.addItem("Immediate — 0 days (Default)", 0)
+        self.cmb_deleted_retention.addItem("7 days", 7)
+        self.cmb_deleted_retention.addItem("2 weeks (14 days)", 14)
+        self.cmb_deleted_retention.addItem("1 month (30 days)", 30)
+        self.cmb_deleted_retention.currentIndexChanged.connect(self._on_deleted_retention_changed)
+        ret_row.addWidget(self._lbl_defer_ret)
+        ret_row.addStretch(1)
+        ret_row.addWidget(self.cmb_deleted_retention)
+        dc_lay.addLayout(ret_row)
+
+        purge_row = QHBoxLayout()
+        purge_row.setContentsMargins(0, 4, 0, 0)
+        self.btn_purge_deferred = self._action_btn("Purge Deferred Messages Now")
+        self.btn_purge_deferred.clicked.connect(self._on_purge_deferred_now)
+        purge_row.addWidget(self.btn_purge_deferred)
+        purge_row.addStretch(1)
+        dc_lay.addLayout(purge_row)
+
+        body.addWidget(self._defer_card)
+        body.addSpacing(10)
 
         self.sw_block_exe, _ = self._make_switch_row(
             body,
@@ -1225,11 +1317,180 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         body.addStretch(1)
         return scroll
 
+    def _history(self):
+        return self._get_history() if callable(self._get_history) else None
+
+    def _deferred_stats(self) -> dict:
+        hist = self._history()
+        if hist is not None and hasattr(hist, "deferred_deleted_stats"):
+            try:
+                return hist.deferred_deleted_stats()
+            except Exception:
+                pass
+        try:
+            from data.history_store import HistoryStore
+            st = HistoryStore(userdata.HISTORY_DIR)
+            try:
+                return st.deferred_deleted_stats()
+            finally:
+                st.close()
+        except Exception:
+            return {"count": 0, "oldest_deleted_at": 0.0, "next_purge_at": 0.0}
+
+    @staticmethod
+    def _retention_label(days: int) -> str:
+        return {
+            0: "0 days (immediate permanent removal)",
+            7: "7 days",
+            14: "2 weeks (14 days)",
+            30: "1 month (30 days)",
+        }.get(int(days), f"{days} days")
+
+    def _refresh_deferred_deletion_ui(self):
+        clear_on = configreader.get_clear_inactive_chat()
+        days = configreader.get_deleted_msg_retention_days()
+        stats = self._deferred_stats()
+        count = int(stats.get("count") or 0)
+        next_purge = float(stats.get("next_purge_at") or 0.0)
+
+        if clear_on:
+            self._lbl_defer_decl.setText(
+                "Unavailable while 'Clear inactive chat immediately' is active — offline conversations are "
+                "permanently deleted immediately from history.db and RAM."
+            )
+        elif days == 0:
+            self._lbl_defer_decl.setText(
+                "Declaration: Messages deleted from the UI are permanently removed from history.db immediately (0 days)."
+            )
+        else:
+            self._lbl_defer_decl.setText(
+                f"Declaration: Messages deleted from the UI are kept encrypted in history.db for {self._retention_label(days)} "
+                "before automatic permanent deletion. They remain hidden in chat, but are included in data exports "
+                "explicitly tagged as deleted."
+            )
+
+        if count > 0:
+            next_str = (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(next_purge))
+                if next_purge > 0 else "scheduled"
+            )
+            self._lbl_defer_stats.setText(
+                f"Pending deferred deleted messages in history.db: {count}  ·  Next auto-purge: {next_str}"
+            )
+        else:
+            self._lbl_defer_stats.setText("Pending deferred deleted messages in history.db: 0")
+
+        # Gray out deferred deletion controls when Clear Inactive Chat is ON
+        self.cmb_deleted_retention.setEnabled(not clear_on)
+        self._lbl_defer_title.setEnabled(not clear_on)
+        self._lbl_defer_ret.setEnabled(not clear_on)
+        self.btn_purge_deferred.setEnabled(count > 0)
+        if clear_on:
+            self._defer_card.setStyleSheet(
+                f"QFrame {{ background-color: {theme.popup.background};"
+                f" border: 1px solid {theme.border.divider}; border-radius: 14px; color: {theme.text.secondary}; }}"
+            )
+        else:
+            self._defer_card.setStyleSheet(
+                f"QFrame {{ background-color: {theme.popup.background};"
+                f" border: 1px solid {theme.border.divider}; border-radius: 14px; }}"
+            )
+
+    def _on_deleted_retention_changed(self, idx: int):
+        if self._syncing or idx < 0:
+            return
+        new_days = int(self.cmb_deleted_retention.itemData(idx) or 0)
+        old_days = configreader.get_deleted_msg_retention_days()
+        if new_days == old_days:
+            return
+
+        stats = self._deferred_stats()
+        pending = int(stats.get("count") or 0)
+        purge_now_if_zero = True
+
+        if new_days == 0 and pending > 0:
+            ans = QMessageBox.question(
+                self,
+                "Switch to Immediate Deletion (0 days)?",
+                f"There are currently {pending} deferred deleted message(s) stored in history.db.\n\n"
+                "Do you want to permanently purge those existing deferred messages right now?\n"
+                "• Yes: Permanently purge all existing deferred messages now.\n"
+                "• No: Keep existing deferred messages until their previous expiration; new deletions will be immediate.\n"
+                "• Cancel: Keep the previous retention setting.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                self._sync_switches()
+                return
+            purge_now_if_zero = (ans == QMessageBox.StandardButton.Yes)
+
+        configreader.set_deleted_msg_retention_days(new_days)
+        purged = 0
+        hist = self._history()
+        if hist is not None and hasattr(hist, "update_deleted_retention"):
+            purged = hist.update_deleted_retention(new_days, purge_now_if_zero=purge_now_if_zero)
+        elif pending > 0 and (new_days > 0 or purge_now_if_zero):
+            from data.history_store import HistoryStore
+            st = HistoryStore(userdata.HISTORY_DIR)
+            try:
+                purged, _dropped = st.update_deleted_retention(new_days, time.time())
+            finally:
+                st.close()
+
+        security_events.emit(
+            "CHAT", "deleted_msg_retention_changed",
+            f"Deferred deleted message retention set to {new_days} day(s) (purged={purged})",
+        )
+        self._refresh_deferred_deletion_ui()
+        self._notify_security_changed()
+
+    def _on_purge_deferred_now(self):
+        stats = self._deferred_stats()
+        pending = int(stats.get("count") or 0)
+        if pending <= 0:
+            self._refresh_deferred_deletion_ui()
+            return
+        ans = QMessageBox.warning(
+            self,
+            "Purge Deferred Deleted Messages?",
+            f"This will permanently delete all {pending} deferred deleted message(s) from history.db, "
+            "remove their stored voice/clipboard attachments, and run VACUUM.\n\n"
+            "They will no longer appear in future data exports. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        purged = 0
+        hist = self._history()
+        if hist is not None and hasattr(hist, "purge_all_deleted"):
+            purged = hist.purge_all_deleted()
+        else:
+            from data.history_store import HistoryStore
+            st = HistoryStore(userdata.HISTORY_DIR)
+            try:
+                purged, _dropped = st.purge_all_deleted()
+            finally:
+                st.close()
+        security_events.emit(
+            "CHAT", "deferred_deleted_purged",
+            f"Manually purged {purged} deferred deleted message(s) from history.db",
+        )
+        QMessageBox.information(
+            self,
+            "Purge Complete",
+            f"Permanently removed {purged} deferred deleted message(s) from history.db.",
+        )
+        self._refresh_deferred_deletion_ui()
+        self._notify_security_changed()
+
     def _on_toggle_clear_inactive(self, checked: bool):
         if self._syncing:
             return
         configreader.set_clear_inactive_chat(checked)
         self.cmb_grace.setEnabled(checked)
+        self._refresh_deferred_deletion_ui()
         security_events.emit(
             "CHAT", "clear_inactive_toggled",
             f"Clear inactive chat immediately set to {checked} (grace={configreader.get_clear_inactive_grace_sec()}s)",
@@ -1281,6 +1542,7 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
             else:
                 self.sw_disable_vault_svc.setEnabled(True)
                 self.sw_disable_vault_svc.setChecked(configreader.get_disable_vault_service())
+            self.sw_disable_ephemeral.setChecked(configreader.get_force_disable_ephemeral_key())
 
             clear_on = configreader.get_clear_inactive_chat()
             self.sw_clear_inactive.setChecked(clear_on)
@@ -1292,6 +1554,14 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
                     matched_idx = i
                     break
             self.cmb_grace.setCurrentIndex(matched_idx)
+
+            ret_days = configreader.get_deleted_msg_retention_days()
+            ret_idx = 0
+            for i in range(self.cmb_deleted_retention.count()):
+                if int(self.cmb_deleted_retention.itemData(i)) == ret_days:
+                    ret_idx = i
+                    break
+            self.cmb_deleted_retention.setCurrentIndex(ret_idx)
             self.sw_block_exe.setChecked(configreader.get_block_executable_files())
         finally:
             self._syncing = False
@@ -1300,3 +1570,4 @@ class AdvancedSettingsWindow(CustomTitleBarWindow):
         self._sync_switches()
         self._refresh_ram_stats()
         self._refresh_adapters()
+        self._refresh_deferred_deletion_ui()

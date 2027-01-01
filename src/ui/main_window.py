@@ -949,6 +949,7 @@ class MainWindow(QMainWindow):
             chat_app = getattr(self, "chat_app", None)
             win = AdvancedSettingsWindow(
                 get_net=lambda: getattr(chat_app, "net", None),
+                get_history=lambda: getattr(chat_app, "history", None),
                 on_screen_capture_changed=self.apply_screen_capture_protection,
                 on_strict_ram_changed=lambda enabled: (
                     chat_app.apply_strict_ram_mode(enabled)

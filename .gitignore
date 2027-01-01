@@ -50,7 +50,6 @@ secrets.yaml
 secrets.yml
 *.passphrase
 
-# Public signing artifacts belong in releases. Keep src/core/release_public.py in Git.
 
 
 # GinkgoApp runtime data, backups & logs
@@ -64,6 +63,7 @@ history.db-*
 *.log
 *.tmp
 *.bak
+/backup to plaintext
 
 # Test caches
 .pytest_cache/

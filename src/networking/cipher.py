@@ -170,12 +170,18 @@ def epk_id_of(epk_raw: bytes) -> bytes:
 
 class EphemeralKeyRing:
 
-    def __init__(self):
+    def __init__(self, disabled_fn=None):
         self._lock = threading.Lock()
+        self._disabled_fn = disabled_fn or (lambda: False)
         self._current = None
         self._previous = None
-        if AVAILABLE:
+        if AVAILABLE and not self._disabled_fn():
             self._current = self._generate()
+
+    def clear(self):
+        with self._lock:
+            self._current = None
+            self._previous = None
 
     @staticmethod
     def _generate():
@@ -190,6 +196,8 @@ class EphemeralKeyRing:
             self._previous = None
 
     def current_entry(self):
+        if self._disabled_fn():
+            return None
         with self._lock:
             if self._current is None and AVAILABLE:
                 self._current = self._generate()
@@ -200,7 +208,7 @@ class EphemeralKeyRing:
         return entry[2] if entry is not None else ""
 
     def rotate(self, grace_seconds: float = FS_GRACE_SECONDS) -> str:
-        if not AVAILABLE:
+        if not AVAILABLE or self._disabled_fn():
             return ""
         now = time.monotonic()
         with self._lock:
@@ -211,7 +219,7 @@ class EphemeralKeyRing:
             return self._current[2]
 
     def maybe_rotate(self, interval: float = FS_ROTATE_INTERVAL, grace_seconds: float = FS_GRACE_SECONDS) -> bool:
-        if not AVAILABLE:
+        if not AVAILABLE or self._disabled_fn():
             return False
         now = time.monotonic()
         with self._lock:
@@ -227,6 +235,8 @@ class EphemeralKeyRing:
             return True
 
     def get_by_id(self, epk_id: bytes):
+        if self._disabled_fn():
+            return None
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
@@ -401,16 +411,20 @@ class _FallbackFileOpener:
 
 class SecureChannel:
 
-    def __init__(self, my_id: str, registry, strict_fs_fn=None):
+    def __init__(self, my_id: str, registry, strict_fs_fn=None, disable_ephemeral_fn=None):
         self._my_id = my_id
         self._registry = registry
         self._strict_fs_fn = strict_fs_fn or (lambda: False)
-        self.ephemeral = EphemeralKeyRing()
+        self._disable_ephemeral_fn = disable_ephemeral_fn or (lambda: False)
+        self.ephemeral = EphemeralKeyRing(disabled_fn=self._disable_ephemeral_fn)
         self._cache = {}
         self._legacy_cache = {}
         self._cache_lock = threading.Lock()
         self._seen = collections.OrderedDict()
         self._seen_lock = threading.Lock()
+
+    def _ephemeral_disabled(self) -> bool:
+        return bool(self._disable_ephemeral_fn())
 
     def _peer_fs_state(self, peer_id: str):
         getter = getattr(self._registry, "get_fs_info", None)
@@ -419,6 +433,8 @@ class SecureChannel:
         return getter(peer_id)
 
     def _requires_fs(self, peer_id: str) -> bool:
+        if self._ephemeral_disabled():
+            return False
         _epk, _prev_epk, fs_bypass, _trusted = self._peer_fs_state(peer_id)
         return bool(self._strict_fs_fn()) and not bool(fs_bypass)
 
@@ -468,7 +484,7 @@ class SecureChannel:
 
     def _seal_for_candidate(self, peer_id: str, xpk_b64: str, plaintext: bytes) -> bytes:
         epk_b64, _prev_epk, fs_bypass, _trusted = self._peer_fs_state(peer_id)
-        if epk_b64 and not fs_bypass:
+        if not self._ephemeral_disabled() and epk_b64 and not fs_bypass:
             peer_epk_raw = decode_key32(epk_b64)
             peer_xpk_raw = decode_key32(xpk_b64)
             local = self.ephemeral.current_entry()
@@ -616,7 +632,7 @@ class SecureChannel:
     def _file_sealer_for_candidate(self, peer_id: str, xpk_b64: str) -> FileSealer:
         salt = new_stream_salt()
         epk_b64, _prev_epk, fs_bypass, _trusted = self._peer_fs_state(peer_id)
-        if epk_b64 and not fs_bypass:
+        if not self._ephemeral_disabled() and epk_b64 and not fs_bypass:
             peer_epk_raw = decode_key32(epk_b64)
             peer_xpk_raw = decode_key32(xpk_b64)
             local = self.ephemeral.current_entry()

@@ -540,6 +540,91 @@ static bool extract_conv_meta_from_json(std::string_view js, std::string& target
     return !target_out.empty();
 }
 
+static void extract_deleted_meta_from_json(std::string_view js, double& deleted_at_out, double& purge_after_out) {
+    deleted_at_out = 0.0;
+    purge_after_out = 0.0;
+    std::string key, val;
+    size_t i = 0;
+    int depth = 0;
+    while (i < js.size()) {
+        char c = js[i];
+        if (c == '{') { depth++; i++; continue; }
+        if (c == '}') { depth--; i++; continue; }
+        if (c == '"') {
+            if (!parse_json_string_at(js, i, key)) break;
+            while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' || js[i] == '\r')) i++;
+            if (i < js.size() && js[i] == ':') {
+                i++;
+                while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' || js[i] == '\r')) i++;
+                if (i < js.size() && js[i] == '"') {
+                    if (!parse_json_string_at(js, i, val)) break;
+                } else if (depth == 1 && (key == "deleted_at" || key == "purge_after") && i < js.size() &&
+                           (js[i] == '-' || (js[i] >= '0' && js[i] <= '9'))) {
+                    size_t start = i;
+                    while (i < js.size() && (js[i] == '-' || js[i] == '+' || js[i] == '.' ||
+                           js[i] == 'e' || js[i] == 'E' || (js[i] >= '0' && js[i] <= '9'))) i++;
+                    std::string num(js.substr(start, i - start));
+                    char* endp = nullptr;
+                    double v = std::strtod(num.c_str(), &endp);
+                    if (endp && endp != num.c_str() && std::isfinite(v) && v > 0.0) {
+                        if (key == "deleted_at") deleted_at_out = v;
+                        else purge_after_out = v;
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+}
+
+static std::string replace_purge_after_in_json(const std::string& js, double new_purge) {
+    char num_buf[64];
+    std::snprintf(num_buf, sizeof(num_buf), "%.3f", new_purge);
+    std::string_view sv(js);
+    std::string key, val;
+    size_t i = 0;
+    int depth = 0;
+    while (i < sv.size()) {
+        char c = sv[i];
+        if (c == '{') { depth++; i++; continue; }
+        if (c == '}') { depth--; i++; continue; }
+        if (c == '"') {
+            if (!parse_json_string_at(sv, i, key)) break;
+            while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t' || sv[i] == '\n' || sv[i] == '\r')) i++;
+            if (i < sv.size() && sv[i] == ':') {
+                i++;
+                while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t' || sv[i] == '\n' || sv[i] == '\r')) i++;
+                if (i < sv.size() && sv[i] == '"') {
+                    if (!parse_json_string_at(sv, i, val)) break;
+                } else if (depth == 1 && key == "purge_after" && i < sv.size() &&
+                           (sv[i] == '-' || (sv[i] >= '0' && sv[i] <= '9'))) {
+                    size_t start = i;
+                    while (i < sv.size() && (sv[i] == '-' || sv[i] == '+' || sv[i] == '.' ||
+                           sv[i] == 'e' || sv[i] == 'E' || (sv[i] >= '0' && sv[i] <= '9'))) i++;
+                    std::string out;
+                    out.reserve(js.size() + 16);
+                    out.append(js, 0, start);
+                    out.append(num_buf);
+                    out.append(js, i, std::string::npos);
+                    return out;
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    size_t close_pos = js.rfind('}');
+    if (close_pos == std::string::npos) return js;
+    std::string out;
+    out.reserve(js.size() + 32);
+    out.append(js, 0, close_pos);
+    out.append(",\"purge_after\":");
+    out.append(num_buf);
+    out.append(js, close_pos, std::string::npos);
+    return out;
+}
+
 static double bucket_epoch_day(double epoch) noexcept {
     static constexpr double kDaySec = 86400.0;
     if (!std::isfinite(epoch) || epoch <= 0.0) return 0.0;
@@ -1071,10 +1156,20 @@ static const char* kSchemaSql =
     "  target_hash TEXT PRIMARY KEY,"
     "  meta        BLOB NOT NULL"
     ");"
+    "CREATE TABLE IF NOT EXISTS deleted_messages ("
+    "  id          INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  target_id   TEXT NOT NULL,"
+    "  stem        TEXT NOT NULL,"
+    "  seq         INTEGER NOT NULL,"
+    "  purge_after REAL NOT NULL,"
+    "  payload     BLOB NOT NULL"
+    ");"
     "CREATE INDEX IF NOT EXISTS idx_messages_target_seq ON messages(target_id, seq);"
     "CREATE INDEX IF NOT EXISTS idx_messages_target_msgid ON messages(target_id, msg_id);"
     "CREATE INDEX IF NOT EXISTS idx_messages_stem ON messages(stem);"
-    "CREATE INDEX IF NOT EXISTS idx_messages_epoch ON messages(epoch) WHERE epoch IS NOT NULL AND epoch > 0;";
+    "CREATE INDEX IF NOT EXISTS idx_messages_epoch ON messages(epoch) WHERE epoch IS NOT NULL AND epoch > 0;"
+    "CREATE INDEX IF NOT EXISTS idx_deleted_purge ON deleted_messages(purge_after);"
+    "CREATE INDEX IF NOT EXISTS idx_deleted_target ON deleted_messages(target_id, seq);";
 
 struct HistoryEngine {
     std::string db_path;
@@ -2032,11 +2127,12 @@ struct HistoryEngine {
     }
 
     struct WriteOp {
-        int kind = 0; // 1=append, 2=update, 3=delete (never replace/clear!)
+        int kind = 0; // 1=append, 2=update, 3=delete, 4=soft_delete
         int64_t seq = 0;
         std::string msg_id;
         double epoch = 0.0;
         bool has_epoch = false;
+        double purge_after = 0.0;
         std::string msg_type;
         std::string json;
     };
@@ -2130,6 +2226,36 @@ struct HistoryEngine {
                 g_sql.bind_text(st.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
                 g_sql.bind_int64(st.stmt, 2, op.seq);
                 if (g_sql.step(st.stmt) != kSQLITE_DONE) { ok = false; break; }
+            } else if (op.kind == 4) {
+                if (!fernet_encrypt_evp(key, reinterpret_cast<const uint8_t*>(op.json.data()), op.json.size(), enc)) {
+                    ok = false; break;
+                }
+                {
+                    StmtGuard st;
+                    if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ? AND seq = ?", -1, &st.stmt, nullptr) != kSQLITE_OK) {
+                        ok = false; break;
+                    }
+                    g_sql.bind_text(st.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_int64(st.stmt, 2, op.seq);
+                    if (g_sql.step(st.stmt) != kSQLITE_DONE) { ok = false; break; }
+                }
+                {
+                    StmtGuard ins;
+                    if (g_sql.prepare_v2(
+                            db,
+                            "INSERT INTO deleted_messages (target_id, stem, seq, purge_after, payload) "
+                            "VALUES (?, ?, ?, ?, ?)", -1, &ins.stmt, nullptr) != kSQLITE_OK) {
+                        ok = false; break;
+                    }
+                    double b_pa = bucket_epoch_day(op.purge_after);
+                    g_sql.bind_text(ins.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(ins.stmt, 2, sh.c_str(), (int)sh.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_int64(ins.stmt, 3, op.seq);
+                    g_sql.bind_double(ins.stmt, 4, b_pa > 0.0 ? b_pa : op.purge_after);
+                    g_sql.bind_blob(ins.stmt, 5, enc.data(), (int)enc.size(), kSQLITE_TRANSIENT);
+                    if (g_sql.step(ins.stmt) != kSQLITE_DONE) { ok = false; break; }
+                }
+                wrote_row = true;
             }
         }
 
@@ -2180,7 +2306,7 @@ struct HistoryEngine {
                             break;
                         }
                     }
-                } else if (op.kind == 3) {
+                } else if (op.kind == 3 || op.kind == 4) {
                     for (auto rit = pc.rows.begin(); rit != pc.rows.end(); ++rit) {
                         if (rit->seq == op.seq) {
                             size_t old_b = rit->mem_bytes();
@@ -2228,12 +2354,30 @@ struct HistoryEngine {
                 }
             }
         }
+        StmtGuard seld;
+        if (g_sql.prepare_v2(db, "SELECT payload FROM deleted_messages WHERE target_id = ?", -1, &seld.stmt, nullptr) == kSQLITE_OK) {
+            g_sql.bind_text(seld.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
+            std::string plain;
+            while (g_sql.step(seld.stmt) == kSQLITE_ROW) {
+                const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(seld.stmt, 0));
+                int blen = g_sql.column_bytes(seld.stmt, 0);
+                if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                    dropped_out.push_back(plain);
+                }
+            }
+        }
         if (vaultipc::failed) return false;
         StmtGuard del;
         if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ?", -1, &del.stmt, nullptr) != kSQLITE_OK) return false;
         g_sql.bind_text(del.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
         g_sql.step(del.stmt);
         bool changed = g_sql.changes(db) > 0;
+        StmtGuard deld;
+        if (g_sql.prepare_v2(db, "DELETE FROM deleted_messages WHERE target_id = ?", -1, &deld.stmt, nullptr) == kSQLITE_OK) {
+            g_sql.bind_text(deld.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
+            g_sql.step(deld.stmt);
+            if (g_sql.changes(db) > 0) changed = true;
+        }
         StmtGuard delc;
         if (g_sql.prepare_v2(db, "DELETE FROM conversations WHERE target_hash = ?", -1, &delc.stmt, nullptr) == kSQLITE_OK) {
             g_sql.bind_text(delc.stmt, 1, th.c_str(), (int)th.size(), kSQLITE_TRANSIENT);
@@ -2300,6 +2444,27 @@ struct HistoryEngine {
             }
         }
         if (ok) {
+            StmtGuard updd;
+            if (max_new >= 0) {
+                if (g_sql.prepare_v2(
+                        db, "UPDATE deleted_messages SET seq = seq + ?, target_id = ?, stem = ? WHERE target_id = ?",
+                        -1, &updd.stmt, nullptr) == kSQLITE_OK) {
+                    g_sql.bind_int64(updd.stmt, 1, max_new + 1);
+                    g_sql.bind_text(updd.stmt, 2, new_h.c_str(), (int)new_h.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(updd.stmt, 3, new_sh.c_str(), (int)new_sh.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(updd.stmt, 4, old_h.c_str(), (int)old_h.size(), kSQLITE_TRANSIENT);
+                    g_sql.step(updd.stmt);
+                }
+            } else {
+                if (g_sql.prepare_v2(
+                        db, "UPDATE deleted_messages SET target_id = ?, stem = ? WHERE target_id = ?",
+                        -1, &updd.stmt, nullptr) == kSQLITE_OK) {
+                    g_sql.bind_text(updd.stmt, 1, new_h.c_str(), (int)new_h.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(updd.stmt, 2, new_sh.c_str(), (int)new_sh.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_text(updd.stmt, 3, old_h.c_str(), (int)old_h.size(), kSQLITE_TRANSIENT);
+                    g_sql.step(updd.stmt);
+                }
+            }
             StmtGuard delc;
             if (g_sql.prepare_v2(db, "DELETE FROM conversations WHERE target_hash = ?", -1, &delc.stmt, nullptr) == kSQLITE_OK) {
                 g_sql.bind_text(delc.stmt, 1, old_h.c_str(), (int)old_h.size(), kSQLITE_TRANSIENT);
@@ -2455,13 +2620,17 @@ struct HistoryEngine {
         }
         if (vaultipc::failed || drop_hashes.empty()) return 0;
         g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-        StmtGuard delm, delc;
+        StmtGuard delm, deld, delc;
         if (g_sql.prepare_v2(db, "DELETE FROM messages WHERE target_id = ?", -1, &delm.stmt, nullptr) == kSQLITE_OK &&
+            g_sql.prepare_v2(db, "DELETE FROM deleted_messages WHERE target_id = ?", -1, &deld.stmt, nullptr) == kSQLITE_OK &&
             g_sql.prepare_v2(db, "DELETE FROM conversations WHERE target_hash = ?", -1, &delc.stmt, nullptr) == kSQLITE_OK) {
             for (const auto& h : drop_hashes) {
                 g_sql.reset(delm.stmt);
                 g_sql.bind_text(delm.stmt, 1, h.c_str(), (int)h.size(), kSQLITE_TRANSIENT);
                 g_sql.step(delm.stmt);
+                g_sql.reset(deld.stmt);
+                g_sql.bind_text(deld.stmt, 1, h.c_str(), (int)h.size(), kSQLITE_TRANSIENT);
+                g_sql.step(deld.stmt);
                 g_sql.reset(delc.stmt);
                 g_sql.bind_text(delc.stmt, 1, h.c_str(), (int)h.size(), kSQLITE_TRANSIENT);
                 g_sql.step(delc.stmt);
@@ -2483,6 +2652,191 @@ struct HistoryEngine {
             }
         }
         return (int)drop_hashes.size();
+    }
+
+    void cleanup_orphan_conversations_locked() {
+        g_sql.exec(
+            db,
+            "DELETE FROM conversations WHERE target_hash NOT IN ("
+            "  SELECT DISTINCT target_id FROM messages "
+            "  UNION "
+            "  SELECT DISTINCT target_id FROM deleted_messages"
+            ");",
+            nullptr, nullptr, nullptr);
+        saved_convs.clear();
+    }
+
+    void vacuum_db_locked() {
+        g_sql.exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+        g_sql.exec(db, "VACUUM;", nullptr, nullptr, nullptr);
+        g_sql.exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+    }
+
+    void deferred_deleted_stats(int64_t& count_out, double& oldest_deleted_out, double& next_purge_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        count_out = 0;
+        oldest_deleted_out = 0.0;
+        next_purge_out = 0.0;
+        if (!db) return;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT purge_after, payload FROM deleted_messages", -1, &sel.stmt, nullptr) != kSQLITE_OK) {
+            return;
+        }
+        std::string plain;
+        while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+            double col_pa = g_sql.column_double(sel.stmt, 0);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 1));
+            int blen = g_sql.column_bytes(sel.stmt, 1);
+            count_out++;
+            double del_at = 0.0, pa = 0.0;
+            if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                extract_deleted_meta_from_json(plain, del_at, pa);
+                secure_zero(plain.data(), plain.size());
+            }
+            if (pa <= 0.0) pa = col_pa;
+            if (del_at > 0.0 && (oldest_deleted_out == 0.0 || del_at < oldest_deleted_out)) {
+                oldest_deleted_out = del_at;
+            }
+            if (pa > 0.0 && (next_purge_out == 0.0 || pa < next_purge_out)) {
+                next_purge_out = pa;
+            }
+        }
+    }
+
+    int purge_expired_deleted(double now_epoch, std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        dropped_out.clear();
+        if (!db) return 0;
+        double upper_bucket = bucket_epoch_day(now_epoch) + 86400.0;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(
+                db,
+                "SELECT id, purge_after, payload FROM deleted_messages WHERE purge_after <= ?",
+                -1, &sel.stmt, nullptr) != kSQLITE_OK) return 0;
+        g_sql.bind_double(sel.stmt, 1, upper_bucket);
+        std::vector<int64_t> del_ids;
+        std::string plain;
+        while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+            int64_t id = g_sql.column_int64(sel.stmt, 0);
+            double col_pa = g_sql.column_double(sel.stmt, 1);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 2));
+            int blen = g_sql.column_bytes(sel.stmt, 2);
+            double del_at = 0.0, exact_pa = 0.0;
+            bool dec_ok = (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain));
+            if (dec_ok) extract_deleted_meta_from_json(plain, del_at, exact_pa);
+            double eff_pa = (exact_pa > 0.0) ? exact_pa : col_pa;
+            if (eff_pa <= now_epoch) {
+                del_ids.push_back(id);
+                if (dec_ok) dropped_out.push_back(plain);
+            }
+            if (dec_ok) secure_zero(plain.data(), plain.size());
+        }
+        if (vaultipc::failed || del_ids.empty()) return 0;
+        g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        StmtGuard del;
+        if (g_sql.prepare_v2(db, "DELETE FROM deleted_messages WHERE id = ?", -1, &del.stmt, nullptr) == kSQLITE_OK) {
+            for (int64_t id : del_ids) {
+                g_sql.reset(del.stmt);
+                g_sql.bind_int64(del.stmt, 1, id);
+                g_sql.step(del.stmt);
+            }
+        }
+        cleanup_orphan_conversations_locked();
+        g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        vacuum_db_locked();
+        return (int)del_ids.size();
+    }
+
+    int purge_all_deleted(std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        dropped_out.clear();
+        if (!db) return 0;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT payload FROM deleted_messages", -1, &sel.stmt, nullptr) == kSQLITE_OK) {
+            std::string plain;
+            while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+                const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 0));
+                int blen = g_sql.column_bytes(sel.stmt, 0);
+                if (blob && blen > 0 && fernet_decrypt_evp(key, blob, (size_t)blen, plain)) {
+                    dropped_out.push_back(plain);
+                    secure_zero(plain.data(), plain.size());
+                }
+            }
+        }
+        if (vaultipc::failed) return 0;
+        g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        g_sql.exec(db, "DELETE FROM deleted_messages;", nullptr, nullptr, nullptr);
+        int removed = g_sql.changes(db);
+        cleanup_orphan_conversations_locked();
+        g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        if (removed > 0) vacuum_db_locked();
+        return removed;
+    }
+
+    int update_deleted_retention(int new_days, double now_epoch, std::vector<std::string>& dropped_out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        dropped_out.clear();
+        if (!db) return 0;
+        struct UpdRow { int64_t id; double bucket_pa; std::string enc; };
+        std::vector<int64_t> del_ids;
+        std::vector<UpdRow> upd_rows;
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT id, purge_after, payload FROM deleted_messages", -1, &sel.stmt, nullptr) != kSQLITE_OK) {
+            return 0;
+        }
+        std::string plain, enc;
+        while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+            int64_t id = g_sql.column_int64(sel.stmt, 0);
+            const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 2));
+            int blen = g_sql.column_bytes(sel.stmt, 2);
+            if (!blob || blen <= 0) continue;
+            if (!fernet_decrypt_evp(key, blob, (size_t)blen, plain)) continue;
+            double del_at = 0.0, old_pa = 0.0;
+            extract_deleted_meta_from_json(plain, del_at, old_pa);
+            double base_ts = (del_at > 0.0) ? del_at : now_epoch;
+            double new_pa = base_ts + (double)std::max(0, new_days) * 86400.0;
+            if (new_days <= 0 || new_pa <= now_epoch) {
+                del_ids.push_back(id);
+                dropped_out.push_back(plain);
+            } else {
+                std::string updated_js = replace_purge_after_in_json(plain, new_pa);
+                if (fernet_encrypt_evp(key, reinterpret_cast<const uint8_t*>(updated_js.data()), updated_js.size(), enc)) {
+                    double b_pa = bucket_epoch_day(new_pa);
+                    upd_rows.push_back(UpdRow{id, b_pa > 0.0 ? b_pa : new_pa, enc});
+                }
+                secure_zero(updated_js.data(), updated_js.size());
+            }
+            secure_zero(plain.data(), plain.size());
+        }
+        if (vaultipc::failed) return 0;
+        if (del_ids.empty() && upd_rows.empty()) return 0;
+        g_sql.exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        if (!del_ids.empty()) {
+            StmtGuard del;
+            if (g_sql.prepare_v2(db, "DELETE FROM deleted_messages WHERE id = ?", -1, &del.stmt, nullptr) == kSQLITE_OK) {
+                for (int64_t id : del_ids) {
+                    g_sql.reset(del.stmt);
+                    g_sql.bind_int64(del.stmt, 1, id);
+                    g_sql.step(del.stmt);
+                }
+            }
+            cleanup_orphan_conversations_locked();
+        }
+        if (!upd_rows.empty()) {
+            StmtGuard upd;
+            if (g_sql.prepare_v2(db, "UPDATE deleted_messages SET purge_after = ?, payload = ? WHERE id = ?", -1, &upd.stmt, nullptr) == kSQLITE_OK) {
+                for (const auto& u : upd_rows) {
+                    g_sql.reset(upd.stmt);
+                    g_sql.bind_double(upd.stmt, 1, u.bucket_pa);
+                    g_sql.bind_blob(upd.stmt, 2, u.enc.data(), (int)u.enc.size(), kSQLITE_TRANSIENT);
+                    g_sql.bind_int64(upd.stmt, 3, u.id);
+                    g_sql.step(upd.stmt);
+                }
+            }
+        }
+        g_sql.exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        if (!del_ids.empty()) vacuum_db_locked();
+        return (int)del_ids.size();
     }
 
     void export_all(std::vector<std::pair<std::string, std::vector<std::string>>>& out) {
@@ -2509,16 +2863,33 @@ struct HistoryEngine {
         if (vaultipc::failed) return;
         std::sort(targets.begin(), targets.end());
         for (const auto& ts : targets) {
-            std::vector<std::string> jsons;
-            StmtGuard rows;
-            if (g_sql.prepare_v2(db, "SELECT payload FROM messages WHERE target_id = ? ORDER BY seq ASC", -1, &rows.stmt, nullptr) == kSQLITE_OK) {
-                g_sql.bind_text(rows.stmt, 1, ts.second.c_str(), (int)ts.second.size(), kSQLITE_TRANSIENT);
-                scan(rows.stmt, 0, [&](int64_t, const std::string&, const std::string& plain) {
-                    jsons.push_back(plain);
-                });
-                if (vaultipc::failed) return;
+            std::vector<std::pair<int64_t, std::string>> merged;
+            {
+                StmtGuard rows;
+                if (g_sql.prepare_v2(db, "SELECT seq, '', payload FROM messages WHERE target_id = ? ORDER BY seq ASC", -1, &rows.stmt, nullptr) == kSQLITE_OK) {
+                    g_sql.bind_text(rows.stmt, 1, ts.second.c_str(), (int)ts.second.size(), kSQLITE_TRANSIENT);
+                    scan(rows.stmt, 2, [&](int64_t seq, const std::string&, const std::string& plain) {
+                        merged.emplace_back(seq, plain);
+                    });
+                    if (vaultipc::failed) return;
+                }
             }
-            if (!jsons.empty()) {
+            {
+                StmtGuard drows;
+                if (g_sql.prepare_v2(db, "SELECT seq, '', payload FROM deleted_messages WHERE target_id = ? ORDER BY seq ASC", -1, &drows.stmt, nullptr) == kSQLITE_OK) {
+                    g_sql.bind_text(drows.stmt, 1, ts.second.c_str(), (int)ts.second.size(), kSQLITE_TRANSIENT);
+                    scan(drows.stmt, 2, [&](int64_t seq, const std::string&, const std::string& plain) {
+                        merged.emplace_back(seq, plain);
+                    });
+                    if (vaultipc::failed) return;
+                }
+            }
+            if (!merged.empty()) {
+                std::stable_sort(merged.begin(), merged.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::vector<std::string> jsons;
+                jsons.reserve(merged.size());
+                for (auto& p : merged) jsons.push_back(std::move(p.second));
                 out.emplace_back(ts.first, std::move(jsons));
             }
         }
@@ -2859,6 +3230,34 @@ static bool rekey_history_db_subkeys(const std::string& path, const uint8_t* raw
         }
     }
 
+    // 2b. Read, decrypt, and re-encrypt all deferred deleted_messages
+    struct DelRekey { int64_t id; std::string th, sh, payload; };
+    std::vector<DelRekey> del_updates;
+    if (ok) {
+        StmtGuard sel;
+        if (g_sql.prepare_v2(db, "SELECT id, target_id, payload FROM deleted_messages;", -1, &sel.stmt, nullptr) == kSQLITE_OK) {
+            std::string plain;
+            while (g_sql.step(sel.stmt) == kSQLITE_ROW) {
+                int64_t id = g_sql.column_int64(sel.stmt, 0);
+                const auto* th_c = g_sql.column_text(sel.stmt, 1);
+                const auto* blob = static_cast<const uint8_t*>(g_sql.column_blob(sel.stmt, 2));
+                int blen = g_sql.column_bytes(sel.stmt, 2);
+                if (!th_c || !blob || blen <= 0) { ok = false; break; }
+                auto cit = old_hash_to_conv.find(reinterpret_cast<const char*>(th_c));
+                if (cit == old_hash_to_conv.end()) { ok = false; break; }
+                if (!fernet_decrypt_evp(old_hist, blob, (size_t)blen, plain)) { ok = false; break; }
+                DelRekey u;
+                u.id = id;
+                u.th = convs[cit->second].new_hash;
+                u.sh = convs[cit->second].new_sh;
+                if (!fernet_encrypt_evp(new_hist, reinterpret_cast<const uint8_t*>(plain.data()), plain.size(), u.payload)) { ok = false; }
+                secure_zero(plain.data(), plain.size());
+                if (!ok) break;
+                del_updates.push_back(std::move(u));
+            }
+        }
+    }
+
     // 3. Apply updates atomically
     if (ok) {
         if (g_sql.exec(db, "DELETE FROM conversations;", nullptr, nullptr, nullptr) != kSQLITE_OK) ok = false;
@@ -2885,6 +3284,20 @@ static bool rekey_history_db_subkeys(const std::string& path, const uint8_t* raw
             g_sql.bind_blob(updm.stmt, 5, u.payload.data(), (int)u.payload.size(), kSQLITE_TRANSIENT);
             g_sql.bind_int64(updm.stmt, 6, u.id);
             if (g_sql.step(updm.stmt) != kSQLITE_DONE) ok = false;
+        }
+        if (ok && !del_updates.empty()) {
+            StmtGuard updd;
+            if (g_sql.prepare_v2(db, "UPDATE deleted_messages SET target_id = ?, stem = ?, payload = ? WHERE id = ?;", -1, &updd.stmt, nullptr) != kSQLITE_OK) ok = false;
+            for (size_t i = 0; ok && i < del_updates.size(); ++i) {
+                const auto& u = del_updates[i];
+                g_sql.reset(updd.stmt);
+                g_sql.clear_bindings(updd.stmt);
+                g_sql.bind_text(updd.stmt, 1, u.th.c_str(), (int)u.th.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_text(updd.stmt, 2, u.sh.c_str(), (int)u.sh.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_blob(updd.stmt, 3, u.payload.data(), (int)u.payload.size(), kSQLITE_TRANSIENT);
+                g_sql.bind_int64(updd.stmt, 4, u.id);
+                if (g_sql.step(updd.stmt) != kSQLITE_DONE) ok = false;
+            }
         }
         if (ok) {
             const char* set_ver = to_subkeys ? "PRAGMA user_version = 3;" : "PRAGMA user_version = 2;";
@@ -3408,11 +3821,21 @@ static PyObject* py_engine_apply_ops(PyObject*, PyObject* args) {
         op.kind = kind;
         op.seq = (int64_t)seq;
         Py_ssize_t tlen = PyTuple_GET_SIZE(item);
-        if ((kind == 1 || kind == 2) && tlen == 3 && PyDict_Check(PyTuple_GET_ITEM(item, 2))) {
-            // Fast native path: (OP_APPEND/OP_UPDATE, seq, msg_dict) — serialize in C++!
-            if (!extract_msg_dict_meta(PyTuple_GET_ITEM(item, 2), op.msg_id, op.epoch, op.has_epoch, op.msg_type, op.json)) {
+        if ((kind == 1 || kind == 2 || kind == 4) && tlen == 3 && PyDict_Check(PyTuple_GET_ITEM(item, 2))) {
+            // Fast native path: (OP_APPEND/OP_UPDATE/OP_SOFT_DELETE, seq, msg_dict) — serialize in C++!
+            PyObject* d = PyTuple_GET_ITEM(item, 2);
+            if (!extract_msg_dict_meta(d, op.msg_id, op.epoch, op.has_epoch, op.msg_type, op.json)) {
                 Py_DECREF(fast);
                 return nullptr;
+            }
+            if (kind == 4) {
+                if (PyObject* pa = PyDict_GetItemString(d, "purge_after")) {
+                    if ((PyFloat_Check(pa) || PyLong_Check(pa)) && !PyBool_Check(pa)) {
+                        double v = PyFloat_AsDouble(pa);
+                        if (!PyErr_Occurred() && v > 0.0) op.purge_after = v;
+                        else PyErr_Clear();
+                    }
+                }
             }
         } else if (kind == 1 || kind == 2) {
             // Legacy tuple shape: (kind, seq, msg_id, epoch, msg_type, json_bytes)
@@ -3628,6 +4051,77 @@ static PyObject* py_engine_purge_groups(PyObject*, PyObject* args) {
     Py_END_ALLOW_THREADS
     if (vault_failed()) return nullptr;
     return PyLong_FromLong(removed);
+}
+
+static PyObject* py_engine_deferred_deleted_stats(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int64_t count = 0;
+    double oldest = 0.0, next_purge = 0.0;
+    Py_BEGIN_ALLOW_THREADS
+    eng->deferred_deleted_stats(count, oldest, next_purge);
+    Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
+    return Py_BuildValue("{s:L,s:d,s:d}", "count", (long long)count, "oldest_deleted_at", oldest, "next_purge_at", next_purge);
+}
+
+static PyObject* py_engine_purge_expired_deleted(PyObject*, PyObject* args) {
+    PyObject* cap;
+    double now_ep = 0.0;
+    if (!PyArg_ParseTuple(args, "Od", &cap, &now_ep)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int removed = 0;
+    std::vector<std::string> dropped;
+    Py_BEGIN_ALLOW_THREADS
+    removed = eng->purge_expired_deleted(now_ep, dropped);
+    Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
+    PyObject* dl = build_dict_list(dropped);
+    if (!dl) return nullptr;
+    PyObject* res = Py_BuildValue("(iO)", removed, dl);
+    Py_DECREF(dl);
+    return res;
+}
+
+static PyObject* py_engine_purge_all_deleted(PyObject*, PyObject* args) {
+    PyObject* cap;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int removed = 0;
+    std::vector<std::string> dropped;
+    Py_BEGIN_ALLOW_THREADS
+    removed = eng->purge_all_deleted(dropped);
+    Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
+    PyObject* dl = build_dict_list(dropped);
+    if (!dl) return nullptr;
+    PyObject* res = Py_BuildValue("(iO)", removed, dl);
+    Py_DECREF(dl);
+    return res;
+}
+
+static PyObject* py_engine_update_deleted_retention(PyObject*, PyObject* args) {
+    PyObject* cap;
+    int new_days = 0;
+    double now_ep = 0.0;
+    if (!PyArg_ParseTuple(args, "Oid", &cap, &new_days, &now_ep)) return nullptr;
+    auto* eng = static_cast<HistoryEngine*>(PyCapsule_GetPointer(cap, CAP_ENGINE));
+    if (!eng) return nullptr;
+    int removed = 0;
+    std::vector<std::string> dropped;
+    Py_BEGIN_ALLOW_THREADS
+    removed = eng->update_deleted_retention(new_days, now_ep, dropped);
+    Py_END_ALLOW_THREADS
+    if (vault_failed()) return nullptr;
+    PyObject* dl = build_dict_list(dropped);
+    if (!dl) return nullptr;
+    PyObject* res = Py_BuildValue("(iO)", removed, dl);
+    Py_DECREF(dl);
+    return res;
 }
 
 static PyObject* py_engine_export_all(PyObject*, PyObject* args) {
@@ -3911,6 +4405,10 @@ static PyMethodDef kMethods[] = {
     {"engine_purge_cached", py_engine_purge_cached, METH_VARARGS, "Purge expired messages from native RAM cache."},
     {"engine_purge_older", py_engine_purge_older, METH_VARARGS, "Purge rows older than epoch cutoff across all peers via indexed SQL."},
     {"engine_purge_groups", py_engine_purge_groups, METH_VARARGS, "Purge temporary group chats from SQLite."},
+    {"engine_deferred_deleted_stats", py_engine_deferred_deleted_stats, METH_VARARGS, "Return deferred deleted message count and next purge timestamp."},
+    {"engine_purge_expired_deleted", py_engine_purge_expired_deleted, METH_VARARGS, "Permanently purge expired deferred deleted messages and VACUUM."},
+    {"engine_purge_all_deleted", py_engine_purge_all_deleted, METH_VARARGS, "Permanently purge all deferred deleted messages and VACUUM."},
+    {"engine_update_deleted_retention", py_engine_update_deleted_retention, METH_VARARGS, "Recalculate deferred deleted message deadlines for a new retention period."},
     {"engine_export_all", py_engine_export_all, METH_VARARGS, "Export decrypted message dicts for all chats."},
     {"engine_close", py_engine_close, METH_VARARGS, "Close SQLite handle and release RAM cache."},
     {nullptr, nullptr, 0, nullptr},
@@ -3942,5 +4440,6 @@ PyMODINIT_FUNC PyInit__history_native(void) {
     PyModule_AddIntConstant(m, "OP_APPEND", 1);
     PyModule_AddIntConstant(m, "OP_UPDATE", 2);
     PyModule_AddIntConstant(m, "OP_DELETE", 3);
+    PyModule_AddIntConstant(m, "OP_SOFT_DELETE", 4);
     return m;
 }

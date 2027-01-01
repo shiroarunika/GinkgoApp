@@ -8,6 +8,7 @@ from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap
 
 from data.handled_log import log_handled as _log_handled
 
+from config import reader as configreader
 from data import userdata as userdata
 from networking.folder import MAX_FOLDER_DEPTH, MAX_FOLDER_FILES, scan_folder
 
@@ -454,6 +455,16 @@ class AttachmentMixin:
                     _log_handled("[ATTACHMENTS] _send_non_image_file | Could not remove rejected recording")
 
         target_id = target_id or self.active_peer_id
+        if not is_voicenote and configreader.get_block_executable_files():
+            from networking.sanitize import is_executable_file
+            if is_executable_file(filepath):
+                from core import security_events
+                security_events.emit("TRANSFER", "blocked_executable_attach", f"Blocked {os.path.basename(filepath)}", "WARN")
+                QMessageBox.warning(
+                    self, "Executable blocked",
+                    f"{os.path.basename(filepath)} is blocked by Advanced Settings (Block executable files).",
+                )
+                return
         if kind == "group" and not self._check_group_file_allowed(target_id, filepath):
             _cleanup_rejected_voice()
             return

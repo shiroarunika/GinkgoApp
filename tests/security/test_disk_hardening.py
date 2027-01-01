@@ -130,13 +130,17 @@ class DiskHardeningTests(unittest.TestCase):
         self.assertIsNotNone(entry)
         self.assertEqual(entry["name"], "secret_contract.pdf")
 
-    def test_export_data_rejects_empty_password(self):
+    def test_export_data_empty_password_creates_plain_zip(self):
         from data import data_transfer
 
         dest = str(self.base / "out.zip")
-        with self.assertRaises(data_transfer.DataTransferError):
-            data_transfer.export_data(dest, "")
-        self.assertFalse(os.path.exists(dest))
+        res = data_transfer.export_data(dest, "")
+        self.assertFalse(res["encrypted"])
+        self.assertTrue(os.path.isfile(dest))
+        self.assertEqual(data_transfer.detect_format(dest), "plain")
+        with data_transfer.Archive(dest, "") as arc:
+            self.assertFalse(arc.encrypted)
+            self.assertEqual(arc.manifest["app"], data_transfer.APP_NAME)
 
     # ---- Phase 2: Managed media encryption & migration ----
 

@@ -430,8 +430,14 @@ def collect_security_snapshot(*, active_audit: bool = False, net=None, history=N
 
     # ---- 4. Network & Chat Security ----
     req_signed = bool(configreader.config.getboolean("security", "require_signed", fallback=True))
-    fs_on = bool(configreader.get_forward_secrecy_enabled())
-    if req_signed and fs_on:
+    epk_disabled = bool(configreader.get_force_disable_ephemeral_key())
+    fs_on = bool(configreader.get_forward_secrecy_enabled()) and not epk_disabled
+    if epk_disabled:
+        proto_status = STATUS_WARN if req_signed else STATUS_FAIL
+        proto_detail = (
+            f"Ephemeral keys force-disabled (static X25519 only, Forward Secrecy OFF) · Require signed={req_signed}"
+        )
+    elif req_signed and fs_on:
         proto_status, proto_detail = STATUS_PASS, "Ed25519 signatures required + X25519 Forward Secrecy enabled."
     elif req_signed or fs_on:
         proto_status, proto_detail = STATUS_WARN, f"Require signed={req_signed}, Forward Secrecy={fs_on}"
@@ -472,6 +478,26 @@ def collect_security_snapshot(*, active_audit: bool = False, net=None, history=N
         if clear_inact else "Disabled — chat history persists when peers go offline."
     )
 
+    defer_days = configreader.get_deleted_msg_retention_days()
+    defer_count = 0
+    if history is not None and hasattr(history, "deferred_deleted_stats"):
+        try:
+            defer_count = int((history.deferred_deleted_stats() or {}).get("count") or 0)
+        except Exception:
+            defer_count = 0
+    if clear_inact:
+        def_status = STATUS_NA
+        def_detail = f"Inactive while 'Clear inactive chat immediately' is ON (pending in DB: {defer_count})."
+    elif defer_days > 0:
+        def_status = STATUS_WARN if defer_count > 0 else STATUS_PASS
+        def_detail = f"Retaining deleted messages in history.db for {defer_days} day(s) ({defer_count} pending, tagged as deleted in exports)."
+    else:
+        def_status = STATUS_PASS if defer_count == 0 else STATUS_WARN
+        def_detail = (
+            "Immediate permanent removal (0 days, 0 pending)."
+            if defer_count == 0 else f"Immediate removal (0 days), but {defer_count} previously deferred message(s) remain in history.db."
+        )
+
     peer_detail = "Network service not active yet."
     peer_status = STATUS_UNKNOWN
     if net is not None:
@@ -497,6 +523,7 @@ def collect_security_snapshot(*, active_audit: bool = False, net=None, history=N
             {"id": "adapter_bind", "name": "Network Adapter Binding", "status": ad_status, "detail": ad_detail},
             {"id": "block_exe", "name": "Block Executable Files", "status": exe_status, "detail": exe_detail},
             {"id": "clear_inactive", "name": "Clear Inactive Chat", "status": clr_status, "detail": clr_detail},
+            {"id": "deferred_delete", "name": "Deferred Message Deletion", "status": def_status, "detail": def_detail},
         ],
     })
 

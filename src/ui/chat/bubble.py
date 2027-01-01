@@ -9,7 +9,7 @@ except ImportError:
         return True
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QIcon, QPixmap, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPixmap, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -134,6 +134,10 @@ class ChatBubble(QWidget):
         self._image_controls = None
         self._file = None
         self._voice = None
+        self._text_lbl = None
+        self._read_more_btn = None
+        self._text_container_layout = None
+        self._text_color = ""
         self._max_width = max(int(max_width), MIN_BUBBLE_WIDTH)
         self._reply_btn = None
         self._react_btn = None
@@ -243,7 +247,7 @@ class ChatBubble(QWidget):
             bubble_row.addStretch(1)
 
         bubble_col.addLayout(bubble_row)
-        if msg.get("msg_id") and msg_type in ("text", "poll"):
+        if msg.get("msg_id") and msg_type in ("text", "poll") and sender != "System":
             self._build_reaction_strip(bubble_frame, bubble_col)
 
         self._select_indicator = QLabel("")
@@ -359,8 +363,63 @@ class ChatBubble(QWidget):
             except RuntimeError:
                 _log_handled("[BUBBLE] stop_media | Could not stop media")
 
+    def update_text(self, content: str):
+        if isinstance(self.msg, dict):
+            self.msg["content"] = content
+        layout = self._text_container_layout
+        if layout is None or self._text_lbl is None:
+            return
+        self.setUpdatesEnabled(False)
+        try:
+            for attr in ("_text_lbl", "_read_more_btn"):
+                w = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if w is not None:
+                    layout.removeWidget(w)
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            self._fill_text(layout, content, self._text_color)
+            if self._bubble_frame is not None:
+                if self._bubble_frame.layout() is not None:
+                    self._bubble_frame.layout().invalidate()
+                self._bubble_frame.updateGeometry()
+                self._bubble_frame.adjustSize()
+            if hasattr(self, "_row_layout") and self._row_layout is not None:
+                self._row_layout.invalidate()
+            self.updateGeometry()
+            self.adjustSize()
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _build_joined_table_html(self, rows: list, color: str) -> str:
+        from html import escape as _html_escape
+        tr_parts = []
+        muted = theme.text.secondary
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = _html_escape(str(row.get("name") or ""))
+            status = str(row.get("status") or "Pending")
+            st_color = color if status == "Joined" else muted
+            tr_parts.append(
+                "<tr>"
+                f'<td style="padding-right: 4px; color: {color}; white-space: nowrap;">{name}</td>'
+                f'<td style="padding-right: 6px; color: {color};">:</td>'
+                f'<td style="color: {st_color}; white-space: nowrap;">{_html_escape(status)}</td>'
+                "</tr>"
+            )
+        return (
+            '<table cellspacing="0" cellpadding="0" style="border-collapse: collapse;">'
+            + "".join(tr_parts)
+            + "</table>"
+        )
+
     def _fill_text(self, layout: QVBoxLayout, content: str, color: str):
+        self._text_container_layout = layout
+        self._text_color = color
         text_lbl = _MessageLabel()
+        self._text_lbl = text_lbl
         text_lbl.setTextFormat(Qt.TextFormat.RichText)
         text_lbl.setWordWrap(True)
         text_lbl.setStyleSheet(f"color: {color}; background: transparent; border: none;")
@@ -369,6 +428,22 @@ class ChatBubble(QWidget):
         text_lbl.setFont(text_font)
         dpr = self.devicePixelRatioF()
         available_width = self._max_width - 20
+
+        joined_rows = self.msg.get("joined_rows") if isinstance(self.msg, dict) else None
+        if isinstance(joined_rows, list) and joined_rows:
+            text_lbl.setWordWrap(False)
+            text_lbl.setText(self._build_joined_table_html(joined_rows, color))
+            text_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            sh = text_lbl.sizeHint()
+            w = max(1, min(sh.width() + 4, max(1, available_width)))
+            text_lbl.setFixedWidth(w)
+            text_lbl.setFixedHeight(max(1, sh.height() + 2))
+            layout.addWidget(text_lbl)
+            text_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            text_lbl.customContextMenuRequested.connect(
+                lambda pos, lbl=text_lbl: self._show_context_menu(lbl.mapToGlobal(pos))
+            )
+            return
 
         preview_content = _truncate_text_lines(content, text_font, available_width, MAX_COLLAPSED_LINES)
         preview_html = _render_emoji(

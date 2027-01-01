@@ -16,7 +16,7 @@ from .reactions import ReactionService
 from .presence import PresenceService
 from .cipher import SecureChannel
 from .shared import (INVITE_FP_SOURCE, NET_WATCH_INTERVAL, PEERS_FILE, set_channel,
-                     check_ports_available, exchange_epk_tcp, forward_secrecy_strict,
+                     check_ports_available, exchange_epk_tcp, force_disable_ephemeral_key, forward_secrecy_strict,
                      get_broadcast_addr, get_local_ip, get_netmask,
                      fingerprint_hex, identity_available, identity_error, is_any_local_lan_ip,
                      is_usable_ip, make_invite_token,
@@ -50,7 +50,12 @@ class LANMessenger:
         self.registry = PeerRegistry(PEERS_FILE)
         self.registry.lan_provider = self._lan_info
         self.registry._presence.all_lan_provider = is_any_local_lan_ip
-        self.channel = SecureChannel(self.ctx.my_id, self.registry, strict_fs_fn=forward_secrecy_strict)
+        self.channel = SecureChannel(
+            self.ctx.my_id,
+            self.registry,
+            strict_fs_fn=forward_secrecy_strict,
+            disable_ephemeral_fn=force_disable_ephemeral_key,
+        )
         set_channel(self.channel)
         self.files = FileTransferService(self.ctx, self.registry)
         self.discovery = DiscoveryService(self.ctx, self.registry, on_pp_stale=self.files.request_pp_if_stale)
@@ -265,6 +270,9 @@ class LANMessenger:
         return self._check_network_change()
 
     def rebind_adapter(self) -> None:
+        from core import security_events
+        from .shared import get_bound_adapter_info
+        info = get_bound_adapter_info()
         ip = self._current_ip()
         if ip:
             bcast = get_broadcast_addr(ip, get_netmask(ip))
@@ -278,7 +286,11 @@ class LANMessenger:
         if hasattr(self.discovery, "restart_sockets"):
             if self.discovery.restart_sockets():
                 self.discovery.announce(repeat=False)
-        label = f"{info['iface']} ({info['ip']})" if info else "Auto (All Interfaces)"
+        if info:
+            iface_name = info.get("iface") or info.get("name") or info.get("ip", "")
+            label = f"{iface_name} ({info.get('ip', '')})"
+        else:
+            label = "Auto (All Interfaces)"
         userdata.log(f"[INFO] Network adapter binding updated: {label}")
         security_events.emit("NETWORK", "adapter_rebind", f"Bound to {label}")
 
@@ -495,6 +507,16 @@ class LANMessenger:
     def get_identity_peers(self) -> list:
         return self.registry.list_identity_peers()
 
+    def set_force_disable_ephemeral_key(self, disabled: bool) -> None:
+        if disabled:
+            self.channel.ephemeral.clear()
+            userdata.log("[INFO] Ephemeral keys force-disabled (static X25519 identity keys only).")
+        else:
+            self.channel.ephemeral.rotate()
+            userdata.log("[INFO] Ephemeral keys re-enabled; fresh Forward Secrecy key generated.")
+        if self.ctx.running and hasattr(self.discovery, "announce"):
+            self.discovery.announce(repeat=False)
+
     def get_peer_security_status(self, peer_id: str) -> dict:
         info = self.registry.get_key_info(peer_id)
         if not info:
@@ -507,7 +529,8 @@ class LANMessenger:
                 "fs_verify_failed": False,
             }
         ed_ok = info["state"] == "trusted"
-        has_fs = bool(info.get("has_fs"))
+        epk_disabled = force_disable_ephemeral_key()
+        has_fs = bool(info.get("has_fs")) and not epk_disabled
         fs_bypass = bool(info.get("fs_bypass"))
         fs_verify_failed = bool(info.get("fs_verify_failed"))
         e2e_ok = bool(ed_ok and info.get("has_xpk") and info.get("ip_valid"))
@@ -523,6 +546,8 @@ class LANMessenger:
         }
 
     def verify_peer_secrecy(self, peer_id: str) -> bool:
+        if force_disable_ephemeral_key():
+            return False
         self.registry.set_fs_bypass(peer_id, False)
         ip = self.registry.reachable_ip(peer_id)
         if ip:

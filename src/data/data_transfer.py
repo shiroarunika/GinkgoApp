@@ -504,11 +504,7 @@ def _read_for_export(path: str, rel: str = ""):
 
 def export_data(dest_path: str, password: str = "") -> dict:
     password = password or ""
-    if not password:
-        raise DataTransferError(
-            "A password is required to export data so your chats and identity key stay encrypted."
-        )
-    encrypted = True
+    encrypted = bool(password)
     items = _collect_files()
     entries, skipped, total = [], [], 0
     dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."

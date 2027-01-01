@@ -282,7 +282,7 @@ class BuildUIMixin:
                 QPushButton {{
                     background-color: {theme.sidebar_button.background};
                     color: {theme.text.primary};
-                    border: 1px solid {theme.border.default};
+                    border: none;
                     border-radius: {SIDEBAR_CONTROL_HEIGHT // 2}px;
                     padding: 0 14px; font-size: 8pt;
                 }}
@@ -767,7 +767,7 @@ class BuildUIMixin:
         group_height = INPUT_MIN_HEIGHT + 12
         bar.setStyleSheet(
             f"#inputBar {{ background-color: {theme.composer.bar_background};"
-            f" border: 1px solid {theme.border.default}; border-radius: 28px; margin: 8px 8px; }}"
+            f" border: none; border-radius: 28px; margin: 8px 8px; }}"
         )
         
         left = QWidget()

@@ -51,9 +51,8 @@ class CleanupMixin:
 
     def apply_retention(self):
         cutoff = self._retention_cutoff()
-        if cutoff is None:
-            return
-        self._purge_open_histories(cutoff)
+        if cutoff is not None:
+            self._purge_open_histories(cutoff)
         if self._purge_running:
             self._purge_again = True
             return
@@ -63,7 +62,10 @@ class CleanupMixin:
 
         def work():
             try:
-                history.purge_files(cutoff, lambda: configreader.history_retention == mode)
+                if cutoff is not None:
+                    history.purge_files(cutoff, lambda: configreader.history_retention == mode)
+                if hasattr(history, "purge_expired_deleted"):
+                    history.purge_expired_deleted()
             except Exception as e:
                 userdata.log_exception("History retention failed", e, "WARN")
             finally:

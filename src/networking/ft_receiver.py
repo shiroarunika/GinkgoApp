@@ -8,6 +8,7 @@ import uuid
 
 from data.handled_log import log_handled as _log_handled
 
+from config import reader as configreader
 from data import userdata as userdata
 
 from .cipher import FS_FILE_PREFIX_LEN, FS_MAGIC, PREFIX_LEN, SecureChannelError, UnknownEpkError
@@ -501,8 +502,8 @@ class FileReceiver:
                     reason = "invalid_image"
                     return
                 if not is_pp and not entry.get("is_voicenote") and configreader.get_block_executable_files():
-                    from .sanitize import is_executable_file
-                    if is_executable_file(tmp_path) or is_executable_file(final_path):
+                    from .sanitize import is_executable_file, is_executable_name
+                    if is_executable_name(final_path) or is_executable_file(tmp_path):
                         from core import security_events
                         self._cleanup_rejected_files(tmp_path, final_path if claimed else None)
                         if self._resume_store is not None:
@@ -687,9 +688,16 @@ class FileReceiver:
                 dest = safe_relpath(root, rel)
                 base_lower = os.path.basename(dest).lower()
                 ext_lower = os.path.splitext(base_lower)[1]
-                if base_lower in _DANGEROUS_FOLDER_FILES or ext_lower in _DANGEROUS_FOLDER_EXTS:
-                    userdata.log(f"[SECURITY] Skipped dangerous Windows shell-trigger file {rel!r} "
-                                 f"inside folder transfer from {addr[0]}.")
+                block_exec_folder = configreader.get_block_executable_files()
+                exec_name_blocked = False
+                if block_exec_folder:
+                    from .sanitize import is_executable_name
+                    exec_name_blocked = is_executable_name(base_lower)
+                if base_lower in _DANGEROUS_FOLDER_FILES or ext_lower in _DANGEROUS_FOLDER_EXTS or exec_name_blocked:
+                    userdata.log(f"[SECURITY] Skipped blocked file {rel!r} inside folder transfer from {addr[0]}.")
+                    if exec_name_blocked:
+                        from core import security_events
+                        security_events.emit("TRANSFER", "blocked_executable_folder_item", f"Skipped {rel} from {addr[0]}", "ALERT")
                     received = rec_offset
                     while received < size:
                         chunk = opener.open(recv_frame(conn, MAX_DATA_FRAME))

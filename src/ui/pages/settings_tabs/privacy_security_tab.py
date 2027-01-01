@@ -94,6 +94,7 @@ class PrivacySecurityTabMixin:
         self.peer_identities.refresh()
 
     def _refresh_security_tab(self):
+        epk_disabled = configreader.get_force_disable_ephemeral_key()
         sync_switches([
             (self.sw_roaming, configreader.get_allow_ip_roaming()),
             (self.sw_signed, require_signed_discovery()),
@@ -101,9 +102,14 @@ class PrivacySecurityTabMixin:
             (self.sw_auto_accept, auto_accept_safe_files_enabled()),
             (self.sw_udp_broadcast, configreader.get_udp_broadcast_enabled()),
             (self.sw_allow_broadcast_search, configreader.get_allow_broadcast_discovery()),
-            (self.sw_forward_secrecy, configreader.get_forward_secrecy_enabled()),
+            (self.sw_forward_secrecy, False if epk_disabled else configreader.get_forward_secrecy_enabled()),
             (self.sw_open_unc_confirm, configreader.get_open_unc_confirmation()),
         ])
+        self.sw_forward_secrecy.setEnabled(not epk_disabled)
+        self.sw_forward_secrecy.setToolTip(
+            "Disabled because 'Force disable Ephemeral key' is ON in Advanced Settings."
+            if epk_disabled else ""
+        )
 
     def _toggle_typing_indicator(self, enabled: bool):
         try:

@@ -78,6 +78,18 @@ def build_cpp_extension(rel_source: str, *, defines: tuple[str, ...] = (), win_l
         subprocess.run(command, cwd=directory, check=True)
         if smoke_code:
             subprocess.run([sys.executable, "-B", "-c", smoke_code], cwd=directory, check=True)
-        compiled.replace(output)
+        try:
+            compiled.replace(output)
+        except PermissionError:
+            stale_dir = Path(__file__).resolve().parents[1] / "build" / "stale_pyd"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            for old in stale_dir.glob("*.pyd*"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            moved = stale_dir / f"{output.name}.{os.getpid()}.old"
+            output.replace(moved)
+            compiled.replace(output)
     print(f"Built {output}")
     return output

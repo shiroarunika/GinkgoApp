@@ -547,6 +547,8 @@ def try_read_epk_response(sock: socket.socket, target_ip: str, peer_id=None, tim
 
 
 def exchange_epk_tcp(target_ip: str, peer_id=None, timeout: float = 3.0) -> bool:
+    if force_disable_ephemeral_key():
+        return False
     try:
         ch = get_channel()
         epk_b64 = ch.ephemeral.current_public_b64()
@@ -559,6 +561,12 @@ def exchange_epk_tcp(target_ip: str, peer_id=None, timeout: float = 3.0) -> bool
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
+        bind_ip = get_bound_bind_ip()
+        if bind_ip:
+            try:
+                sock.bind((bind_ip, 0))
+            except OSError:
+                pass
         sock.connect((target_ip, MESSAGE_PORT))
         sock.sendall(frame)
         return try_read_epk_response(sock, target_ip, peer_id=peer_id, timeout=timeout)
@@ -578,7 +586,7 @@ _NO_EPK_PROBE_TYPES = frozenset({"ping", "pong", "typing", "message_ack", "group
 
 
 def _should_probe_epk_before_send(peer_id, port: int, payload: dict) -> bool:
-    if peer_id is None or port != MESSAGE_PORT:
+    if peer_id is None or port != MESSAGE_PORT or force_disable_ephemeral_key():
         return False
     if payload.get("type") in _NO_EPK_PROBE_TYPES:
         return False
@@ -646,7 +654,6 @@ def _send_framed_tcp(target_ip: str, port: int, payload: dict, timeout: float = 
                 return False
             continue
         return True
-    return False
     return False
 
 
@@ -769,7 +776,16 @@ def udp_broadcast_enabled() -> bool:
     return configreader.get_udp_broadcast_enabled()
 
 
+def force_disable_ephemeral_key() -> bool:
+    try:
+        return bool(configreader.get_force_disable_ephemeral_key())
+    except Exception:
+        return False
+
+
 def forward_secrecy_strict() -> bool:
+    if force_disable_ephemeral_key():
+        return False
     try:
         return configreader.get_forward_secrecy_enabled()
     except Exception:

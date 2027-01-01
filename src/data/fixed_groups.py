@@ -53,9 +53,18 @@ def _clean_group_entry(entry: dict) -> dict | None:
                 members.append(s)
     if admin_id not in members:
         members.insert(0, admin_id)
+    member_set = set(members)
+    joined = []
+    raw_joined = entry.get("joined")
+    if isinstance(raw_joined, list):
+        for pid in raw_joined:
+            s = str(pid or "").strip()
+            if s and s != admin_id and s in member_set and s not in joined:
+                joined.append(s)
     return {
         "name": str(entry.get("name") or "Group").strip() or "Group",
         "members": members,
+        "joined": joined,
         "group_type": "fixed",
         "admin_id": admin_id,
         "settings": sanitize_group_settings(entry.get("settings")),
