@@ -56,13 +56,7 @@ class IncognitoMixin:
             return
         is_trigger = (norm == INCOGNITO_TRIGGER.casefold())
         if is_trigger:
-            if not getattr(self, "_incognito_select_mode", False):
-                self._incognito_select_mode = True
-                self._incognito_selected_peer = None
-            if hasattr(self, "incognito_select_bar"):
-                self.incognito_select_bar.show()
-            self._sync_incognito_select_bar()
-            self._refresh_peer_list(immediate=True)
+            self.open_incognito_selection(clear_search=False)
             return
 
         if getattr(self, "_incognito_select_mode", False):
@@ -70,6 +64,19 @@ class IncognitoMixin:
             self._incognito_selected_peer = None
             if hasattr(self, "incognito_select_bar"):
                 self.incognito_select_bar.hide()
+        self._refresh_peer_list(immediate=True)
+
+    def open_incognito_selection(self, *, clear_search: bool = True):
+        if clear_search and hasattr(self, "peer_search") and self.peer_search.text():
+            prev = self.peer_search.blockSignals(True)
+            self.peer_search.clear()
+            self.peer_search.blockSignals(prev)
+        if not getattr(self, "_incognito_select_mode", False):
+            self._incognito_select_mode = True
+            self._incognito_selected_peer = None
+        if hasattr(self, "incognito_select_bar"):
+            self.incognito_select_bar.show()
+        self._sync_incognito_select_bar()
         self._refresh_peer_list(immediate=True)
 
     def _open_about_dialog(self):

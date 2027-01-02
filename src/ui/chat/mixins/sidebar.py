@@ -773,7 +773,7 @@ class SidebarMixin:
         theme_sig = theme.sidebar.row_background
 
         if getattr(self, "_incognito_select_mode", False):
-            peers = self.net.get_peers()
+            peers = self.net.get_peers() if getattr(self, "net", None) is not None else {}
             selected_pid = getattr(self, "_incognito_selected_peer", None)
             specs = []
             if not peers:

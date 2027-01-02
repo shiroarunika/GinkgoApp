@@ -361,6 +361,71 @@ class TestSecretWindowsSmoke(unittest.TestCase):
         self.assertEqual(chat.peer_search.text(), "")
         self.assertEqual(opened, ["advanced", "monitoring"])
 
+    def test_incognito_shortcut_and_selection_trigger(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QStackedWidget, QWidget
+        from ui.chat.mixins.incognito import IncognitoMixin
+        from ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        refreshes = []
+
+        class _FakeChat(IncognitoMixin, QWidget):
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                self.peer_search = QLineEdit(self)
+                self.peer_search.textChanged.connect(self._on_peer_search_changed)
+                self.incognito_select_bar = QWidget(self)
+                self.incognito_select_bar.hide()
+                self.lbl_incog_select = QLabel(self)
+                self.btn_incog_start = QPushButton(self)
+                self._incognito_select_mode = False
+                self._incognito_selected_peer = None
+                self._incognito_session = None
+                self.net = None
+
+            def _refresh_peer_list(self, immediate=False):
+                refreshes.append(immediate)
+
+        chat = _FakeChat()
+        chat.peer_search.setText("alice")
+        refreshes.clear()
+
+        chat.open_incognito_selection()
+        self.assertTrue(chat._incognito_select_mode)
+        self.assertEqual(chat.peer_search.text(), "")
+        self.assertFalse(chat.incognito_select_bar.isHidden())
+        self.assertEqual(refreshes, [True])
+
+        chat._cancel_incognito_selection()
+        self.assertFalse(chat._incognito_select_mode)
+        self.assertTrue(chat.incognito_select_bar.isHidden())
+
+        # Verify MainWindow.open_incognito_selection switches back to chat_app
+        selected_pages = []
+        fake_win = mock.MagicMock(spec=MainWindow)
+        fake_win._setup_mode = False
+        fake_win._locked_on_session = False
+        fake_win.chat_app = chat
+        fake_win.stack = QStackedWidget()
+        other_page = QWidget()
+        fake_win.stack.addWidget(chat)
+        fake_win.stack.addWidget(other_page)
+        fake_win.stack.setCurrentWidget(other_page)
+        fake_win._on_select_page = lambda page: selected_pages.append(page)
+
+        MainWindow.open_incognito_selection(fake_win)
+        self.assertEqual(selected_pages, ["lan_chat"])
+        self.assertTrue(chat._incognito_select_mode)
+        self.assertFalse(chat.incognito_select_bar.isHidden())
+
+        # Verify Ctrl+Shift+I is wired in MainWindow.__init__
+        import inspect
+        src = inspect.getsource(MainWindow.__init__)
+        self.assertIn('QKeySequence("Ctrl+Shift+I")', src)
+        self.assertIn("self.open_incognito_selection", src)
+        app.processEvents()
+
     def test_lock_dialogs_with_theme_loaded_and_wrong_passphrase_warning(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication

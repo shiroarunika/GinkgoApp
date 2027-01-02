@@ -1,4 +1,4 @@
-> **No security app can guarantee 100% protection for your data. Ginkgo’s security depends on the security of your PC. Enable Argon2id App Lock and use a strong, unique passphrase to protect your local vault.**
+> **Ginkgo cannot guarantee 100% protection for your data, but it does make your data harder to extract.**
 
 # Ginkgo
 
@@ -91,7 +91,7 @@ Type the complete command in **Search contact** in the Lan Chat sidebar. Matchin
 
 | Command | Keyboard shortcut | What opens |
 |---|---|---|
-| `Start:Incognito` | — | Select one online contact and click **Start** to invite them to a temporary conversation. |
+| `start:incognito` | **Ctrl+Shift+I** | Select one online contact and click **Start** to invite them to a temporary conversation. |
 | `start:about` | — | The About dialog with application, version and developer details. |
 | `start:advancedsettings` | **Ctrl+Shift+A** | Advanced Settings for memory, security, adapters and chat handling. |
 | `start:securitymonitoring` | **Ctrl+Shift+M** | Security Monitoring with status checks and an event viewer. |

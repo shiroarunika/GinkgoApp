@@ -412,6 +412,8 @@ class MainWindow(QMainWindow):
         self._sc_adv.activated.connect(self.open_advanced_settings)
         self._sc_sec = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
         self._sc_sec.activated.connect(self.open_security_monitoring)
+        self._sc_incog = QShortcut(QKeySequence("Ctrl+Shift+I"), self)
+        self._sc_incog.activated.connect(self.open_incognito_selection)
         QApplication.instance().aboutToQuit.connect(self._shutdown)
 
         if not defer_network:
@@ -940,6 +942,18 @@ class MainWindow(QMainWindow):
         chat_app = getattr(self, "chat_app", None)
         if chat_app is not None and hasattr(chat_app, "restore_after_ram_wipe"):
             chat_app.restore_after_ram_wipe()
+
+    def open_incognito_selection(self):
+        if getattr(self, "_setup_mode", False) or getattr(self, "_locked_on_session", False):
+            return
+        chat_app = getattr(self, "chat_app", None)
+        if chat_app is None:
+            return
+        stack = getattr(self, "stack", None)
+        if stack is not None and stack.currentWidget() is not chat_app:
+            self._on_select_page("lan_chat")
+        if hasattr(chat_app, "open_incognito_selection"):
+            chat_app.open_incognito_selection()
 
     def open_advanced_settings(self):
         from core import security_events
